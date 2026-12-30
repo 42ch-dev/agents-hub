@@ -17,5 +17,15 @@ pub fn write_line(text: &str) -> Result<(), CliError> {
     stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(|_| CliError::Output)
+}
+
+/// Writes `text` to stdout and flushes it immediately.
+pub fn write_fragment(text: &str) -> Result<(), CliError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
         .map_err(|_| CliError::Output)
 }

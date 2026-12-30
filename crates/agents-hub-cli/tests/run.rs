@@ -1,0 +1,365 @@
+//! Integration tests for `agents-hub run`.
+
+use std::process::{Command, Output};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_agents-hub")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[cfg(unix)]
+fn mock_acp() -> String {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock-acp");
+    path.to_str().expect("utf8 fixture path").to_owned()
+}
+
+#[cfg(unix)]
+fn run(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("run agents-hub")
+}
+
+#[cfg(unix)]
+fn run_with_stdin(args: &[&str], input: Option<&str>) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut command = Command::new(bin());
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command.spawn().expect("spawn agents-hub");
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for agents-hub")
+}
+
+#[cfg(unix)]
+#[test]
+fn run_acp_streams_ok_and_prints_reclaim() {
+    let fixture = mock_acp();
+    let output = run(&[
+        "run",
+        "--acp",
+        &fixture,
+        "--acp-arg",
+        "ok",
+        "--acp-arg",
+        "ignored",
+        "Reply with OK",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("OK"), "stdout: {out}");
+    assert!(out.contains("reclaim:"), "stdout: {out}");
+    assert!(out.contains("class=reclaimed"), "stdout: {out}");
+    assert!(out.contains("reason=shutdown"), "stdout: {out}");
+    assert!(!out.contains(&fixture), "stdout leaked fixture path: {out}");
+    assert!(
+        stderr(&output).contains("[usage]"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_json_emits_parseable_ndjson() {
+    let fixture = mock_acp();
+    let output = run(&["run", "--json", "--acp", &fixture, "Reply with OK"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(!out.contains(&fixture), "stdout leaked fixture path: {out}");
+    let events: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+        .collect();
+    assert!(
+        events.iter().any(|event| event["type"] == "frame"
+            && event["kind"] == "text"
+            && event["delta"] == "OK"),
+        "events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "frame"
+            && event["kind"] == "usage"
+            && event["usage"]["context_window_used"] == 1200),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "outcome" && event["stop"] == "end_turn"),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "reclaim" && event["class"] == "reclaimed"),
+        "events: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_interactive_approval_allows_and_denies() {
+    let fixture = mock_acp();
+    let base = [
+        "run",
+        "--acp",
+        &fixture,
+        "--acp-arg",
+        "permission",
+        "--permission",
+        "interactive",
+        "Use the tool",
+    ];
+    let approved = run_with_stdin(&base, Some("y\n"));
+    assert!(approved.status.success(), "stderr: {}", stderr(&approved));
+    let approved_stdout = stdout(&approved);
+    assert!(
+        approved_stdout.contains("approved"),
+        "stdout: {approved_stdout}"
+    );
+    assert!(
+        approved_stdout.contains("reclaim:"),
+        "stdout: {approved_stdout}"
+    );
+    assert!(
+        stderr(&approved).contains("[y/N]"),
+        "stderr: {}",
+        stderr(&approved)
+    );
+    assert!(
+        !stderr(&approved).contains(&fixture),
+        "stderr leaked fixture path: {}",
+        stderr(&approved)
+    );
+
+    let denied = run_with_stdin(&base, Some("n\n"));
+    assert!(denied.status.success(), "stderr: {}", stderr(&denied));
+    let denied_stdout = stdout(&denied);
+    assert!(denied_stdout.contains("denied"), "stdout: {denied_stdout}");
+    assert!(
+        denied_stdout.contains("reclaim:"),
+        "stdout: {denied_stdout}"
+    );
+    assert!(
+        stderr(&denied).contains("[y/N]"),
+        "stderr: {}",
+        stderr(&denied)
+    );
+
+    let eof = run_with_stdin(&base, None);
+    assert!(eof.status.success(), "stderr: {}", stderr(&eof));
+    assert!(stdout(&eof).contains("denied"), "stdout: {}", stdout(&eof));
+    assert!(
+        stdout(&eof).contains("reclaim:"),
+        "stdout: {}",
+        stdout(&eof)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ctrl_c_cancels_and_still_prints_reclaim() {
+    use std::io::Read;
+    use std::process::{ExitStatus, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("agents-hub did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let fixture = mock_acp();
+    let mut child = Command::new(bin())
+        .args(["run", "--acp", &fixture, "--acp-arg", "hang", "wait"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agents-hub");
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut buffer = [0_u8; 1];
+        loop {
+            match stdout_pipe.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let chunk = String::from_utf8_lossy(&buffer).into_owned();
+                    if tx.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !seen.contains("waiting") {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("turn did not start");
+        let chunk = rx.recv_timeout(remaining).expect("turn did not start");
+        seen.push_str(&chunk);
+    }
+    let pid = child.id() as i32;
+    unsafe {
+        kill(pid, 2);
+    }
+    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
+    reader.join().expect("stdout reader");
+    while let Ok(chunk) = rx.try_recv() {
+        seen.push_str(&chunk);
+    }
+    let mut stderr_text = String::new();
+    if let Some(mut stderr_pipe) = child.stderr.take() {
+        stderr_pipe
+            .read_to_string(&mut stderr_text)
+            .expect("read stderr");
+    }
+    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
+    assert!(seen.contains("waiting"), "stdout: {seen}");
+    assert!(seen.contains("reclaim:"), "stdout: {seen}");
+    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
+    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_turn_error_still_closes_with_reclaim_and_is_sanitized() {
+    let fixture = mock_acp();
+    let output = run(&[
+        "run",
+        "--json",
+        "--acp",
+        &fixture,
+        "--acp-arg",
+        "error",
+        "hello",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let out = stdout(&output);
+    assert!(!out.contains(&fixture), "stdout leaked fixture path: {out}");
+    let events: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "outcome" && event["status"] == "error"),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "reclaim" && event["class"] == "reclaimed"),
+        "events: {events:?}"
+    );
+    let message = stderr(&output);
+    assert!(message.contains("error:"), "stderr: {message}");
+    assert!(
+        !message.contains(&fixture),
+        "stderr leaked fixture path: {message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cwd_is_used_without_leaking_paths() {
+    let fixture = mock_acp();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().to_str().expect("utf8 tempdir");
+    let output = run(&["run", "--acp", &fixture, "--cwd", cwd, "hello"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("OK"), "stdout: {out}");
+    assert!(out.contains("reclaim:"), "stdout: {out}");
+    assert!(!out.contains(cwd), "stdout leaked cwd: {out}");
+    assert!(
+        !stderr(&output).contains(cwd),
+        "stderr leaked cwd: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_unknown_agent_is_sanitized_and_exits_nonzero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raw = dir.path().to_str().expect("utf8 tempdir");
+    let output = run_unix_or_any(&["run", "--agent", raw, "hello"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "stdout: {}", stdout(&output));
+    let message = stderr(&output);
+    assert!(message.contains("NOT_INSTALLED"), "stderr: {message}");
+    assert!(
+        !message.contains(raw),
+        "stderr leaked agent path: {message}"
+    );
+}
+
+#[test]
+fn run_invalid_flags_and_profiles_exit_2() {
+    for args in [
+        vec!["run", "--bogus", "hello"],
+        vec!["run"],
+        vec!["run", "--permission", "nope", "hello"],
+        vec!["run", "--profile", "nope", "hello"],
+        vec!["run", "--profile", "pure_reasoning", "hello"],
+        vec!["run", "--timeout-ms", "0", "hello"],
+    ] {
+        let output = run_unix_or_any(&args);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}");
+        let message = stderr(&output);
+        assert!(
+            message.contains("usage error"),
+            "args: {args:?}, stderr: {message}"
+        );
+    }
+}
+
+fn run_unix_or_any(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("run agents-hub")
+}

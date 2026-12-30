@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use agents_hub::{PermissionMode, SessionProfile};
+
 use crate::error::CliError;
 
 /// Parsed `doctor` options.
@@ -19,13 +21,58 @@ pub struct DoctorArgs {
     pub extra_dirs: Vec<PathBuf>,
 }
 
+/// Parsed `run` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Select a verified runtime, or the id for `--acp`.
+    pub agent: Option<String>,
+    /// Register and run a custom ACP stdio program.
+    pub acp: Option<String>,
+    /// Arguments passed to the custom ACP program.
+    pub acp_args: Vec<String>,
+    /// Session profile admitted when the session opens.
+    pub profile: SessionProfile,
+    /// Static permission mode.
+    pub permission: PermissionMode,
+    /// Exact model id.
+    pub model: Option<String>,
+    /// Exact reasoning effort level.
+    pub effort: Option<String>,
+    /// Per-turn timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Emit NDJSON frame/outcome/reclaim events.
+    pub json: bool,
+    /// Working directory for the session.
+    pub cwd: Option<PathBuf>,
+    /// The single prompt positional.
+    pub prompt: String,
+}
+
+impl Default for RunArgs {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            acp: None,
+            acp_args: Vec::new(),
+            profile: SessionProfile::Agentic,
+            permission: PermissionMode::DenyAll,
+            model: None,
+            effort: None,
+            timeout_ms: None,
+            json: false,
+            cwd: None,
+            prompt: String::new(),
+        }
+    }
+}
+
 /// Parsed top-level command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Run the `doctor` subcommand.
     Doctor(DoctorArgs),
-    /// Recognized `run` subcommand, implemented in a later task.
-    Run,
+    /// Run the `run` subcommand.
+    Run(RunArgs),
     /// Recognized `serve` subcommand, implemented in a later task.
     Serve,
     /// Print usage text.
@@ -47,7 +94,7 @@ where
         "--help" | "-h" => Ok(Command::Help),
         "--version" | "-V" => Ok(Command::Version),
         "doctor" => parse_doctor(iter.collect()),
-        "run" => Ok(Command::Run),
+        "run" => parse_run(iter.collect()),
         "serve" => Ok(Command::Serve),
         _ => Err(CliError::usage("unknown subcommand; use --help for usage")),
     }
@@ -72,9 +119,129 @@ fn parse_doctor(args: Vec<String>) -> Result<Command, CliError> {
     Ok(Command::Doctor(parsed))
 }
 
+fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
+    let mut parsed = RunArgs::default();
+    let mut profile: Option<SessionProfile> = None;
+    let mut permission: Option<PermissionMode> = None;
+    let mut prompt: Option<String> = None;
+    let mut after_separator = false;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if !after_separator {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(Command::Help),
+                "--" => {
+                    after_separator = true;
+                    continue;
+                }
+                "--json" => {
+                    parsed.json = true;
+                    continue;
+                }
+                "--acp-arg" => {
+                    parsed.acp_args.push(next_value(&mut iter, "--acp-arg")?);
+                    continue;
+                }
+                "--agent" => {
+                    let value = next_non_empty(&mut iter, "--agent")?;
+                    set_once(&mut parsed.agent, value, "--agent")?;
+                    continue;
+                }
+                "--acp" => {
+                    let value = next_non_empty(&mut iter, "--acp")?;
+                    set_once(&mut parsed.acp, value, "--acp")?;
+                    continue;
+                }
+                "--profile" => {
+                    let value = next_non_empty(&mut iter, "--profile")?;
+                    let parsed_profile = SessionProfile::parse(&value)
+                        .map_err(|_| CliError::usage("invalid value for --profile"))?;
+                    set_once(&mut profile, parsed_profile, "--profile")?;
+                    continue;
+                }
+                "--permission" => {
+                    let value = next_non_empty(&mut iter, "--permission")?;
+                    let parsed_permission = match value.as_str() {
+                        "deny-all" => PermissionMode::DenyAll,
+                        "default" => PermissionMode::Default,
+                        "interactive" => PermissionMode::Interactive,
+                        "allow-all" => PermissionMode::AllowAll,
+                        _ => return Err(CliError::usage("invalid value for --permission")),
+                    };
+                    set_once(&mut permission, parsed_permission, "--permission")?;
+                    continue;
+                }
+                "--model" => {
+                    let value = next_non_empty(&mut iter, "--model")?;
+                    set_once(&mut parsed.model, value, "--model")?;
+                    continue;
+                }
+                "--effort" => {
+                    let value = next_non_empty(&mut iter, "--effort")?;
+                    set_once(&mut parsed.effort, value, "--effort")?;
+                    continue;
+                }
+                "--timeout-ms" => {
+                    let value = next_non_empty(&mut iter, "--timeout-ms")?;
+                    let millis: u64 = value
+                        .parse()
+                        .map_err(|_| CliError::usage("invalid value for --timeout-ms"))?;
+                    if millis == 0 {
+                        return Err(CliError::usage("--timeout-ms must be positive"));
+                    }
+                    set_once(&mut parsed.timeout_ms, millis, "--timeout-ms")?;
+                    continue;
+                }
+                "--cwd" => {
+                    let value = next_non_empty(&mut iter, "--cwd")?;
+                    set_once(&mut parsed.cwd, PathBuf::from(value), "--cwd")?;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(CliError::usage("unknown option for run"));
+                }
+                _ => {}
+            }
+        }
+        if prompt.is_some() {
+            return Err(CliError::usage("run accepts exactly one prompt"));
+        }
+        prompt = Some(arg);
+    }
+    let Some(prompt) = prompt else {
+        return Err(CliError::usage("missing prompt; use --help for usage"));
+    };
+    if prompt.trim().is_empty() {
+        return Err(CliError::usage("prompt must not be empty"));
+    }
+    if !parsed.acp_args.is_empty() && parsed.acp.is_none() {
+        return Err(CliError::usage("--acp-arg requires --acp"));
+    }
+    parsed.profile = profile.unwrap_or(SessionProfile::Agentic);
+    parsed.permission = permission.unwrap_or(PermissionMode::DenyAll);
+    parsed.prompt = prompt;
+    Ok(Command::Run(parsed))
+}
+
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, CliError> {
     iter.next()
         .ok_or_else(|| CliError::usage(format!("missing value for {flag}")))
+}
+
+fn next_non_empty(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, CliError> {
+    let value = next_value(iter, flag)?;
+    if value.trim().is_empty() {
+        return Err(CliError::usage(format!("missing value for {flag}")));
+    }
+    Ok(value)
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::usage(format!("duplicate option {flag}")));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 /// Static usage text printed by `--help`.
@@ -100,14 +267,27 @@ Doctor options:
   --probe            Run a prompt-free handshake probe for verified runtimes
   --agent <id>       Restrict the report to one manifest entry, alias or command
   --login-shell      Discover runtimes through the user's login shell
-  --extra-dir <dir>  Prepend an explicit directory to the discovery PATH (repeatable)",
+  --extra-dir <dir>  Prepend an explicit directory to the discovery PATH (repeatable)
+
+Run options:
+  --agent <id>         Select a verified runtime, or the id for --acp (default: acp)
+  --acp <program>      Register and run a custom ACP stdio program
+  --acp-arg <arg>      Pass one argument to --acp (repeatable)
+  --profile <profile>  Session profile: agentic (default), pure_reasoning, structured_shot
+  --permission <mode>  deny-all (default), default, interactive, allow-all
+  --model <id>         Exact model id
+  --effort <level>     Exact reasoning effort level
+  --timeout-ms <ms>    Per-turn timeout in milliseconds
+  --json               Emit NDJSON frame/outcome/reclaim events
+  --cwd <dir>          Working directory for the session",
         env!("CARGO_PKG_VERSION")
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, DoctorArgs, parse};
+    use super::{Command, DoctorArgs, RunArgs, parse};
+    use agents_hub::{PermissionMode, SessionProfile};
     use std::path::PathBuf;
 
     fn strings(args: &[&str]) -> Vec<String> {
@@ -142,8 +322,89 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_run_and_serve() {
-        assert_eq!(parse(strings(&["run"])).expect("run parses"), Command::Run);
+    fn parses_every_run_flag() {
+        let parsed = parse(strings(&[
+            "run",
+            "--json",
+            "--agent",
+            "mock-agent",
+            "--acp",
+            "mock-acp",
+            "--acp-arg",
+            "ok",
+            "--acp-arg",
+            "extra",
+            "--profile",
+            "structured_shot",
+            "--permission",
+            "interactive",
+            "--model",
+            "model-1",
+            "--effort",
+            "high",
+            "--timeout-ms",
+            "2500",
+            "--cwd",
+            "/tmp",
+            "Reply with OK",
+        ]))
+        .expect("run flags parse");
+        assert_eq!(
+            parsed,
+            Command::Run(RunArgs {
+                agent: Some("mock-agent".to_owned()),
+                acp: Some("mock-acp".to_owned()),
+                acp_args: vec!["ok".to_owned(), "extra".to_owned()],
+                profile: SessionProfile::StructuredShot,
+                permission: PermissionMode::Interactive,
+                model: Some("model-1".to_owned()),
+                effort: Some("high".to_owned()),
+                timeout_ms: Some(2500),
+                json: true,
+                cwd: Some(PathBuf::from("/tmp")),
+                prompt: "Reply with OK".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn defaults_run_to_agentic_deny_all() {
+        assert_eq!(
+            parse(strings(&["run", "hello"])).expect("run parses"),
+            Command::Run(RunArgs {
+                prompt: "hello".to_owned(),
+                ..RunArgs::default()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_run_arguments() {
+        for args in [
+            vec!["run"],
+            vec!["run", "--bogus", "hello"],
+            vec!["run", "--agent"],
+            vec!["run", "--profile", "bogus", "hello"],
+            vec!["run", "--permission", "bogus", "hello"],
+            vec!["run", "--timeout-ms", "0", "hello"],
+            vec!["run", "--timeout-ms", "nope", "hello"],
+            vec!["run", "--acp-arg", "x", "hello"],
+            vec!["run", "--cwd", "hello"],
+            vec!["run", "one", "two"],
+            vec!["run", "--agent", "a", "--agent", "b", "hello"],
+            vec!["run", "--", "--help"],
+        ] {
+            let parsed = parse(strings(&args));
+            if args == ["run", "--", "--help"] {
+                assert!(parsed.is_ok(), "separator should make --help a prompt");
+            } else {
+                assert!(parsed.is_err(), "args should be rejected: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn recognizes_serve() {
         assert_eq!(
             parse(strings(&["serve"])).expect("serve parses"),
             Command::Serve

@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+"use strict";
+
+// Minimal ACP stdio test double: ok (default), permission, or hang mode.
+const mode = process.argv[2] || "ok";
+
+let buffer = "";
+let pendingPrompt = null;
+let pendingPermission = null;
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function update(update) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: "mock-session", update },
+  });
+}
+
+function text(value, sessionUpdate = "agent_message_chunk") {
+  update({ sessionUpdate, content: { type: "text", text: value } });
+}
+
+function finishPrompt(id, stopReason) {
+  if (id !== null) reply(id, { stopReason });
+}
+
+function handle(message) {
+  if (message.id !== undefined && message.method === undefined) {
+    if (
+      pendingPermission !== null &&
+      message.id === pendingPermission &&
+      pendingPrompt !== null
+    ) {
+      const outcome = message.result && message.result.outcome;
+      const optionId = outcome && outcome.optionId;
+      const allowed = optionId === "allow-once";
+      pendingPermission = null;
+      const promptId = pendingPrompt;
+      pendingPrompt = null;
+      text(allowed ? "approved" : "denied");
+      finishPrompt(promptId, "end_turn");
+    }
+    return;
+  }
+  const { id, method } = message;
+  if (method === undefined) return;
+
+  if (method === "initialize") {
+    reply(id, { protocolVersion: 1, agentCapabilities: {} });
+    return;
+  }
+  if (method === "session/new") {
+    reply(id, { sessionId: "mock-session" });
+    return;
+  }
+  if (method === "session/prompt") {
+    if (mode === "error") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "mock prompt failed" },
+      });
+      return;
+    }
+    if (mode === "permission") {
+      pendingPrompt = id;
+      pendingPermission = "perm-1";
+      send({
+        jsonrpc: "2.0",
+        id: pendingPermission,
+        method: "session/request_permission",
+        params: {
+          sessionId: "mock-session",
+          toolCall: {
+            toolCallId: "mock-call-1",
+            title: "Run the mock tool",
+            name: "mock.tool",
+          },
+          options: [
+            { optionId: "deny-once", name: "Deny", kind: "reject_once" },
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          ],
+        },
+      });
+      return;
+    }
+    if (mode === "hang") {
+      pendingPrompt = id;
+      text("waiting");
+      return;
+    }
+    text("OK");
+    update({
+      sessionUpdate: "usage_update",
+      used: 1200,
+      size: 8192,
+      cost: { amount: 0.25, currency: "USD" },
+    });
+    reply(id, { stopReason: "end_turn" });
+    return;
+  }
+  if (method === "session/cancel") {
+    if (pendingPrompt !== null) {
+      const promptId = pendingPrompt;
+      pendingPrompt = null;
+      pendingPermission = null;
+      finishPrompt(promptId, "cancelled");
+    }
+    return;
+  }
+  if (id !== undefined) reply(id, {});
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    handle(message);
+  }
+});

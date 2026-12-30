@@ -115,16 +115,21 @@ fn unknown_flag_and_missing_value_exit_2() {
 }
 
 #[test]
-fn run_and_serve_are_recognized_but_not_implemented() {
-    for subcommand in ["run", "serve"] {
-        let output = run(&[subcommand]);
-        assert_eq!(output.status.code(), Some(2), "subcommand: {subcommand}");
-        assert!(
-            stderr(&output).contains("not implemented"),
-            "subcommand: {subcommand}, stderr: {}",
-            stderr(&output)
-        );
-    }
+fn serve_is_recognized_but_not_implemented_and_run_requires_a_prompt() {
+    let serve = run(&["serve"]);
+    assert_eq!(serve.status.code(), Some(2));
+    assert!(
+        stderr(&serve).contains("not implemented"),
+        "stderr: {}",
+        stderr(&serve)
+    );
+    let run_missing_prompt = run(&["run"]);
+    assert_eq!(run_missing_prompt.status.code(), Some(2));
+    assert!(
+        stderr(&run_missing_prompt).contains("usage error"),
+        "stderr: {}",
+        stderr(&run_missing_prompt)
+    );
 }
 
 #[test]

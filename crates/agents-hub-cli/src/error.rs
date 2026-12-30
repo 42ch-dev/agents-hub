@@ -11,6 +11,8 @@ pub enum CliError {
     Usage(String),
     /// Kernel refusal mapped to a sanitized one-line error; exits with code 1.
     Refused(Refused),
+    /// The turn was cancelled; exits with code 130.
+    Cancelled,
     /// Output could not be written; exits with code 1.
     Output,
 }
@@ -26,6 +28,7 @@ impl CliError {
         match self {
             Self::Usage(_) => 2,
             Self::Refused(_) | Self::Output => 1,
+            Self::Cancelled => 130,
         }
     }
 
@@ -34,6 +37,7 @@ impl CliError {
         match self {
             Self::Usage(message) => format!("usage error: {message}"),
             Self::Refused(error) => refusal_line(error),
+            Self::Cancelled => "cancelled".to_owned(),
             Self::Output => "failed to write output".to_owned(),
         }
     }
@@ -68,4 +72,33 @@ pub fn refusal_line(error: &Refused) -> String {
         line.push_str(&format!(" ({})", details.join(", ")));
     }
     line
+}
+
+/// Renders a refusal as a sanitized JSON object with stable diagnostic fields.
+pub fn refusal_json(error: &Refused) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "code".to_owned(),
+        serde_json::Value::String(error.code.as_str().to_owned()),
+    );
+    object.insert(
+        "message".to_owned(),
+        serde_json::Value::String(error.message.clone()),
+    );
+    if let Some(stage) = error.stage() {
+        object.insert(
+            "stage".to_owned(),
+            serde_json::Value::String(stage.as_str().to_owned()),
+        );
+    }
+    if let Some(exit_code) = error.exit_code() {
+        object.insert("exitCode".to_owned(), serde_json::Value::from(exit_code));
+    }
+    if let Some(protocol_code) = error.protocol_code() {
+        object.insert(
+            "protocolCode".to_owned(),
+            serde_json::Value::from(protocol_code),
+        );
+    }
+    serde_json::Value::Object(object)
 }

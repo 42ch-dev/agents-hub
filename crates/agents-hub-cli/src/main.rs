@@ -1,9 +1,11 @@
 //! Standalone `agents-hub` CLI entry point.
 
+mod approval;
 mod args;
 mod doctor;
 mod error;
 mod json;
+mod run;
 
 use std::process::ExitCode;
 
@@ -37,7 +39,7 @@ async fn run() -> Result<(), CliError> {
         Command::Help => json::write_line(&args::help()),
         Command::Version => json::write_line(&format!("agents-hub {}", env!("CARGO_PKG_VERSION"))),
         Command::Doctor(doctor_args) => doctor::run(doctor_args).await,
-        Command::Run => Err(CliError::usage("run is not implemented yet")),
+        Command::Run(run_args) => run::run(run_args).await,
         Command::Serve => Err(CliError::usage("serve is not implemented yet")),
     }
 }
