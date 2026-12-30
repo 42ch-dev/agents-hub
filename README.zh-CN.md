@@ -49,10 +49,15 @@ agents-hub doctor
 
 想从源码构建？`cargo build -p agents-hub-cli` 会在 `./target/debug/agents-hub` 生成同一二进制。
 
-按 id 或别名对已安装 harness 跑一个有界回合，也可以直接跑任意 ACP stdio 程序。没有安装 harness？使用仓库自带的 mock ACP 测试替身：
+按 id 或别名对已安装 harness 跑一个有界回合，也可以直接跑任意 ACP stdio 程序：
 
 ```sh
 agents-hub run --agent codex "Reply with OK"
+```
+
+在仓库 checkout 中可使用自带的 mock ACP 测试替身：
+
+```sh
 agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 

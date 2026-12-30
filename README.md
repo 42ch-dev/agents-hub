@@ -49,10 +49,15 @@ agents-hub doctor
 
 Prefer building from a repository checkout? `cargo build -p agents-hub-cli` builds the same binary at `./target/debug/agents-hub`.
 
-Run one bounded turn against an installed harness by id or alias, or against any ACP stdio program. No harness installed? Use the bundled mock ACP test double:
+Run one bounded turn against an installed harness by id or alias, or against any ACP stdio program:
 
 ```sh
 agents-hub run --agent codex "Reply with OK"
+```
+
+From a repository checkout, use the bundled mock ACP test double:
+
+```sh
 agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 

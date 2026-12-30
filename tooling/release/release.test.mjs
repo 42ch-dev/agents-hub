@@ -630,12 +630,26 @@ describe("release workflow", () => {
       "publish-agents-hub",
       "verify-agents-hub-nshm",
     ]);
-    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub-cli")), [
+    const publishCli = jobs.get("publish-agents-hub-cli");
+    assert.deepEqual(jobNeeds(publishCli), [
       "prepare",
       "preflight",
       "publish-agents-hub",
       "verify-agents-hub-cli",
     ]);
+    assert.match(
+      publishCli,
+      /uses: rust-lang\/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9/,
+      "publish-agents-hub-cli must use the pinned crates.io auth action",
+    );
+    assert.deepEqual(jobRunCommands(publishCli), [
+      "./tooling/release/publish-crate.sh agents-hub-cli",
+    ]);
+    assert.match(
+      publishCli,
+      /CARGO_REGISTRY_TOKEN: \$\{\{ steps\.crates-io-auth\.outputs\.token \}\}/,
+      "publish-agents-hub-cli must bind CARGO_REGISTRY_TOKEN to the auth action output",
+    );
     for (const job of publishJobs) {
       const block = jobs.get(job);
       assert.ok(transitiveNeeds(job, jobs).has("preflight"), `${job} needs preflight`);
