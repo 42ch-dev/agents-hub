@@ -336,8 +336,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   equal `support().to_capabilities()`, and handshake-derived probes narrow only
   unconfirmed `Supported` levels. `PureReasoningSupport { zero_tool_seal,
   destination_attestation }` remains separate.
-- **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.11 over `nsh-core`
-  0.11.1 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
+- **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.12 over `nsh-core`
+  0.12.0 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
   `SessionProfileView` is `agentic | pure_reasoning | structured_shot`;
   `StructuredShotSupportView` has only `outputSchema`. Closed enums are generated
   as TypeScript string-literal unions (`PropEnum`): `SessionProfileView`,

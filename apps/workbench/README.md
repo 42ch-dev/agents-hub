@@ -1,6 +1,6 @@
 # agents-hub desktop acceptance workbench
 
-This Native Shell 0.11 desktop app exercises the `agents-hub` opaque runtime boundary.
+This Native Shell 0.12 desktop app exercises the `agents-hub` opaque runtime boundary.
 It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
 PureReasoning, and Structured Schema Shot sessions with streaming frames, structured
 refusals, and reclaim proofs.

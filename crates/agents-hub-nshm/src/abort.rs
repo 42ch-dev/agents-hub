@@ -128,7 +128,7 @@ impl JsValue for AbortSignal {
             signal.abort();
             return Ok(signal);
         }
-        // shortcut: mirrors nsh-core 0.11.1; the JS listener stays attached until
+        // shortcut: mirrors nsh-core 0.12.0; the JS listener stays attached until
         // abort or GC, so callers should pass a one-shot signal per turn.
         let host = value.host();
         let listener = {

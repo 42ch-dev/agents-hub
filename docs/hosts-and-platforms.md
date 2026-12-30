@@ -17,7 +17,7 @@ choices, platform support, CI triggers, development tooling, and workspace layou
 | agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `cli`, `tracing` |
 | agents-hub-nshm default features | `none` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
-| nsh-core | `0.11.1` |
+| nsh-core | `0.12.0` |
 
 Each crate declares its own `rust-version`, and CI checks each manifest separately.
 `agents-hub` enables `all-drivers` and `cli` by default. Pass `default-features = false`
@@ -32,10 +32,10 @@ levels](supported-harnesses.md#driver-capability-support-levels).
 | Host | Crate | Surface |
 |---|---|---|
 | Rust | `agents-hub` | Kernel contracts, manifest, pure-Rust discovery, executable trust, opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers. |
-| Native Shell | `agents-hub-nshm` | Native Shell 0.11 module exposing only `AgentsHub` and `Session` over the kernel. Forwards individual driver features and `all-drivers`. |
+| Native Shell | `agents-hub-nshm` | Native Shell 0.12 module exposing only `AgentsHub` and `Session` over the kernel. Forwards individual driver features and `all-drivers`. |
 
 Choose `agents-hub` for Rust services, CLIs, and applications that embed the kernel
-in process. Choose `agents-hub-nshm` for Native Shell 0.11 apps that need a JavaScript
+in process. Choose `agents-hub-nshm` for Native Shell 0.12 apps that need a JavaScript
 boundary that hides commands, paths, process handles, and environment details. Both
 crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
 The `agents-hub` crate also ships the `agents-hub` binary behind its default `cli`
@@ -104,7 +104,7 @@ sanitized refusal](concepts-and-security.md#host-owned-authentication-and-saniti
 
 ## Desktop workbench
 
-[`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.11 desktop
+[`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.12 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
 It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
 PureReasoning, and StructuredShot sessions with streaming frames, refusal views, and
@@ -172,7 +172,7 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 | Crate | Publishable | Role |
 |---|---|---|
 | `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, examples, and the `agents-hub` CLI binary (`doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; default `cli` feature); see the [CLI reference](cli.md). |
-| `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.11 boundary over `agents-hub`. |
+| `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.12 boundary over `agents-hub`. |
 | `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes. |
 | `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |
@@ -193,7 +193,7 @@ through public extension points such as `Driver`, `AgentsHub::with_drivers`,
 - [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md): Native Shell PureReasoning prototype.
 - [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, `mcpServers` wiring, and reclaim prototype.
 - `fixtures/agents-hub-consumer`: Native Shell boundary consumer tests.
-- [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.11 desktop workbench.
+- [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.12 desktop workbench.
 
 ## Known limitations and roadmap
 

@@ -151,7 +151,7 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers`、`cli` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.12.0` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

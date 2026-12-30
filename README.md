@@ -151,7 +151,7 @@ Both crates share the same kernel, use Rust edition 2024, and ship under Apache-
 | Host | Crate | Default features | MSRV | Floor |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers`, `cli` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.12.0` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

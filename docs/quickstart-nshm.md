@@ -1,6 +1,6 @@
 # Quickstart: Native Shell (`agents-hub-nshm`)
 
-This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.11 and `nsh-core` 0.11.1.
+This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.12 and `nsh-core` 0.12.0.
 
 ## Run your first agentic turn
 
@@ -86,7 +86,7 @@ Use optional `ContractView.binding` when a host declares more than one binding f
 ## Choose a profile and turn request
 
 - **`ContractView`** requires `profile` (`"agentic"`, `"pure_reasoning"`, or `"structured_shot"`) and accepts optional `binding`, `permissionMode`, `cwd`, `timeoutMs`, `model`, `reasoningEffort`, `resume`, `mcpServers`, `sandboxPolicy` (`SandboxPolicyView`: `"host_default" | "read_only" | "workspace_write" | "full_access"`, omitted by default), `instructions` (`agentic`), `maxTurns` (positive integer, `agentic`), and `env` (`EnvVarView { key, value }`).
-- **`TurnRequestView`** requires `prompt` and accepts optional `profile`, `consent` (`{ provider, modelId, api, baseUrl }`), `outputSchema`, `instructions` (`string | null` on `pure_reasoning` and `structured_shot`), `attachments` (`ContentBlockView[]` on `agentic`), and `signal` (Web `AbortSignal | null`). Aborting the signal cooperatively cancels the active `session.turn()` or `hub.runOnce()` and settles with a `CANCELLED` refusal and truthful `promptDispatched`. The registered `abort` listener mirrors `nsh-core` 0.11.1 and stays attached until the signal aborts or is garbage-collected, so pass a fresh one-shot `AbortSignal` per turn. Already-aborted signals also cancel before prelude attestation.
+- **`TurnRequestView`** requires `prompt` and accepts optional `profile`, `consent` (`{ provider, modelId, api, baseUrl }`), `outputSchema`, `instructions` (`string | null` on `pure_reasoning` and `structured_shot`), `attachments` (`ContentBlockView[]` on `agentic`), and `signal` (Web `AbortSignal | null`). Aborting the signal cooperatively cancels the active `session.turn()` or `hub.runOnce()` and settles with a `CANCELLED` refusal and truthful `promptDispatched`. The registered `abort` listener mirrors `nsh-core` 0.12.0 and stays attached until the signal aborts or is garbage-collected, so pass a fresh one-shot `AbortSignal` per turn. Already-aborted signals also cancel before prelude attestation.
 
 - On `agentic` sessions, pass `{ prompt }` or `{ prompt, attachments }`. Attachments accept `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, and `{ type: "file_ref", path, mimeType? }`; a non-empty list becomes `TurnRequest::Multimodal` with the prompt prepended as a text block. Supplying `consent`, `outputSchema`, or `instructions` throws `INVALID_INPUT`, and non-agentic profiles reject non-empty `attachments` with `INVALID_INPUT`.
 - On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` throws `INVALID_INPUT`, optional `instructions` supplies task-scoped instructions, and there is no request-level deadline field.
@@ -243,7 +243,7 @@ try {
 
 ## Multiple NSHM modules in one Native Shell app
 
-An app that uses `agents-hub-nshm` alongside another business NSHM module on the same `nsh-core 0.11.x` line declares both in one `nsh.json`; Native Shell builds them into one Mach-O binary. Keep the `agents-hub-nshm` dependency key and pin both to the same `nsh-core 0.11.1` line through their published versions.
+An app that uses `agents-hub-nshm` alongside another business NSHM module on the same `nsh-core 0.12.x` line declares both in one `nsh.json`; Native Shell builds them into one Mach-O binary. Keep the `agents-hub-nshm` dependency key and pin both to the same `nsh-core 0.12.0` line through their published versions.
 
 ```json
 {
@@ -260,7 +260,7 @@ An app that uses `agents-hub-nshm` alongside another business NSHM module on the
 }
 ```
 
-Each module registers its own native module name (`agents-hub-nshm` registers `"agents-hub"`), so import each from TypeScript under its own specifier. `agents-hub-nshm` requires `nsh-core 0.11.1`; keep `business-module-nshm` on the same `0.11.x` line so Native Shell links one compatible `nsh-core` into the single Mach-O binary. Replace every `"<version>"` with the published crate version.
+Each module registers its own native module name (`agents-hub-nshm` registers `"agents-hub"`), so import each from TypeScript under its own specifier. `agents-hub-nshm` requires `nsh-core 0.12.0`; keep `business-module-nshm` on the same `0.12.x` line so Native Shell links one compatible `nsh-core` into the single Mach-O binary. Replace every `"<version>"` with the published crate version.
 
 ## Security and environment
 
