@@ -578,13 +578,6 @@ fn run_redacts_split_canaries_across_streamed_deltas() {
                 );
             }
         }
-        assert!(out.contains("split-ok"), "stdout: {out}");
-        assert!(
-            out.contains("visible-text"),
-            "stdout missing trailing text: {out}"
-        );
-        assert!(out.contains("<path>"), "stdout: {out}");
-        assert!(out.contains("<redacted>"), "stdout: {out}");
         if args.contains(&"--json") {
             let events: Vec<serde_json::Value> = out
                 .lines()
@@ -601,10 +594,19 @@ fn run_redacts_split_canaries_across_streamed_deltas() {
                 .filter_map(|event| event["delta"].as_str())
                 .collect();
             assert!(text.contains("split-ok"), "text: {text}");
+            assert!(text.contains("visible-text"), "text: {text}");
             assert!(text.contains("<path>"), "text: {text}");
             assert!(text.contains("<redacted>"), "text: {text}");
             assert!(thought.contains("<path>"), "thought: {thought}");
             assert!(thought.contains("<redacted>"), "thought: {thought}");
+        } else {
+            assert!(out.contains("split-ok"), "stdout: {out}");
+            assert!(
+                out.contains("visible-text"),
+                "stdout missing trailing text: {out}"
+            );
+            assert!(out.contains("<path>"), "stdout: {out}");
+            assert!(out.contains("<redacted>"), "stdout: {out}");
         }
     }
 }
