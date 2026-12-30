@@ -47,9 +47,11 @@ use agents_hub::{
 use async_trait::async_trait;
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
+mod abort;
 mod events;
 mod session;
 mod views;
+pub use abort::AbortSignal;
 #[cfg(test)]
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage, ToolCallStatusView};
@@ -619,8 +621,8 @@ impl AgentsHub {
         let approval = opened.approval;
         let turn_timeout = opened.turn_timeout;
         let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
-        let request = match Session::prepare_turn(&session, profile_name, request).await {
-            Ok(request) => request,
+        let (request, signal) = match Session::prepare_turn(&session, profile_name, request).await {
+            Ok(prepared) => prepared,
             Err(error) => {
                 return match close_session(session).await {
                     Ok(_) => Err(error),
@@ -637,6 +639,7 @@ impl AgentsHub {
             on_approval.as_ref(),
             approval.as_deref(),
             turn_timeout,
+            signal,
         )
         .await;
         let close_result = close_session(session).await;
@@ -655,17 +658,39 @@ impl AgentsHub {
         }
     }
 
-    /// Releases this hub boundary.
+    /// Reclaims every tracked live session before releasing this hub boundary.
     ///
     /// # Errors
-    /// Returns `HANDLE_CLOSED` when the hub is already closed.
+    /// Returns `HANDLE_CLOSED` when the hub is already closed, or the reclaim
+    /// refusal without disposing the hub so the caller can retry.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
+        reclaim_all(&this).await?;
         this.dispose();
         Ok(())
     }
+
+    /// Reclaims every tracked live session without releasing this hub.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is already closed, or the first
+    /// deterministic reclaim refusal from an active session.
+    pub async fn close_all(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        reclaim_all(&this).await.map(ReclaimProofView::from)
+    }
+}
+
+async fn reclaim_all(this: &Instance<AgentsHub>) -> Result<agents_hub::ReclaimProof, JsError> {
+    let hub = this.with(|value| value.hub.clone());
+    nsh_core::element::background(async move { hub.close_all().await })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)
 }
 
 fn probe_view(
@@ -1746,6 +1771,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -1786,6 +1812,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -1876,6 +1903,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -2056,6 +2084,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2071,12 +2100,13 @@ mod tests {
                 output_schema: Some(json!({"type": "object"})),
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
         .expect("valid structured-shot request");
         assert_eq!(
-            prepared,
+            prepared.0,
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
                 r#"{"task":true}"#.to_owned(),
                 json!({"type": "object"}),
@@ -2097,6 +2127,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2112,6 +2143,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2197,13 +2229,14 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
         .expect("agentic request");
         let started = Instant::now();
         let error = driver
-            .turn(request, &mut NullSink)
+            .turn(request.0, &mut NullSink)
             .await
             .expect_err("bounded turn must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -2606,6 +2639,7 @@ done
             output_schema: Some(serde_json::json!({"type": "object"})),
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -2624,7 +2658,7 @@ done
         let prompt_log = temp.path().join("prompts.log");
         let (session, driver_session) =
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
-        let request = Session::prepare_turn(
+        let (request, _signal) = Session::prepare_turn(
             &driver_session,
             SessionProfileView::PureReasoning,
             turn_request(Some(consent())),
@@ -2674,7 +2708,7 @@ done
                 list_model,
             )
             .await;
-            let request = Session::prepare_turn(
+            let (request, _signal) = Session::prepare_turn(
                 &driver_session,
                 SessionProfileView::PureReasoning,
                 turn_request(Some(consent())),

@@ -16,6 +16,7 @@ use nsh_core::element::{Answer, Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+use crate::abort::AbortSignal;
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN};
 use crate::views::{
     ApprovalAnswer, ApprovalRequestView, CapabilityView, ModelSelectionView, ModelView,
@@ -569,6 +570,18 @@ fn join_refusal<T>(
     joined.unwrap_or_else(|_| Err(Refused::from(Refusal::Internal)))
 }
 
+async fn cancel_on_abort(session: &Arc<dyn DriverSession>) -> Refused {
+    let cancel_error = match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+        Ok(Err(error)) => Some(error),
+        _ => None,
+    };
+    let dispatched = cancel_error
+        .as_ref()
+        .is_some_and(|error| error.prompt_dispatched)
+        || session.prompt_dispatched();
+    Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched)
+}
+
 pub(crate) async fn close_session(
     session: Arc<dyn DriverSession>,
 ) -> Result<ReclaimProof, Refused> {
@@ -583,7 +596,11 @@ pub(crate) async fn stream_turn(
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     approval: Option<&ApprovalBridge>,
     turn_timeout: Option<Duration>,
+    signal: Option<AbortSignal>,
 ) -> Result<TurnOutcomeView, JsError> {
+    if signal.as_ref().is_some_and(AbortSignal::aborted) {
+        return Err(refusal_to_js_error(cancel_on_abort(&session).await));
+    }
     let cancel_session = Arc::clone(&session);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
@@ -610,12 +627,14 @@ pub(crate) async fn stream_turn(
         approval_rx,
         cancel_session,
         turn_timeout,
+        signal,
     )
     .await
     .map(TurnOutcomeView::from)
     .map_err(refusal_to_js_error)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_frames<T>(
     mut task: BackgroundTask<Result<T, Refused>>,
     receiver: &mut mpsc::UnboundedReceiver<FrameView>,
@@ -624,6 +643,7 @@ async fn pump_frames<T>(
     mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
     session: Arc<dyn DriverSession>,
     turn_timeout: Option<Duration>,
+    signal: Option<AbortSignal>,
 ) -> Result<T, Refused> {
     let mut pending: Vec<PendingApproval> = Vec::new();
     let mut deadline =
@@ -641,6 +661,14 @@ async fn pump_frames<T>(
                     }
                 }
                 break result;
+            }
+            _ = async {
+                match signal.as_ref() {
+                    Some(signal) => signal.wait().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if signal.is_some() => {
+                break Err(cancel_on_abort(&session).await);
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -704,6 +732,9 @@ async fn pump_frames<T>(
             }
         }
     };
+    task.0.abort();
+    receiver.close();
+    while receiver.try_recv().is_ok() {}
     for pending in pending.drain(..) {
         let _ = pending.reply.send(Err(approval_unavailable()));
     }
@@ -752,7 +783,8 @@ impl Session {
         session: &Arc<dyn DriverSession>,
         profile: SessionProfileView,
         request: TurnRequestView,
-    ) -> Result<TurnRequest, JsError> {
+    ) -> Result<(TurnRequest, Option<AbortSignal>), JsError> {
+        let signal = request.signal;
         if request
             .profile
             .is_some_and(|requested| requested != profile)
@@ -835,7 +867,7 @@ impl Session {
                 .check_prelude(&pure.destination)
                 .map_err(refusal_to_js_error)?;
         }
-        Ok(request)
+        Ok((request, signal))
     }
 }
 
@@ -867,7 +899,7 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let request = Self::prepare_turn(&session, profile, request).await?;
+        let (request, signal) = Self::prepare_turn(&session, profile, request).await?;
         stream_turn(
             session,
             request,
@@ -875,6 +907,7 @@ impl Session {
             on_approval.as_ref(),
             approval.as_deref(),
             turn_timeout,
+            signal,
         )
         .await
     }
@@ -1284,6 +1317,7 @@ mod tests {
             None,
             Arc::new(ZombieDriver),
             None,
+            None,
         )
         .await;
         assert_eq!(outcome.expect("turn outcome"), 7);
@@ -1346,6 +1380,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_millis(20)),
+            None,
         )
         .await
         .expect_err("refused cancel must surface instead of TIMEOUT");
@@ -1378,6 +1413,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_millis(20)),
+            None,
         )
         .await
         .expect_err("bounded interactive turn must time out");
@@ -1493,6 +1529,7 @@ mod tests {
             output_schema: None,
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -1504,6 +1541,7 @@ mod tests {
             output_schema: Some(schema),
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -1512,7 +1550,7 @@ mod tests {
         let prompt = "\\ /Users/private/file api_key".to_owned();
         let output_schema = json!({"data": "x".repeat(70 * 1024)});
         let driver = gated_driver(CapabilitySupport::ProtocolUnsupported);
-        let prepared = Session::prepare_turn(
+        let (prepared, _signal) = Session::prepare_turn(
             &driver,
             SessionProfileView::StructuredShot,
             structured_request(&prompt, output_schema.clone()),
@@ -1529,7 +1567,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_turn_uses_pure_reasoning_support_for_prelude_gate() {
         let supported = gated_driver(CapabilitySupport::Supported);
-        let prepared = Session::prepare_turn(
+        let (prepared, _signal) = Session::prepare_turn(
             &supported,
             SessionProfileView::PureReasoning,
             pure_request(),
@@ -1554,9 +1592,10 @@ mod tests {
         let driver = gated_driver(CapabilitySupport::Supported);
         let mut pure = pure_request();
         pure.instructions = Some("caller @ instruction".to_owned());
-        let prepared = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
-            .await
-            .expect("pure request with instructions prepares");
+        let (prepared, _signal) =
+            Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
+                .await
+                .expect("pure request with instructions prepares");
         let TurnRequest::PureReasoning(pure) = prepared else {
             panic!("expected PureReasoning request");
         };
@@ -1564,7 +1603,7 @@ mod tests {
 
         let mut structured = structured_request(r#"{"task":true}"#, json!({"type": "object"}));
         structured.instructions = Some("structured @ instruction".to_owned());
-        let prepared =
+        let (prepared, _signal) =
             Session::prepare_turn(&driver, SessionProfileView::StructuredShot, structured)
                 .await
                 .expect("structured-shot request with instructions prepares");

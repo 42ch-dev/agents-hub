@@ -20,6 +20,8 @@ use nsh_core::element::{
 };
 use serde_json::Value;
 
+use crate::abort::AbortSignal;
+
 /// Exact session profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 #[non_exhaustive]
@@ -1556,6 +1558,9 @@ pub struct TurnRequestView {
     /// Ordered multimodal content blocks attached to an agentic turn.
     #[prop(default)]
     pub attachments: Vec<ContentBlockView>,
+    /// Optional Web `AbortSignal` that cooperatively cancels the turn.
+    #[prop(default)]
+    pub signal: Option<AbortSignal>,
 }
 
 impl TurnRequestView {
@@ -1569,6 +1574,7 @@ impl TurnRequestView {
             output_schema: None,
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -1611,6 +1617,13 @@ impl TurnRequestView {
     #[must_use]
     pub fn with_attachments(mut self, attachments: Vec<ContentBlockView>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// Replaces the optional cancellation signal.
+    #[must_use]
+    pub fn with_signal(mut self, signal: Option<AbortSignal>) -> Self {
+        self.signal = signal;
         self
     }
 }
