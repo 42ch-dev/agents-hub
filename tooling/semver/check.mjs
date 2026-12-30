@@ -478,8 +478,10 @@ export function checkManifests(rootDir) {
       }
       const source = readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8');
       const bins = binTargetNames(source);
-      if (bins.length > 1) {
-        errors.push(`agents-hub: at most one \`[[bin]]\` target may ship (found ${bins.length})`);
+      if (bins.length !== 1) {
+        errors.push(
+          `agents-hub: exactly one \`[[bin]]\` target named "agents-hub" must ship (found ${bins.length})`,
+        );
       }
       for (const name of bins) {
         if (name !== 'agents-hub') {

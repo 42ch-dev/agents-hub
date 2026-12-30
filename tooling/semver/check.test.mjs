@@ -25,14 +25,18 @@ const workspace = (root, version = '0.2.0', extra = '') =>
     `[workspace]\n[workspace.package]\nversion = "${version}"\n${extra}`,
   );
 
+const AGENTS_HUB_BIN =
+  '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\nrequired-features = ["cli"]\ndoc = false\n';
+
 const crateToml = (
   root,
   name,
-  { publish = 'true', deps = '', devDeps = '', features = '', extra = '' } = {},
+  { publish = 'true', deps = '', devDeps = '', features = '', extra = '', bin = true } = {},
 ) => {
   const dir = join(root, 'crates', name);
   mkdirSync(dir, { recursive: true });
   const body = [
+    name === 'agents-hub' && bin ? AGENTS_HUB_BIN : '',
     `[package]\nname = "${name}"\nversion.workspace = true\npublish = ${publish}\n`,
     features && `[features]\n${features}\n`,
     `[dependencies]\n${deps}\n`,
@@ -61,11 +65,7 @@ const cleanFixture = (root) => {
     const deps = PUBLIC_DEPS[name]
       .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
       .join('');
-    const extra =
-      name === 'agents-hub'
-        ? '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\nrequired-features = ["cli"]\ndoc = false\n'
-        : '';
-    crateToml(root, name, { deps, extra });
+    crateToml(root, name, { deps });
   }
   for (const name of PRIVATE_CRATES) {
     crateToml(root, name, {
@@ -182,9 +182,10 @@ test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean 
 
   for (const [label, mutate, terms] of [
     ['fixture feature', (r) => crateToml(r, 'agents-hub', { features: 'fixture = []\n' }), ['agents-hub', 'fixture']],
-    ['probe [[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
-    ['multiple [[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\n\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/other.rs"\n' }), ['agents-hub', '[[bin]]']],
-    ['[[bin]] with comment', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['missing [[bin]]', (r) => crateToml(r, 'agents-hub', { bin: false }), ['agents-hub', '[[bin]]']],
+    ['probe [[bin]]', (r) => crateToml(r, 'agents-hub', { bin: false, extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['multiple [[bin]]', (r) => crateToml(r, 'agents-hub', { bin: false, extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\n\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/other.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['[[bin]] with comment', (r) => crateToml(r, 'agents-hub', { bin: false, extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
     ['non-SemVer workspace', (r) => workspace(r, '0.2'), ['SemVer']],
   ]) {
     const root = fixture(cleanFixture);
@@ -193,8 +194,8 @@ test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean 
   }
 
   for (const [label, crate, opts] of [
-    ['single agents-hub [[bin]]', 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\nrequired-features = ["cli"]\ndoc = false\n' }],
-    ['commented [[bin]]', 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\n# [[bin]]\n' }],
+    ['single agents-hub [[bin]]', 'agents-hub', { bin: false, extra: AGENTS_HUB_BIN }],
+    ['commented [[bin]]', 'agents-hub', { extra: '\n# [[bin]]\n' }],
     ['nshm [[bin]]', 'agents-hub-nshm', { deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n', extra: '\n[[bin]]\nname = "nshm-latency-fixture"\npath = "src/bin/nshm-latency-fixture.rs"\n' }],
   ]) {
     const root = fixture(cleanFixture);

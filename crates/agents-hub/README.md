@@ -12,7 +12,16 @@
 
 Run `cargo add agents-hub` to install with default features `all-drivers` and `cli`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`, which also disables the `cli` feature and its binary. Rust edition 2024, MSRV `1.89`.
 
-Need a no-Rust entry point? `cargo install agents-hub` installs the `agents-hub` CLI (`doctor`, `run`, `serve`) from this crate, alongside zero-dependency Node.js/Python stdio clients. See the [CLI reference](https://github.com/42ch-dev/agents-hub/blob/main/docs/cli.md) and [stdio clients](https://github.com/42ch-dev/agents-hub/blob/main/examples/stdio-clients/README.md).
+## CLI quickstart
+
+Need a no-Rust entry point? `cargo install agents-hub` installs the `agents-hub` CLI (`doctor`, `run`, `serve`) from this crate:
+
+```sh
+cargo install agents-hub
+agents-hub doctor
+```
+
+`doctor` runs a prompt-free diagnosis. See the [CLI reference](https://github.com/42ch-dev/agents-hub/blob/main/docs/cli.md) and [stdio clients](https://github.com/42ch-dev/agents-hub/blob/main/examples/stdio-clients/README.md) for `run`, `serve`, and zero-dependency Node.js/Python clients.
 
 ## Minimal example
 
