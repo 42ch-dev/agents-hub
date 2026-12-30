@@ -877,15 +877,20 @@ impl Driver for OmpStructuredShotDriver {
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
+        validate_transport(&binding.transport)
+            .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
         let launch_args = compose_launch_args(
             HEADLESS_ARGS,
             HEADLESS_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
-        let guard = TurnGuard::new(None, None)?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let guard = TurnGuard::new(None, None)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let mut args: Vec<OsString> = launch_args.into_iter().map(OsString::from).collect();
         args.push(OsString::from("--version"));
         let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
@@ -944,7 +949,10 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -955,7 +963,7 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         if options.profile != SessionProfile::StructuredShot {
-            return Err(Refusal::Unsupported.into());
+            return Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew));
         }
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
@@ -965,31 +973,39 @@ impl Driver for OmpStructuredShotDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
+        validate_transport(&binding.transport)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         compose_launch_args(
             HEADLESS_ARGS,
             HEADLESS_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
                 "omp headless working directory is missing",
             )
+            .with_stage(FailureStage::SessionNew)
         })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "omp headless working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         if let Some(model) = &options.model {
-            validate_model_selection(model)?;
+            validate_model_selection(model)
+                .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         }
         if let Some(effort) = &options.reasoning_effort {
-            validate_effort(effort)?;
+            validate_effort(effort)
+                .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         }
         let reasoning_effort = options.reasoning_effort.clone().or_else(|| {
             options
@@ -1226,8 +1242,10 @@ impl OmpStructuredShotSession {
         task: crate::StructuredShotTask,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let overlay = render_overlay(self.model.as_ref())?;
-        let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
+        let overlay = render_overlay(self.model.as_ref())
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+        let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--config"));
         args.push(OsString::from(guard.overlay_path()));
@@ -3125,6 +3143,39 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
     }
+    #[tokio::test]
+    async fn public_preconditions_carry_prelude_and_prompt_stages() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let session = test_session(root.path(), None);
+        let error = session.attest().await.expect_err("attest unsupported");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("wrong request must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut (),
+            )
+            .await
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+    }
+
     #[test]
     fn diagnostic_structured_shot_wiring_carries_exit_code_and_stage() {
         let refusal = super::outcome_for_exit(Some(2), None, false).expect_err("schema rejection");

@@ -858,9 +858,11 @@ fn map_mcp_servers(
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise HTTP MCP transport",
-                    ));
+                    )
+                    .with_stage(FailureStage::SessionNew));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -874,9 +876,11 @@ fn map_mcp_servers(
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise SSE MCP transport",
-                    ));
+                    )
+                    .with_stage(FailureStage::SessionNew));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -1157,16 +1161,20 @@ async fn spawn_acp(
     let verified = registry.resolve(runtime)?;
     let binding = verified
         .binding_matching(profile, binding_id, transport)
-        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no matching ACP binding"))?;
+        .ok_or_else(|| {
+            refused(Refusal::Unsupported, "runtime has no matching ACP binding")
+                .with_stage(FailureStage::SessionNew)
+        })?;
     let Transport::Acp { args } = &binding.transport else {
-        return Err(refused(
-            Refusal::Unsupported,
-            "runtime transport is not ACP",
-        ));
+        return Err(
+            refused(Refusal::Unsupported, "runtime transport is not ACP")
+                .with_stage(FailureStage::SessionNew),
+        );
     };
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
-    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
+    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
     let os_args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: &program,
@@ -1508,7 +1516,8 @@ impl AcpDriver {
                     ) {
                         Ok(servers) => servers,
                         Err(error) => {
-                            let _ = ready_tx.send(Err(error));
+                            let _ = ready_tx
+                                .send(Err(error.with_default_stage(FailureStage::SessionNew)));
                             return Ok(());
                         }
                     };
@@ -1794,7 +1803,8 @@ impl Driver for AcpDriver {
             &self.transport(),
             &[],
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
 
         let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
@@ -1914,7 +1924,10 @@ impl Driver for AcpDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -1982,8 +1995,8 @@ impl AcpSession {
             self.connection.send_request(request).block_task(),
         )
         .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(map_acp_error)?;
+        .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Catalog))?
+        .map_err(|error| map_acp_error(error).with_default_stage(FailureStage::Catalog))?;
         if !response.config_options.is_empty() {
             *config_options = Some(response.config_options);
         } else if let Some(options) = config_options.as_mut()
@@ -2016,12 +2029,14 @@ impl AcpSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "ACP set_model does not accept a service tier override",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
-        crate::contracts::validate_model_switch(&selection)?;
+        crate::contracts::validate_model_switch(&selection)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let _switch = self.shared.switch.lock().await;
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         if self
             .shared
@@ -2033,7 +2048,8 @@ impl AcpSession {
             return Err(refused(
                 Refusal::InvalidInput,
                 "cannot switch models during an active turn",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
         let mut config_options = self
             .shared
@@ -2046,7 +2062,8 @@ impl AcpSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "ACP session does not advertise a model config option",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         };
         let model_option_id = model_option.id.clone();
         let thought_option_id = if selection.reasoning_effort.is_some() {
@@ -2056,7 +2073,8 @@ impl AcpSession {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP session does not advertise a thought level config option",
-                    ));
+                    )
+                    .with_stage(FailureStage::Catalog));
                 }
             }
         } else {
@@ -2084,7 +2102,7 @@ impl AcpSession {
     /// Returned models pass through the catalog model sanitizer.
     pub async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let models = self
             .shared
@@ -2104,7 +2122,7 @@ impl AcpSession {
     /// The returned model passes through the catalog model sanitizer.
     pub async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let models = self
             .shared
@@ -2585,6 +2603,59 @@ mod tests {
         ));
         assert_eq!(refusal.code, Refusal::ProtocolError);
         assert_eq!(refusal.message, "ACP peer returned an error");
+    }
+
+    #[tokio::test]
+    async fn public_model_preconditions_carry_catalog_stage() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        session.closed.store(true, Ordering::SeqCst);
+        let error = session
+            .advertised_models()
+            .await
+            .expect_err("closed advertised_models must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .current_model()
+            .await
+            .expect_err("closed current_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .set_model(ModelSelection::new("model"))
+            .await
+            .expect_err("closed set_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+    }
+
+    #[test]
+    fn mcp_setup_failures_carry_session_new_stage() {
+        use agent_client_protocol::v1::schema::McpCapabilities;
+
+        let http_server = crate::McpServer::new(
+            "remote",
+            crate::McpTransport::Http {
+                url: "https://mcp.invalid".to_owned(),
+                header_env_keys: Vec::new(),
+            },
+        );
+        let error = map_mcp_servers(vec![http_server.clone()], &AgentCapabilities::new(), &[])
+            .expect_err("HTTP transport requires peer capability");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+
+        let capable =
+            AgentCapabilities::new().mcp_capabilities(McpCapabilities::new().http(true).sse(true));
+        let header_server = crate::McpServer::new(
+            "remote",
+            crate::McpTransport::Http {
+                url: "https://mcp.invalid".to_owned(),
+                header_env_keys: vec!["Authorization=API_KEY".to_owned()],
+            },
+        );
+        let invalid_env = [("API_KEY".to_owned(), "bad\nvalue".to_owned())];
+        let error = map_mcp_servers(vec![header_server], &capable, &invalid_env)
+            .expect_err("invalid header env value must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
     }
 
     #[test]

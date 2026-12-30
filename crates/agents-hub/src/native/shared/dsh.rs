@@ -297,7 +297,7 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(transport, Transport::NativeSdk { sdk: Sdk::Dsh, .. }) {
         Ok(())
     } else {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew))
     }
 }
 
@@ -1262,19 +1262,23 @@ impl Driver for DshDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let catalog = verified
-            .catalog_binding()
-            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
-        if !matches!(catalog.source, CatalogSource::DshDumpConfig) {
-            return Err(refused(
-                Refusal::Unsupported,
-                "runtime catalog source is not dsh dump config",
-            ));
+        async {
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let catalog = verified
+                .catalog_binding()
+                .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
+            if !matches!(catalog.source, CatalogSource::DshDumpConfig) {
+                return Err(refused(
+                    Refusal::Unsupported,
+                    "runtime catalog source is not dsh dump config",
+                ));
+            }
+            validate_transport(&catalog.transport)?;
+            dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await
         }
-        validate_transport(&catalog.transport)?;
-        dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn probe(
@@ -1298,17 +1302,23 @@ impl Driver for DshDriver {
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
             SEALED_ARGS,
             SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Refuse,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = std::env::temp_dir();
-        let session_id = mint_session_id()?;
-        let (resolved_provider, resolved_model) = resolve_model(&verified, None).await?;
+        let session_id = mint_session_id()
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let (resolved_provider, resolved_model) = resolve_model(&verified, None)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let connected = spawn_connected(
             &verified,
             &cwd,
@@ -1362,7 +1372,10 @@ impl Driver for DshDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -1393,21 +1406,27 @@ impl DshDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
             SEALED_ARGS,
             SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Refuse,
-        )?;
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let cwd = std::fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(Refusal::InvalidInput, "DSH working directory is missing")
+                .with_stage(FailureStage::SessionNew)
+        })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "DSH working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let handle = SessionHandle::mint();
         let resume_pending = options.resume.is_some();
@@ -1420,10 +1439,12 @@ impl DshDriver {
         let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let session_id = match options.resume {
             Some(token) => token,
-            None => mint_session_id()?,
+            None => mint_session_id()
+                .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?,
         };
-        let (resolved_provider, resolved_model) =
-            resolve_model(&verified, options.model.as_ref()).await?;
+        let (resolved_provider, resolved_model) = resolve_model(&verified, options.model.as_ref())
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let reasoning_effort = options.reasoning_effort.as_deref().or_else(|| {
             options
                 .model
@@ -1923,9 +1944,9 @@ impl Session for DshSession {
 
     async fn attest(&self) -> Result<Attestation, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PreludeSeal));
         }
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(

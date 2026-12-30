@@ -16,7 +16,7 @@ use super::capability::{
     CapabilitySupport, HostAuthStatus, PureReasoningSupport, StructuredShotSupport,
 };
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
-use super::refusal::{Refusal, Refused};
+use super::refusal::{FailureStage, Refusal, Refused};
 
 /// The consent-bound destination of a pure reasoning turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1549,25 +1549,36 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
     }
 
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        self.inner.advertised_models().await
+        self.inner
+            .advertised_models()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
-        self.inner.current_model().await
+        self.inner
+            .current_model()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
-        self.inner.set_model(selection).await
+        self.inner
+            .set_model(selection)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         self.queue.entered.wait().await;
         let mut steer = std::pin::pin!(self.inner.steer(prompt));
         if let Some(result) = poll_once(steer.as_mut()).await {
-            return result;
+            return result.map_err(|error| error.with_default_stage(FailureStage::PromptDispatch));
         }
         let _guard = self.queue.begin_steer();
-        steer.await
+        steer
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -1575,7 +1586,10 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        self.inner.attest().await
+        self.inner
+            .attest()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(
@@ -1583,7 +1597,14 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        self.inner.turn(request, sink).await
+        self.inner.turn(request, sink).await.map_err(|error| {
+            let stage = if error.prompt_dispatched {
+                FailureStage::Stream
+            } else {
+                FailureStage::PromptDispatch
+            };
+            error.with_default_stage(stage)
+        })
     }
 
     fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream {
@@ -1594,14 +1615,19 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         self.queue.entered.wait().await;
         let mut cancel = std::pin::pin!(self.inner.cancel());
         if let Some(result) = poll_once(cancel.as_mut()).await {
-            return result;
+            return result.map_err(|error| error.with_default_stage(FailureStage::Cancel));
         }
         let _guard = self.queue.request_cancel();
-        cancel.await
+        cancel
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Cancel))
     }
 
     async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused> {
-        self.inner.close().await
+        self.inner
+            .close()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Reclaim))
     }
 }
 
@@ -1780,7 +1806,7 @@ impl TurnStream {
         while let Ok(Some(_)) = self.next_frame().await {}
         match self.queue.outcome() {
             Some(outcome) => outcome,
-            None => Err(Refusal::Internal.into()),
+            None => Err(Refused::from(Refusal::Internal).with_stage(FailureStage::Stream)),
         }
     }
 }
@@ -1795,12 +1821,18 @@ impl Drop for TurnStream {
 }
 
 fn clone_refusal(error: &Refused) -> Refused {
-    Refused {
-        code: error.code,
-        message: error.message.clone(),
-        source: None,
-        prompt_dispatched: error.prompt_dispatched,
+    let mut cloned = Refused::new(error.code, error.message.clone())
+        .with_prompt_dispatched(error.prompt_dispatched);
+    if let Some(exit_code) = error.exit_code() {
+        cloned = cloned.with_exit_code(exit_code);
     }
+    if let Some(protocol_code) = error.protocol_code() {
+        cloned = cloned.with_protocol_code(protocol_code);
+    }
+    if let Some(stage) = error.stage() {
+        cloned = cloned.with_stage(stage);
+    }
+    cloned
 }
 
 /// A concrete headless driver implementation.
@@ -3251,7 +3283,7 @@ pub trait Driver: Send + Sync {
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
         let _ = (runtime, registry);
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::Catalog))
     }
     /// Opens a session for a verified runtime after shared admission.
     ///
@@ -3318,10 +3350,14 @@ where
     Fut: Future<Output = Result<Box<dyn Session>, Refused>>,
 {
     if HUB_OPEN.try_with(|()| ()).is_ok() {
-        return raw(options).await;
+        return raw(options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew));
     }
     let timeout = admit(driver, &options)?;
-    let session = raw(options).await?;
+    let session = raw(options)
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
     Ok(bound_session(session, timeout))
 }
 
@@ -3330,7 +3366,8 @@ pub(crate) fn admit<D: Driver + ?Sized>(
     driver: &D,
     options: &SessionOptions,
 ) -> Result<Option<Duration>, Refused> {
-    validate_admission(driver, options)?;
+    validate_admission(driver, options)
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
     Ok(options.timeout)
 }
 
@@ -3397,7 +3434,7 @@ pub trait Session: Send + Sync {
     /// or a deterministic refusal when the switch is rejected.
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         let _ = selection;
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::Catalog))
     }
     /// Delivers a mid-turn steering prompt to the active turn.
     ///
@@ -3406,7 +3443,7 @@ pub trait Session: Send + Sync {
     /// Returns `UNSUPPORTED` when the session cannot steer an active turn.
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         let _ = prompt;
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch))
     }
     /// Returns PureReasoning-scoped seal and attestation support levels.
     fn pure_reasoning_support(&self) -> PureReasoningSupport {

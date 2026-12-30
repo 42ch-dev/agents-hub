@@ -478,7 +478,8 @@ async fn read_catalog(
     let binding = verified
         .catalog_binding()
         .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
-    validate_transport(&binding.transport)?;
+    validate_transport(&binding.transport)
+        .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
     let launch_args = compose_launch_args(
         RPC_ARGS,
         RPC_SEALED_OPTIONS,
@@ -614,16 +615,21 @@ impl Driver for PiRpcDriver {
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
             RPC_ARGS,
             RPC_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &[]).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &[])
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
         let session = new_session(stdin, process, self.timeouts, false);
         let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
@@ -682,7 +688,10 @@ impl Driver for PiRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -700,7 +709,9 @@ impl Driver for PiRpcDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let persistent =
             self.persistent_sessions || options.persist_session || options.resume.is_some();
@@ -708,34 +719,45 @@ impl Driver for PiRpcDriver {
             options.resume.as_deref(),
             options.model.as_ref(),
             persistent,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
         let launch_args = compose_launch_args(
             &base_refs,
             RPC_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
-        let cwd = fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(Refusal::InvalidInput, "pi RPC working directory is missing")
+                .with_stage(FailureStage::SessionNew)
+        })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "pi RPC working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &env_overlay).await?;
         let session = new_session(stdin, process, self.timeouts, persistent);
         let startup = async {
-            session.handshake(options.model.as_ref()).await?;
+            session
+                .handshake(options.model.as_ref())
+                .await
+                .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
             if let Some(effort) = options.reasoning_effort.as_deref().or_else(|| {
                 options
                     .model
                     .as_ref()
                     .and_then(|selection| selection.reasoning_effort.as_deref())
             }) {
-                session.set_thinking_level(effort).await?;
+                session
+                    .set_thinking_level_locked(effort)
+                    .await
+                    .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
             }
             Ok::<(), Refused>(())
         }
@@ -1646,48 +1668,52 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` when `provider` is missing or either field is
     /// unsafe, or a protocol/auth refusal if the RPC command fails.
     pub async fn set_model(&self, selection: &ModelSelection) -> Result<(), Refused> {
-        validate_model_selection(selection)?;
-        if let Some(effort) = selection.reasoning_effort.as_deref() {
-            validate_effort_level(effort)?;
-        }
-        let provider = selection.provider.as_deref().ok_or_else(|| {
-            refused(
-                Refusal::InvalidInput,
-                "pi RPC set_model requires an explicit provider",
+        async {
+            validate_model_selection(selection)?;
+            if let Some(effort) = selection.reasoning_effort.as_deref() {
+                validate_effort_level(effort)?;
+            }
+            let provider = selection.provider.as_deref().ok_or_else(|| {
+                refused(
+                    Refusal::InvalidInput,
+                    "pi RPC set_model requires an explicit provider",
+                )
+            })?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let _turning = self.turning.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let id = self.next_id("model");
+            let mut extra = Map::new();
+            extra.insert("provider".to_owned(), Value::String(provider.to_owned()));
+            extra.insert(
+                "modelId".to_owned(),
+                Value::String(selection.model_id.clone()),
+            );
+            let mut guard = self.process.lock().await;
+            let Some(process) = guard.as_mut() else {
+                return Err(protocol_error("pi RPC process is not running"));
+            };
+            request(
+                &self.stdin,
+                process,
+                &id,
+                "set_model",
+                extra,
+                self.timeouts.command,
             )
-        })?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            .await?;
+            if let Some(effort) = selection.reasoning_effort.as_deref() {
+                drop(guard);
+                self.set_thinking_level_locked(effort).await?;
+            }
+            Ok(())
         }
-        let _turning = self.turning.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
-        }
-        let id = self.next_id("model");
-        let mut extra = Map::new();
-        extra.insert("provider".to_owned(), Value::String(provider.to_owned()));
-        extra.insert(
-            "modelId".to_owned(),
-            Value::String(selection.model_id.clone()),
-        );
-        let mut guard = self.process.lock().await;
-        let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
-        };
-        request(
-            &self.stdin,
-            process,
-            &id,
-            "set_model",
-            extra,
-            self.timeouts.command,
-        )
-        .await?;
-        if let Some(effort) = selection.reasoning_effort.as_deref() {
-            drop(guard);
-            self.set_thinking_level_locked(effort).await?;
-        }
-        Ok(())
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     /// Sets the active session's thinking level via the `set_thinking_level` RPC command.
@@ -1697,15 +1723,19 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` when `level` is unsafe, or a protocol/auth
     /// refusal if the RPC command fails.
     pub async fn set_thinking_level(&self, level: &str) -> Result<(), Refused> {
-        validate_effort_level(level)?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+        async {
+            validate_effort_level(level)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let _turning = self.turning.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            self.set_thinking_level_locked(level).await
         }
-        let _turning = self.turning.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
-        }
-        self.set_thinking_level_locked(level).await
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn set_thinking_level_locked(&self, level: &str) -> Result<(), Refused> {
@@ -1893,7 +1923,10 @@ impl Session for PiRpcSession {
     }
 
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        let providers = self.available_models().await?;
+        let providers = self
+            .available_models()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         Ok(providers
             .into_iter()
             .flat_map(|provider| {
@@ -1909,7 +1942,8 @@ impl Session for PiRpcSession {
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         Ok(self
             .current_destination()
-            .await?
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?
             .map(|(provider, model_id)| {
                 ModelInfo::new(model_id, None, None).with_provider(Some(provider))
             }))
@@ -1920,13 +1954,14 @@ impl Session for PiRpcSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "pi RPC set_model does not accept a service tier override",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
         PiRpcSession::set_model(self, &selection).await
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(
@@ -2066,9 +2101,9 @@ impl Session for PiRpcSession {
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
             self.cancel_requested.store(false, Ordering::Release);
-            return Err(
-                error.with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
-            );
+            return Err(error
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
@@ -3167,6 +3202,40 @@ done
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
         assert_eq!(error.protocol_code(), Some(-32088));
+    }
+
+    #[tokio::test]
+    async fn public_preconditions_carry_prelude_and_model_stages() {
+        let session = test_session();
+        let error = session.attest().await.expect_err("attest unsupported");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+
+        let error = session
+            .set_model(&ModelSelection::new("missing-provider"))
+            .await
+            .expect_err("missing provider must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .set_model(&ModelSelection::new("model").with_provider(Some("provider".to_owned())))
+            .await
+            .expect_err("closed set_model must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .set_thinking_level("low")
+            .await
+            .expect_err("closed thinking must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .current_model()
+            .await
+            .expect_err("closed current_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
     }
 
     #[tokio::test]

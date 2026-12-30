@@ -145,6 +145,7 @@ impl AgentsHub {
             .find(|(candidate, _)| same_transport(candidate, transport))
             .map(|(_, driver)| driver.clone())
             .ok_or_else(|| missing_driver(transport))
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))
     }
 
     /// Resolves a token that was issued by this hub's runtime registry.
@@ -152,9 +153,9 @@ impl AgentsHub {
     /// # Errors
     /// Returns `UNKNOWN_RUNTIME` for a token this registry never issued.
     pub fn runtime_handle(&self, token: &str) -> Result<RuntimeHandle, Refused> {
-        self.registry
-            .lookup(token)
-            .ok_or_else(|| Refusal::UnknownRuntime.into())
+        self.registry.lookup(token).ok_or_else(|| {
+            Refused::from(Refusal::UnknownRuntime).with_stage(FailureStage::Discovery)
+        })
     }
 
     /// Reads the hub manifest: the override from [`Self::with_manifest`] when
@@ -482,16 +483,24 @@ impl AgentsHub {
         let verified = self.registry.resolve(runtime)?;
         if let Some(id) = binding_id {
             if id.trim().is_empty() {
-                return Err(Refusal::InvalidInput.into());
+                return Err(
+                    Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
+                );
             }
             let binding = verified
                 .bindings
                 .iter()
                 .find(|binding| binding.id == id && binding.profiles.contains(&profile))
-                .ok_or_else(|| Refused::from(Refusal::InvalidInput))?;
-            let driver = self.driver(&binding.transport)?;
+                .ok_or_else(|| {
+                    Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
+                })?;
+            let driver = self
+                .driver(&binding.transport)
+                .map_err(|error| error.with_stage(FailureStage::SessionNew))?;
             if !driver.supported_profiles().contains(&profile) {
-                return Err(Refusal::Unsupported.into());
+                return Err(
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+                );
             }
             return Ok((binding.clone(), driver));
         }
@@ -502,14 +511,18 @@ impl AgentsHub {
                     return Ok((binding.clone(), driver));
                 }
                 Ok(_) => {
-                    first_error.get_or_insert_with(|| Refused::from(Refusal::Unsupported));
+                    first_error.get_or_insert_with(|| {
+                        Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+                    });
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        Err(first_error.unwrap_or_else(|| Refused::from(Refusal::Unsupported)))
+        Err(first_error.unwrap_or_else(|| {
+            Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+        }))
     }
 
     fn profile_driver(
@@ -519,6 +532,7 @@ impl AgentsHub {
     ) -> Result<Arc<dyn Driver>, Refused> {
         self.resolve_profile_binding(runtime, profile, None)
             .map(|(_, driver)| driver)
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))
     }
 
     /// Returns the declared capabilities of the driver bound to `profile`.
@@ -556,7 +570,10 @@ impl AgentsHub {
         &self,
         runtime: &RuntimeHandle,
     ) -> Result<Vec<SessionProfile>, Refused> {
-        let verified = self.registry.resolve(runtime)?;
+        let verified = self
+            .registry
+            .resolve(runtime)
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         Ok(SessionProfile::ALL
             .iter()
             .copied()
@@ -610,10 +627,15 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        let (binding, driver) = self.resolve_profile_binding(runtime, profile, None)?;
+        let (binding, driver) = self
+            .resolve_profile_binding(runtime, profile, None)
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let result = driver.probe(runtime, &self.registry, profile).await;
+        let result = driver
+            .probe(runtime, &self.registry, profile)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Startup));
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
             "probe",
@@ -646,12 +668,15 @@ impl AgentsHub {
         binding_id: &str,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        let (binding, driver) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        let (binding, driver) = self
+            .resolve_profile_binding(runtime, profile, Some(binding_id))
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
         let result = driver
             .probe_binding(runtime, &self.registry, profile, Some(&binding.id))
-            .await;
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Startup));
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
             "probe",
@@ -683,7 +708,9 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         profile: SessionProfile,
     ) -> Result<HostAuthStatus, Refused> {
-        let (binding, _) = self.resolve_profile_binding(runtime, profile, None)?;
+        let (binding, _) = self
+            .resolve_profile_binding(runtime, profile, None)
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         Ok(self
             .host_auth
             .lock()
@@ -705,7 +732,9 @@ impl AgentsHub {
         binding_id: &str,
         profile: SessionProfile,
     ) -> Result<HostAuthStatus, Refused> {
-        let (binding, _) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        let (binding, _) = self
+            .resolve_profile_binding(runtime, profile, Some(binding_id))
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         Ok(self
             .host_auth
             .lock()
@@ -739,8 +768,13 @@ impl AgentsHub {
     /// a tier/reason-only message when no readable catalog exists, or the
     /// driver's deterministic catalog refusal.
     pub async fn list_models(&self, runtime: &RuntimeHandle) -> Result<ModelCatalog, Refused> {
-        self.registry.revalidate(runtime)?;
-        let verified = self.registry.resolve(runtime)?;
+        self.registry
+            .revalidate(runtime)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
+        let verified = self
+            .registry
+            .resolve(runtime)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let Some(catalog) = verified.catalog_binding() else {
             let (tier, reason) = self.unbound_catalog_tier(&verified);
             return Err(catalog_refusal(tier, reason));
@@ -855,23 +889,30 @@ impl AgentsHub {
         binding_id: Option<&str>,
         profile: SessionProfile,
     ) -> Result<ProfileBindingAdaptation, Refused> {
-        let verified = self.registry.resolve(runtime)?;
+        let verified = self
+            .registry
+            .resolve(runtime)
+            .map_err(|error| error.with_default_stage(FailureStage::Discovery))?;
         let selected_binding = match binding_id {
             Some(id) => {
                 if id.trim().is_empty() {
-                    return Err(Refusal::InvalidInput.into());
+                    return Err(
+                        Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Discovery)
+                    );
                 }
                 verified
                     .bindings
                     .iter()
                     .find(|binding| binding.id == id && binding.profiles.contains(&profile))
-                    .ok_or_else(|| Refused::from(Refusal::InvalidInput))?
+                    .ok_or_else(|| {
+                        Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Discovery)
+                    })?
             }
             None => {
                 let mut candidates = verified.bindings_for_profile(profile).into_iter();
-                let first = candidates
-                    .next()
-                    .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+                let first = candidates.next().ok_or_else(|| {
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::Discovery)
+                })?;
                 // Match resolve_profile_binding order by preferring the first runnable binding,
                 // while still returning DriverNotRegistered metadata when none is registered.
                 if self
@@ -906,7 +947,7 @@ impl AgentsHub {
             .profile_bindings
             .into_iter()
             .find(|row| row.binding == selected_binding.id && row.profile == profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))
+            .ok_or_else(|| Refused::from(Refusal::Unsupported).with_stage(FailureStage::Discovery))
     }
 
     /// Returns one unified adaptation row for the first runnable binding owning `profile`,
@@ -967,6 +1008,7 @@ impl AgentsHub {
         let cwd = match canonical_cwd(&options.cwd) {
             Ok(cwd) => cwd,
             Err(error) => {
+                let error = error.with_default_stage(FailureStage::SessionNew);
                 #[cfg(feature = "tracing")]
                 crate::trace_events::emit(
                     "open",
@@ -985,6 +1027,7 @@ impl AgentsHub {
             match self.resolve_profile_binding(runtime, profile, requested_binding.as_deref()) {
                 Ok(resolved) => resolved,
                 Err(error) => {
+                    let error = error.with_default_stage(FailureStage::SessionNew);
                     #[cfg(feature = "tracing")]
                     crate::trace_events::emit(
                         "open",
@@ -1027,6 +1070,7 @@ impl AgentsHub {
         {
             Ok(session) => session,
             Err(error) => {
+                let error = error.with_default_stage(FailureStage::SessionNew);
                 self.record_open_auth_failure(runtime, &binding_id, &error);
                 #[cfg(feature = "tracing")]
                 crate::trace_events::emit(
@@ -1326,7 +1370,11 @@ impl Session for BoundedSession {
     }
 
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        let models = self.inner.advertised_models().await?;
+        let models = self
+            .inner
+            .advertised_models()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         Ok(models
             .into_iter()
             .filter_map(crate::catalog::sanitize_model)
@@ -1334,17 +1382,28 @@ impl Session for BoundedSession {
     }
 
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
-        let model = self.inner.current_model().await?;
+        let model = self
+            .inner
+            .current_model()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         Ok(model.and_then(crate::catalog::sanitize_model))
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
-        crate::contracts::validate_model_switch(&selection)?;
-        self.inner.set_model(selection).await
+        crate::contracts::validate_model_switch(&selection)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
+        self.inner
+            .set_model(selection)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
-        self.inner.steer(prompt).await
+        self.inner
+            .steer(prompt)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -1352,7 +1411,11 @@ impl Session for BoundedSession {
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        let result = self.inner.attest().await;
+        let result = self
+            .inner
+            .attest()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal));
         match &result {
             Ok(_) => self.record_auth_success(),
             Err(error) => self.record_auth_failure(error),
@@ -1382,7 +1445,11 @@ impl Session for BoundedSession {
     async fn cancel(&self) -> Result<(), Refused> {
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let result = self.inner.cancel().await;
+        let result = self
+            .inner
+            .cancel()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Cancel));
         #[cfg(feature = "tracing")]
         self.emit_trace(
             "cancel",
@@ -1397,7 +1464,11 @@ impl Session for BoundedSession {
     async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let result = self.inner.close().await;
+        let result = self
+            .inner
+            .close()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Reclaim));
         if result.is_ok()
             && let Some((tracker, id)) = &self.tracker
         {
@@ -1433,7 +1504,10 @@ impl BoundedSession {
                     biased;
                     guard = self.admission.lock() => guard,
                     () = tokio::time::sleep_until(deadline) => {
-                        return Err(Refusal::Timeout.into());
+                        return Err(
+                            Refused::from(Refusal::Timeout)
+                                .with_stage(FailureStage::PromptDispatch),
+                        );
                     }
                 }
             }
@@ -1445,7 +1519,7 @@ impl BoundedSession {
             return result;
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err(Refusal::Timeout.into());
+            return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::PromptDispatch));
         }
         let turn = self.inner.turn(request, sink);
         tokio::pin!(turn);
@@ -1507,10 +1581,12 @@ impl BoundedSession {
                                 Err(error.with_prompt_dispatched(dispatched))
                             }
                             _ => Err(Refused::from(Refusal::Timeout)
+                                .with_stage(FailureStage::Cancel)
                                 .with_prompt_dispatched(prompt_dispatched)),
                         }
                     }
                     Err(_) => Err(Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Cancel)
                         .with_prompt_dispatched(self.inner.prompt_dispatched())),
                 }
             }
@@ -1581,9 +1657,10 @@ fn missing_driver(transport: &Transport) -> Refused {
 /// # Errors
 /// Returns `INVALID_INPUT` when the path cannot be canonicalized or is not a directory.
 pub fn canonical_cwd(cwd: &Path) -> Result<PathBuf, Refused> {
-    let cwd = std::fs::canonicalize(cwd).map_err(|_| Refused::from(Refusal::InvalidInput))?;
+    let cwd = std::fs::canonicalize(cwd)
+        .map_err(|_| Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew))?;
     if !cwd.is_dir() {
-        return Err(Refusal::InvalidInput.into());
+        return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew));
     }
     Ok(cwd)
 }
@@ -2144,6 +2221,40 @@ mod tests {
             open_code,
             ..StubDriver::default()
         }
+    }
+
+    #[tokio::test]
+    async fn public_operations_carry_real_stages() {
+        let hub = AgentsHub::new();
+        let error = hub
+            .runtime_handle("missing-runtime")
+            .expect_err("unissued token must refuse");
+        assert_eq!(error.code, Refusal::UnknownRuntime);
+        assert_eq!(error.stage(), Some(FailureStage::Discovery));
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = VerifiedRuntime::verify(
+            "host".to_owned(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            Path::new("/bin/sh"),
+        )
+        .expect("verify fixture host");
+        let runtime = hub.registry().issue(verified);
+        let error = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::PureReasoning),
+            )
+            .await
+            .err()
+            .expect("unsupported profile must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
     }
 
     #[tokio::test]

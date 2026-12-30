@@ -112,7 +112,8 @@ fn codex_mcp_config(
                     message: "Codex MCP config does not support HTTP transport".to_owned(),
                     source: None,
                     prompt_dispatched: false,
-                });
+                }
+                .with_stage(FailureStage::SessionNew));
             }
             McpTransport::Sse { .. } => {
                 return Err(Refused {
@@ -120,7 +121,8 @@ fn codex_mcp_config(
                     message: "Codex MCP config does not support SSE transport".to_owned(),
                     source: None,
                     prompt_dispatched: false,
-                });
+                }
+                .with_stage(FailureStage::SessionNew));
             }
         };
         configured.insert(server.name.clone(), entry);
@@ -267,7 +269,8 @@ fn checked_thread(
             message: format!("Codex {stage} returned an empty thread id"),
             source: None,
             prompt_dispatched: false,
-        });
+        }
+        .with_stage(FailureStage::SessionNew));
     }
     if let Some(expected) = expected_thread_id
         && thread_id != expected
@@ -277,7 +280,8 @@ fn checked_thread(
             message: format!("Codex {stage} returned a different thread id"),
             source: None,
             prompt_dispatched: false,
-        });
+        }
+        .with_stage(FailureStage::SessionNew));
     }
     if let Some(selection) = requested_model {
         let provider_matches = selection
@@ -285,7 +289,9 @@ fn checked_thread(
             .as_deref()
             .is_none_or(|provider| model_provider == provider);
         if model != selection.model_id || !provider_matches {
-            return Err(Refusal::CapabilityUnproven.into());
+            return Err(
+                Refused::from(Refusal::CapabilityUnproven).with_stage(FailureStage::SessionNew)
+            );
         }
     }
     Ok(thread_id)
@@ -403,7 +409,8 @@ impl Driver for CodexDriver {
             binding_id,
             &[],
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -470,7 +477,9 @@ impl Driver for CodexDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        list_codex_models(runtime, registry).await
+        list_codex_models(runtime, registry)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn open(
@@ -480,7 +489,10 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -608,7 +620,7 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     ) {
         Ok(())
     } else {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew))
     }
 }
 
@@ -626,17 +638,27 @@ async fn spawn_app_client(
         Some(profile) => {
             &verified
                 .binding_matching(profile, binding_id, &codex_transport())
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+                .ok_or_else(|| {
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+                })?
                 .transport
         }
         None => {
             &verified
                 .catalog_binding()
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+                .ok_or_else(|| {
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::Catalog)
+                })?
                 .transport
         }
     };
-    validate_transport(transport)?;
+    validate_transport(transport).map_err(|error| {
+        error.with_default_stage(if profile.is_some() {
+            FailureStage::SessionNew
+        } else {
+            FailureStage::Catalog
+        })
+    })?;
     // AppServerBuilder owns final argv construction (`app-server --listen
     // stdio://`); validate sealed collisions and pass only binding extras
     // through the SDK's extra_args passthrough.
@@ -645,12 +667,15 @@ async fn spawn_app_client(
         SEALED_OPTIONS,
         transport.args(),
         ExtraArgPolicy::Append,
-    )?;
+    )
+    .map_err(|error| error.with_default_stage(FailureStage::Spawn))?;
     let builder = AppServerBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd)
         .extra_args(composed[SEALED_ARGS.len()..].iter().cloned());
-    let mut command = builder.build_command().map_err(sdk_error)?;
+    let mut command = builder
+        .build_command()
+        .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Spawn))?;
     if !env.is_empty() {
         command.envs(
             env.iter()
@@ -788,9 +813,12 @@ pub(crate) async fn spawn_connected(
             mode,
         }),
         Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
-        Err(_) => {
-            Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
-        }
+        Err(_) => Err(reclaim_handshake_failure(
+            tree,
+            Refused::from(Refusal::Timeout).with_stage(FailureStage::Initialize),
+            || drop(client),
+        )
+        .await),
     }
 }
 
@@ -1179,7 +1207,8 @@ impl Drop for TurnDropGuard<'_> {
             let _ = request.reply.send(Err(Refused::new(
                 Refusal::HandleClosed,
                 "codex turn was dropped before completion",
-            )));
+            )
+            .with_stage(FailureStage::PromptDispatch)));
         }
         session.release_client_if_requested();
     }
@@ -1203,7 +1232,8 @@ fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
             ContentBlock::FileRef { .. } => Err(Refused::new(
                 Refusal::Unsupported,
                 "codex input does not accept file references",
-            )),
+            )
+            .with_stage(FailureStage::PromptDispatch)),
         })
         .collect()
 }
@@ -1247,7 +1277,8 @@ impl CodexSession {
             let _ = request.reply.send(Err(Refused::new(
                 Refusal::InvalidInput,
                 "codex turn ended before steer was delivered",
-            )));
+            )
+            .with_stage(FailureStage::PromptDispatch)));
         }
     }
 
@@ -1279,7 +1310,9 @@ impl CodexSession {
         }
         let tree = match self.tree.lock().await.take() {
             Some(tree) => tree,
-            None => return Err(Refusal::HandleClosed.into()),
+            None => {
+                return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim));
+            }
         };
         let proof = tree
             .reclaim(ReclaimRequest {
@@ -1315,20 +1348,22 @@ impl Session for CodexSession {
 
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
-        crate::contracts::validate_model_switch(&selection)?;
+        crate::contracts::validate_model_switch(&selection)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let _turning = match self.turning.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
                 return Err(Refused::new(
                     Refusal::InvalidInput,
                     "cannot switch models during an active turn",
-                ));
+                )
+                .with_stage(FailureStage::Catalog));
             }
         };
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         *self.model.lock().await = Some(selection);
         Ok(())
@@ -1344,11 +1379,15 @@ impl Session for CodexSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let (input, schema, instructions) = match (self.profile, request) {
             (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (
@@ -1380,7 +1419,11 @@ impl Session for CodexSession {
             (_, TurnRequest::PureReasoning(_)) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
-            _ => return Err(Refusal::Unsupported.into()),
+            _ => {
+                return Err(
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch)
+                );
+            }
         };
         self.fail_pending_steers().await;
         self.cancel_requested.store(false, Ordering::Release);
@@ -1391,7 +1434,9 @@ impl Session for CodexSession {
         let mut client_guard = self.client.lock().await;
         let Some(client) = client_guard.as_mut() else {
             drop_guard.disarm();
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         };
         let model_selection = self.model.lock().await.clone();
         enum Startup {
@@ -1507,7 +1552,8 @@ impl Session for CodexSession {
                     *lock_std(&self.cancel_outcome) =
                         Some(Err(Refused::new(refusal.code, refusal.message.clone())
                             .with_prompt_dispatched(refusal.prompt_dispatched)
-                            .with_observed_codes(&refusal)));
+                            .with_observed_codes(&refusal)
+                            .with_stage(FailureStage::Cancel)));
                     self.cancel_done.notify_one();
                 }
                 drop_guard.disarm();
@@ -1631,6 +1677,7 @@ impl Session for CodexSession {
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
                 Err(Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| {
@@ -1651,15 +1698,17 @@ impl Session for CodexSession {
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         {
             let active = lock_std(&self.active_turn);
             if active.is_none() {
-                return Err(Refused::new(
-                    Refusal::InvalidInput,
-                    "no active turn to steer",
-                ));
+                return Err(
+                    Refused::new(Refusal::InvalidInput, "no active turn to steer")
+                        .with_stage(FailureStage::PromptDispatch),
+                );
             }
         }
         let (sender, receiver) = oneshot::channel();
@@ -1673,23 +1722,24 @@ impl Session for CodexSession {
             Ok(Err(_)) => Err(Refused::new(
                 Refusal::InvalidInput,
                 "codex turn ended before steer was delivered",
-            )),
-            Err(_) => Err(Refusal::Timeout.into()),
+            )
+            .with_stage(FailureStage::PromptDispatch)),
+            Err(_) => Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::PromptDispatch)),
         }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         {
             let active = lock_std(&self.active_turn);
             if active.is_none() && !self.startup.load(Ordering::Acquire) {
-                return Err(Refusal::InvalidInput.into());
+                return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
             }
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         let settled = self.cancel_done.notified();
         tokio::pin!(settled);
@@ -1699,12 +1749,15 @@ impl Session for CodexSession {
                 let outcome = { lock_std(&self.cancel_outcome).take() };
                 outcome
                     .ok_or_else(|| Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Cancel)
                         .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
                     .and_then(std::convert::identity)
             }
             () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
@@ -1791,12 +1844,16 @@ async fn stream_turn(
             ServerMessage::Request { id, request } => {
                 if mode == PermissionMode::Interactive {
                     if let Some(refusal) =
-                        respond_interactive_request(client, id, request, approval_handler).await?
+                        respond_interactive_request(client, id, request, approval_handler)
+                            .await
+                            .map_err(|error| error.with_default_stage(FailureStage::Approval))?
                     {
                         pending_refusal.get_or_insert(refusal);
                     }
                 } else {
-                    respond_request(client, id, request, mode).await?;
+                    respond_request(client, id, request, mode)
+                        .await
+                        .map_err(|error| error.with_default_stage(FailureStage::Approval))?;
                 }
             }
             ServerMessage::Notification(notification) => {
@@ -1804,7 +1861,8 @@ async fn stream_turn(
                     let reported = codex_usage(update);
                     sink.push(TurnFrame::Usage {
                         usage: UsageFrame::from(reported),
-                    })?;
+                    })
+                    .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                     usage = Some(reported);
                 }
                 if let Notification::Error(error) = &notification
@@ -1814,11 +1872,12 @@ async fn stream_turn(
                 }
                 if let Some(frame) = notification_frame(&notification, &mut streamed_command_items)
                 {
-                    sink.push(frame)?;
+                    sink.push(frame)
+                        .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                 }
                 if let Notification::TurnCompleted(completed) = notification {
                     if let Some(refusal) = pending_refusal.take() {
-                        return Err(refusal);
+                        return Err(refusal.with_default_stage(FailureStage::Stream));
                     }
                     return Ok(TurnOutcome {
                         stop: match completed.turn.status {
@@ -3827,6 +3886,91 @@ mod tests {
         let proof = session.close().await.expect("close reclaims the tree");
         assert!(ensure_reclaimed(proof).is_ok());
     }
+    #[tokio::test]
+    async fn public_preconditions_carry_prompt_cancel_and_catalog_stages() {
+        let session = test_session(None, None);
+        session.closed.store(true, Ordering::Release);
+        let mut sink = ();
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("closed steer must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("closed cancel must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Cancel));
+        let error = session
+            .set_model(ModelSelection::new("gpt-5"))
+            .await
+            .expect_err("closed model switch must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+
+        let session = test_session(None, None);
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("inactive steer must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("inactive cancel must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::Cancel));
+        *lock_std(&session.active_turn) = Some(("thread".to_owned(), "turn".to_owned()));
+        session.cancel_requested.store(true, Ordering::Release);
+        let error = session
+            .cancel()
+            .await
+            .expect_err("duplicate cancel must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::Cancel));
+        session.cancel_requested.store(false, Ordering::Release);
+        *lock_std(&session.active_turn) = None;
+
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    json!({"type": "object"}),
+                )),
+                &mut sink,
+            )
+            .await
+            .expect_err("unsupported request must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("missing client must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+    }
+
     #[test]
     fn diagnostic_codex_wiring_carries_stage_exit_and_protocol_code() {
         let thread = super::thread_error(

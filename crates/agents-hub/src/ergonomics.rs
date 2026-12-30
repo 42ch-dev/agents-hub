@@ -471,7 +471,7 @@ impl AgentsHub {
                 Some(error) => Err(error),
                 None => Ok(proof),
             },
-            Err(error) => Err(error),
+            Err(error) => Err(error.with_default_stage(FailureStage::Reclaim)),
         };
         drop(close_guard.disarm());
         combine_turn_close(turn_result, close_result)
@@ -509,7 +509,8 @@ fn resolve_entry_filter(
         return Err(Refused::new(
             Refusal::InvalidInput,
             "doctor entry filter must not be blank",
-        ));
+        )
+        .with_stage(FailureStage::Discovery));
     }
     let canonical = manifest
         .entries
@@ -526,6 +527,7 @@ fn resolve_entry_filter(
             Refusal::InvalidInput,
             "doctor entry filter does not match a manifest entry",
         )
+        .with_stage(FailureStage::Discovery)
     })
 }
 
