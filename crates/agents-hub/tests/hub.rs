@@ -6,8 +6,8 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FrameSink,
-    HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
+    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FailureStage,
+    FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
     PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit,
@@ -1960,6 +1960,24 @@ async fn supported_driver_accepts_resume_and_mcp_and_forwards_options() {
     assert_eq!(resume.as_deref(), Some("resume-token"));
     assert_eq!(mcp_servers, servers);
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn missing_driver_open_session_refusal_carries_session_new_stage() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let hub = AgentsHub::with_drivers(Vec::new(), directory.path());
+    let transport = Transport::Rpc {
+        protocol: "missing-driver".to_owned(),
+        args: Vec::new(),
+    };
+    let handle = issued_handle(&hub, transport);
+    let error = hub
+        .open_session(&handle, SessionOptions::new(directory.path()))
+        .await
+        .err()
+        .expect("missing driver must be refused");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(error.stage(), Some(FailureStage::SessionNew));
 }
 
 #[tokio::test]

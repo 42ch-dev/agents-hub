@@ -1020,7 +1020,7 @@ impl AgentsHub {
             match self.resolve_profile_binding(runtime, profile, requested_binding.as_deref()) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    let error = error.with_default_stage(FailureStage::SessionNew);
+                    let error = error.with_stage(FailureStage::SessionNew);
                     #[cfg(feature = "tracing")]
                     crate::trace_events::emit(
                         "open",
