@@ -758,20 +758,16 @@ async fn pump_frames<T>(
                     })
                     .await;
                     let dispatched = match settled {
-                        Ok(Some(Err(error))) => {
-                            error.prompt_dispatched || session.prompt_dispatched()
-                        }
+                        Ok(Some(Err(error))) => error.prompt_dispatched,
                         Ok(Some(Ok(_))) => session.prompt_dispatched(),
-                        _ => {
-                            let inactive_driver = cancel_error
-                                .as_ref()
-                                .is_some_and(|error| error.code == Refusal::InvalidInput);
-                            !inactive_driver
-                                && (cancel_error
-                                    .as_ref()
-                                    .is_some_and(|error| error.prompt_dispatched)
-                                    || session.prompt_dispatched())
-                        }
+                        _ => match cancel_error.as_ref() {
+                            // INVALID_INPUT also signals a duplicate cancel on an active turn.
+                            Some(error) if error.code == Refusal::InvalidInput => {
+                                session.prompt_dispatched()
+                            }
+                            Some(error) => error.prompt_dispatched || session.prompt_dispatched(),
+                            None => false,
+                        },
                     };
                     break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
                 }
