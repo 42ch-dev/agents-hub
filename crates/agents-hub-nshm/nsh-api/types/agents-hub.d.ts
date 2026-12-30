@@ -25,6 +25,14 @@ export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
 export interface AdaptationView {
   /** Manifest entry identifier. */
   entry: string;
+  /** Human-readable harness name. */
+  displayName?: string | null;
+  /** Official project homepage. */
+  homepage?: string | null;
+  /** Short authentication hint. */
+  loginHint?: string | null;
+  /** Short installation hint. */
+  installHint?: string | null;
   /** Aggregated host adaptation status literal. */
   status: AdaptationStatus;
   /** Stable machine-readable reason key. */
@@ -234,6 +242,62 @@ export interface DiscoveryView {
   spellings: (SpellingView)[];
 }
 
+/** Sanitized diagnosis for one manifest entry. */
+export interface DoctorEntryView {
+  /** Canonical manifest entry identifier. */
+  entry: string;
+  /** Human-readable harness name. */
+  displayName?: string | null;
+  /** Official project homepage. */
+  homepage?: string | null;
+  /** Short authentication hint. */
+  loginHint?: string | null;
+  /** Short installation hint. */
+  installHint?: string | null;
+  /** Sanitized discovery verdict category. */
+  status: RuntimeStatus;
+  /** Verified runtime handle when the entry is verified. */
+  runtime?: RuntimeView | null;
+  /** Concrete trust failure reason when the entry is untrusted. */
+  trustFailureReason?: TrustFailureReason | null;
+  /** Human-readable, sanitized fix hint for a non-ready entry. */
+  fixHint?: string | null;
+  /** Aggregated adaptation verdict for the entry. */
+  adaptation: AdaptationView;
+  /** Per-binding, per-profile adaptation rows in manifest order. */
+  profileBindings: (ProfileBindingView)[];
+  /** Aggregated host authentication observed across the profile binding rows. */
+  hostAuth: HostAuthStatus;
+  /** Discovery tier this entry's catalog binding can reach. */
+  catalogTier: CatalogTier;
+  /** Profile used for the optional live handshake probe. */
+  probeProfile?: SessionProfileView | null;
+  /** Measured wall time of the optional live handshake probe in milliseconds. */
+  probeLatencyMs?: number | null;
+  /** Host authentication reported by the optional live handshake probe. */
+  probeHostAuth?: HostAuthStatus | null;
+  /** Failure stage reported by the optional live handshake probe. */
+  probeFailureStage?: FailureStage | null;
+  /** Refusal code reported by the optional live handshake probe. */
+  probeRefusal?: RefusalCode | null;
+}
+
+/** Options controlling a doctor run. */
+export interface DoctorOptionsView {
+  /** Discovery options for the underlying pure-Rust scan or opt-in login probe. */
+  discovery?: DiscoveryOptionsView | null;
+  /** Whether to run a prompt-free driver handshake probe for verified runtimes. */
+  probe?: boolean | null;
+  /** Optional entry id or alias filter. */
+  entry?: string | null;
+}
+
+/** Sanitized diagnosis report covering every selected manifest entry. */
+export interface DoctorReportView {
+  /** One sanitized diagnosis per selected manifest entry, in manifest order. */
+  entries: (DoctorEntryView)[];
+}
+
 /** Registered driver identifier. */
 export type DriverId = "acp" | "claude" | "codex" | "dsh" | "omp_rpc" | "omp_structured_shot" | "pi_rpc";
 
@@ -244,6 +308,9 @@ export interface EnvVarView {
   /** Environment variable value; never printed in Debug output. */
   value: string;
 }
+
+/** Stable lifecycle stage where a refusal occurred. */
+export type FailureStage = "discovery" | "trust" | "spawn" | "startup" | "initialize" | "session_new" | "auth_check" | "prelude_seal" | "prompt_dispatch" | "stream" | "approval" | "cancel" | "reclaim" | "catalog";
 
 export type FrameView =
   | { kind: "text";
@@ -271,6 +338,9 @@ export type FrameView =
   | { kind: "plan";
   seq: number;
   text: string; }
+  | { kind: "usage";
+  seq: number;
+  usage: UsageView; }
 
 /** Host authentication readiness observed for a runtime binding. */
 export type HostAuthStatus = "unobserved" | "ready" | "unavailable";
@@ -416,6 +486,8 @@ export interface ProfileBindingView {
   supportsSandboxPolicy?: boolean | null;
   /** Whether the binding driver accepts per-session instructions; always `Some` when projected. */
   supportsInstructions?: boolean | null;
+  /** Whether the binding driver honors persistent sessions; always `Some` when projected. */
+  supportsPersistSession?: boolean | null;
   /** Whether the binding driver enforces a per-session turn bound; always `Some` when projected. */
   supportsMaxTurns?: boolean | null;
   /** Whether the binding driver applies a session environment overlay; always `Some` when projected. */
@@ -515,6 +587,37 @@ export interface RunOnceResultView {
   proof: ReclaimProofView;
 }
 
+/** Sanitized discovery verdict category for one manifest entry. */
+export type RuntimeStatus = "verified" | "not_installed" | "probe_failed" | "untrusted";
+
+/** Joined entry metadata, discovery verdict and adaptation rows for one manifest entry. */
+export interface RuntimeSummaryView {
+  /** Canonical manifest entry identifier. */
+  entry: string;
+  /** Human-readable harness name. */
+  displayName?: string | null;
+  /** Official project homepage. */
+  homepage?: string | null;
+  /** Short authentication hint. */
+  loginHint?: string | null;
+  /** Short installation hint. */
+  installHint?: string | null;
+  /** Sanitized discovery verdict category. */
+  status: RuntimeStatus;
+  /** Verified runtime handle when the entry is verified. */
+  runtime?: RuntimeView | null;
+  /** Concrete trust failure reason when the entry is untrusted. */
+  trustFailureReason?: TrustFailureReason | null;
+  /** Aggregated adaptation verdict for the entry. */
+  adaptation: AdaptationView;
+  /** Per-binding, per-profile adaptation rows in manifest order. */
+  profileBindings: (ProfileBindingView)[];
+  /** Aggregated host authentication observed across the profile binding rows. */
+  hostAuth: HostAuthStatus;
+  /** Discovery tier this entry's catalog binding can reach. */
+  catalogTier: CatalogTier;
+}
+
 /** An opaque runtime token without host details. */
 export interface RuntimeView {
   /** The opaque runtime token. */
@@ -583,9 +686,11 @@ export interface TurnRequestView {
   instructions?: string | null;
   /** Ordered multimodal content blocks attached to an agentic turn. */
   attachments?: (ContentBlockView)[];
+  /** Optional Web `AbortSignal` that cooperatively cancels the turn. */
+  signal?: AbortSignal | null;
 }
 
-/** Reported token usage for one completed turn. */
+/** Reported token usage for a completed turn or a live mid-turn snapshot. */
 export interface UsageView {
   /** Input tokens consumed. */
   inputTokens: number;
@@ -625,8 +730,20 @@ export declare class AgentsHub {
   static refusalRecoveryClass(error: unknown): RecoveryClass;
   /** Returns the sanitized trust failure reason for an untrusted-file refusal. */
   static refusalTrustReason(error: unknown): TrustFailureReason | null;
+  /** Returns the sanitized failure stage attached to a refusal-shaped error. */
+  static refusalStage(error: unknown): FailureStage | null;
+  /** Returns the process exit code attached to a refusal-shaped error. */
+  static refusalExitCode(error: unknown): number | null;
+  /** Returns the protocol error code attached to a refusal-shaped error. */
+  static refusalProtocolCode(error: unknown): number | null;
+  /** Validates a JSON Schema against the portable strict-object subset. */
+  static validateOutputSchema(schema: unknown): void;
   /** Discovers verified runtime handles without exposing host details. */
   discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>;
+  /** Runs discovery and returns joined metadata, verdict and adaptation rows per manifest entry. */
+  discoverSummary(options?: DiscoveryOptionsView | null): Promise<(RuntimeSummaryView)[]>;
+  /** Diagnoses selected manifest entries without sending prompts or reading credentials. */
+  doctor(options?: DoctorOptionsView | null): Promise<DoctorReportView>;
   /** Resolves a canonical entry id or alias to a verified runtime without exposing host details. */
   findRuntime(entry: string, options?: DiscoveryOptionsView | null): Promise<RuntimeView | null>;
   /** Registers a custom ACP agent and returns its opaque runtime view. A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks. */
@@ -645,8 +762,10 @@ export declare class AgentsHub {
   openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>;
   /** Opens a session, runs one turn streaming sanitized frames, and always closes the session. Returns the turn error when the turn fails and the session closes, the close error when closing fails (retaining a failed turn error as context), or `{ outcome, proof }`. A close error after a successful turn is marked as prompt-dispatched. */
   runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>;
-  /** Releases this hub boundary. */
+  /** Reclaims every tracked live session before releasing this hub boundary. */
   close(): Promise<void>;
+  /** Reclaims every tracked live session without releasing this hub. */
+  closeAll(): Promise<ReclaimProofView>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;
   [Symbol.dispose](): void;
