@@ -5722,6 +5722,11 @@ mod reclaim_and_abort_boundary {
             {
                 return Err(Refused::from(Refusal::Timeout));
             }
+            if self.state.gate_before_reset.load(Ordering::SeqCst)
+                && !self.state.before_reset_settles_error.load(Ordering::SeqCst)
+            {
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(false));
+            }
             if self.state.cancel_settles_turn.load(Ordering::SeqCst) {
                 self.state.turn_cancel_requested.notify_one();
             }
@@ -6420,7 +6425,7 @@ mod reclaim_and_abort_boundary {
     }
 
     #[tokio::test]
-    async fn reused_session_hung_turn_cancel_ok_timeout_abort_reports_not_dispatched() {
+    async fn reused_session_hung_turn_cancel_ok_timeout_abort_reports_dispatched() {
         let (instance, runtime, _directory, state) = reclaim_hub().await;
         let session = Instance::new(
             AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
@@ -6460,12 +6465,12 @@ mod reclaim_and_abort_boundary {
         .expect_err("aborted reused turn must refuse");
         aborter.await.expect("aborter");
         assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(false));
+        assert_eq!(prompt_dispatched(&error), Some(true));
         assert_eq!(state.turns.load(Ordering::SeqCst), 2);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
         tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
             .await
-            .expect("background turn task aborted");
+            .expect("background task aborted on cancel-ok timeout");
         assert!(!state.turn_active.load(Ordering::SeqCst));
         AgentsHub::close(instance).await.expect("close hub");
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);

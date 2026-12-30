@@ -770,7 +770,7 @@ async fn pump_frames<T>(
                                 session.prompt_dispatched()
                             }
                             Some(error) => error.prompt_dispatched,
-                            None => false,
+                            None => session.prompt_dispatched(),
                         },
                     };
                     break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));

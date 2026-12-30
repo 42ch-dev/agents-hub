@@ -96,6 +96,96 @@ fn verify_entry(entry: &Entry, executable: &Path) -> Result<VerifiedRuntime, Ref
     )
 }
 
+fn latency_adaptation(entry: &Entry) -> agents_hub::Adaptation {
+    let driver_hub = agents_hub::AgentsHub::with_drivers(
+        vec![Arc::new(LatencyDriver::new())],
+        std::env::temp_dir(),
+    );
+    agents_hub::classify(entry, &Discovered::NotInstalled, &driver_hub)
+}
+
+fn aggregate_host_auth(
+    rows: &[agents_hub::ProfileBindingAdaptation],
+) -> agents_hub::HostAuthStatus {
+    if rows
+        .iter()
+        .any(|row| row.host_auth == agents_hub::HostAuthStatus::Ready)
+    {
+        agents_hub::HostAuthStatus::Ready
+    } else if rows
+        .iter()
+        .any(|row| row.host_auth == agents_hub::HostAuthStatus::Unavailable)
+    {
+        agents_hub::HostAuthStatus::Unavailable
+    } else {
+        agents_hub::HostAuthStatus::Unobserved
+    }
+}
+
+fn missing_latency_summary(entry: &Entry) -> agents_hub::RuntimeSummary {
+    let adaptation = latency_adaptation(entry);
+    let host_auth = aggregate_host_auth(&adaptation.profile_bindings);
+    let profile_bindings = adaptation.profile_bindings.clone();
+    let catalog_tier = adaptation.catalog_tier;
+    // Core records are non_exhaustive outside agents-hub; project through serde.
+    serde_json::from_value(serde_json::json!({
+        "entry": entry.id,
+        "display_name": entry.display_name,
+        "homepage": entry.homepage,
+        "login_hint": entry.login_hint,
+        "install_hint": entry.install_hint,
+        "status": agents_hub::RuntimeStatus::NotInstalled,
+        "runtime": null,
+        "trust_failure_reason": null,
+        "adaptation": adaptation,
+        "profile_bindings": profile_bindings,
+        "host_auth": host_auth,
+        "catalog_tier": catalog_tier,
+    }))
+    .expect("missing latency summary fields match core RuntimeSummary")
+}
+
+fn missing_latency_doctor_entry(entry: &Entry) -> agents_hub::DoctorEntry {
+    let summary = missing_latency_summary(entry);
+    let fix_hint = summary
+        .install_hint
+        .clone()
+        .unwrap_or_else(|| "Install the runtime and ensure its command is on PATH.".to_owned());
+    serde_json::from_value(serde_json::json!({
+        "entry": summary.entry,
+        "display_name": summary.display_name,
+        "homepage": summary.homepage,
+        "login_hint": summary.login_hint,
+        "install_hint": summary.install_hint,
+        "status": summary.status,
+        "runtime": null,
+        "trust_failure_reason": summary.trust_failure_reason,
+        "fix_hint": fix_hint,
+        "adaptation": summary.adaptation,
+        "profile_bindings": summary.profile_bindings,
+        "host_auth": summary.host_auth,
+        "catalog_tier": summary.catalog_tier,
+        "probe_profile": null,
+        "probe_latency_ms": null,
+        "probe_host_auth": null,
+        "probe_failure_stage": null,
+        "probe_refusal": null,
+    }))
+    .expect("missing latency doctor entry fields match core DoctorEntry")
+}
+
+fn missing_latency_matches(entry: &Entry, filter: &str) -> bool {
+    entry.id.eq_ignore_ascii_case(filter)
+        || entry
+            .command
+            .as_deref()
+            .is_some_and(|command| command.trim().eq_ignore_ascii_case(filter))
+        || entry
+            .aliases
+            .iter()
+            .any(|alias| alias.trim().eq_ignore_ascii_case(filter))
+}
+
 struct DevHub {
     hub: AgentsHub,
     missing_latency: Option<Entry>,
@@ -281,12 +371,7 @@ impl DevAgentsHub {
         let mut view = AgentsHub::discover(hub, options).await?;
         if let Some(entry) = missing_latency {
             view.not_installed.push(entry.id.clone());
-            let driver_hub = agents_hub::AgentsHub::with_drivers(
-                vec![Arc::new(LatencyDriver::new())],
-                std::env::temp_dir(),
-            );
-            let adaptation = agents_hub::classify(&entry, &Discovered::NotInstalled, &driver_hub);
-            let adaptation: AdaptationView = adaptation.into();
+            let adaptation: AdaptationView = latency_adaptation(&entry).into();
             view.adaptations.push(adaptation);
         }
         Ok(view)
@@ -300,8 +385,13 @@ impl DevAgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let hub = this.with(|value| value.hub.clone());
-        AgentsHub::discover_summary(hub, options).await
+        let (hub, missing_latency) =
+            this.with(|value| (value.hub.clone(), value.missing_latency.clone()));
+        let mut views = AgentsHub::discover_summary(hub, options).await?;
+        if let Some(entry) = missing_latency {
+            views.push(missing_latency_summary(&entry).into());
+        }
+        Ok(views)
     }
 
     /// Diagnoses selected manifest entries without sending prompts or reading credentials.
@@ -312,8 +402,31 @@ impl DevAgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let hub = this.with(|value| value.hub.clone());
-        AgentsHub::doctor(hub, options).await
+        let (hub, missing_latency) =
+            this.with(|value| (value.hub.clone(), value.missing_latency.clone()));
+        let Some(entry) = missing_latency else {
+            return AgentsHub::doctor(hub, options).await;
+        };
+        let filter = options
+            .as_ref()
+            .and_then(|options| options.entry.as_deref())
+            .map(|filter| filter.trim().to_owned());
+        if let Some(filter) = filter.as_deref()
+            && missing_latency_matches(&entry, filter)
+        {
+            let report: agents_hub::DoctorReport = serde_json::from_value(serde_json::json!({
+                "entries": [missing_latency_doctor_entry(&entry)],
+            }))
+            .expect("missing latency doctor report fields match core DoctorReport");
+            return Ok(report.into());
+        }
+        let mut report = AgentsHub::doctor(hub, options).await?;
+        if filter.is_none() {
+            report
+                .entries
+                .push(missing_latency_doctor_entry(&entry).into());
+        }
+        Ok(report)
     }
 
     /// Resolves a built-in or development-only runtime by canonical id or alias.
