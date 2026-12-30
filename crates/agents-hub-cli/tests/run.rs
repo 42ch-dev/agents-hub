@@ -61,6 +61,8 @@ fn run_acp_streams_ok_and_prints_reclaim() {
     let fixture = mock_acp();
     let output = run(&[
         "run",
+        "--profile",
+        "agentic",
         "--acp",
         &fixture,
         "--acp-arg",
@@ -344,6 +346,7 @@ fn run_invalid_flags_and_profiles_exit_2() {
         vec!["run", "--permission", "nope", "hello"],
         vec!["run", "--profile", "nope", "hello"],
         vec!["run", "--profile", "pure_reasoning", "hello"],
+        vec!["run", "--profile", "structured_shot", "hello"],
         vec!["run", "--timeout-ms", "0", "hello"],
     ] {
         let output = run_unix_or_any(&args);
@@ -353,6 +356,20 @@ fn run_invalid_flags_and_profiles_exit_2() {
         assert!(
             message.contains("usage error"),
             "args: {args:?}, stderr: {message}"
+        );
+    }
+}
+
+#[test]
+fn run_non_agentic_profiles_report_only_agentic_is_supported() {
+    for profile in ["pure_reasoning", "structured_shot", "bogus"] {
+        let output = run_unix_or_any(&["run", "--profile", profile, "hello"]);
+        assert_eq!(output.status.code(), Some(2), "profile: {profile}");
+        assert!(output.stdout.is_empty(), "profile: {profile}");
+        assert!(
+            stderr(&output).contains("usage error: run supports only --profile agentic"),
+            "profile: {profile}, stderr: {}",
+            stderr(&output)
         );
     }
 }

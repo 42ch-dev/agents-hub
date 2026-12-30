@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agents_hub::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, ContentBlock, ModelSelection,
-    PermissionMode, Refused, Session, SessionOptions, SessionProfile, TurnRequest,
+    PermissionMode, Refusal, Refused, Session, SessionOptions, SessionProfile, TurnRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -101,6 +101,12 @@ impl Server {
             Some(value) => super::parse_profile(value)?,
             None => SessionProfile::Agentic,
         };
+        if profile != SessionProfile::Agentic {
+            return Err(RpcError::Refusal(Refused::new(
+                Refusal::Unsupported,
+                "serve sessions support only the agentic profile",
+            )));
+        }
         let permission = match optional_str(obj, "permission")? {
             Some(value) => {
                 parse_permission(value).ok_or(RpcError::InvalidParams("invalid permission mode"))?

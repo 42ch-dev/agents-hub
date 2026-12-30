@@ -1,11 +1,11 @@
 //! Integration tests for `agents-hub doctor`.
 //!
-//! Pure discovery covers every flag except `--probe`: the handshake probe needs a
-//! deterministic mock ACP fixture and is exercised by the Task 2 mock-acp tests.
+//! Pure discovery covers the report flags; `--probe` is exercised end to end
+//! against a deterministic copy of `tests/fixtures/mock-acp`.
 
 use std::process::{Command, Output};
 
-use agents_hub::{AgentsHub, DiscoveryOptions, DoctorOptions, DoctorReport};
+use agents_hub::{AgentsHub, DiscoveryOptions, DoctorOptions, DoctorReport, RuntimeStatus};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_agents-hub")
@@ -52,6 +52,50 @@ fn doctor_human_output_lists_entry_status_and_fix_hint() {
     assert!(text.contains("world-write"), "{text}");
     assert!(!text.contains(dir_arg), "human output leaked a host path");
     assert!(stderr(&output).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_probe_handshakes_with_manifest_kimi_mock_without_prompting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock-acp");
+    let command = dir.path().join("kimi");
+    std::fs::copy(&fixture, &command).expect("copy mock-acp");
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let prompt_sentinel = dir.path().join("prompt.sentinel");
+    let dir_arg = dir.path().to_str().expect("utf-8 tempdir");
+    let output = Command::new(bin())
+        .args([
+            "doctor",
+            "--probe",
+            "--agent",
+            "kimi",
+            "--extra-dir",
+            dir_arg,
+            "--json",
+        ])
+        .env("MOCK_ACP_PROMPT_FILE", &prompt_sentinel)
+        .output()
+        .expect("run agents-hub");
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains(dir_arg), "JSON output leaked a host path");
+    assert!(stderr(&output).is_empty());
+    let report: DoctorReport = serde_json::from_str(&text).expect("DoctorReport JSON");
+    assert_eq!(report.entries.len(), 1);
+    let entry = &report.entries[0];
+    assert_eq!(entry.entry, "kimi");
+    assert_eq!(entry.status, RuntimeStatus::Verified);
+    assert!(entry.probe_latency_ms.is_some(), "{entry:?}");
+    assert!(entry.probe_failure_stage.is_none(), "{entry:?}");
+    assert!(entry.probe_refusal.is_none(), "{entry:?}");
+    assert!(
+        !prompt_sentinel.exists(),
+        "doctor --probe must not send a prompt"
+    );
 }
 
 #[cfg(unix)]

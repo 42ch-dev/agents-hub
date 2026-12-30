@@ -159,9 +159,10 @@ fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
                 }
                 "--profile" => {
                     let value = next_non_empty(&mut iter, "--profile")?;
-                    let parsed_profile = SessionProfile::parse(&value)
-                        .map_err(|_| CliError::usage("invalid value for --profile"))?;
-                    set_once(&mut profile, parsed_profile, "--profile")?;
+                    if value != "agentic" {
+                        return Err(CliError::usage("run supports only --profile agentic"));
+                    }
+                    set_once(&mut profile, SessionProfile::Agentic, "--profile")?;
                     continue;
                 }
                 "--permission" => {
@@ -278,7 +279,7 @@ Run options:
   --agent <id>         Select a verified runtime, or the id for --acp (default: acp)
   --acp <program>      Register and run a custom ACP stdio program
   --acp-arg <arg>      Pass one argument to --acp (repeatable)
-  --profile <profile>  Session profile: agentic (default), pure_reasoning, structured_shot
+  --profile <profile>  Session profile: agentic (default)
   --permission <mode>  deny-all (default), default, interactive, allow-all
   --model <id>         Exact model id
   --effort <level>     Exact reasoning effort level
@@ -340,7 +341,7 @@ mod tests {
             "--acp-arg",
             "extra",
             "--profile",
-            "structured_shot",
+            "agentic",
             "--permission",
             "interactive",
             "--model",
@@ -360,7 +361,7 @@ mod tests {
                 agent: Some("mock-agent".to_owned()),
                 acp: Some("mock-acp".to_owned()),
                 acp_args: vec!["ok".to_owned(), "extra".to_owned()],
-                profile: SessionProfile::StructuredShot,
+                profile: SessionProfile::Agentic,
                 permission: PermissionMode::Interactive,
                 model: Some("model-1".to_owned()),
                 effort: Some("high".to_owned()),
@@ -390,6 +391,8 @@ mod tests {
             vec!["run", "--bogus", "hello"],
             vec!["run", "--agent"],
             vec!["run", "--profile", "bogus", "hello"],
+            vec!["run", "--profile", "pure_reasoning", "hello"],
+            vec!["run", "--profile", "structured_shot", "hello"],
             vec!["run", "--permission", "bogus", "hello"],
             vec!["run", "--timeout-ms", "0", "hello"],
             vec!["run", "--timeout-ms", "nope", "hello"],
@@ -406,6 +409,28 @@ mod tests {
                 assert!(parsed.is_err(), "args should be rejected: {args:?}");
             }
         }
+    }
+
+    #[test]
+    fn run_rejects_non_agentic_profiles_with_clear_usage_error() {
+        for profile in ["pure_reasoning", "structured_shot", "bogus"] {
+            let error = parse(strings(&["run", "--profile", profile, "hello"]))
+                .expect_err("non-agentic profile must be rejected");
+            assert_eq!(error.exit_code(), 2);
+            assert_eq!(
+                error.render(),
+                "usage error: run supports only --profile agentic"
+            );
+        }
+    }
+
+    #[test]
+    fn help_lists_only_agentic_run_profile() {
+        let text = super::help();
+        assert!(text.contains("--profile"), "{text}");
+        assert!(text.contains("agentic"), "{text}");
+        assert!(!text.contains("pure_reasoning"), "{text}");
+        assert!(!text.contains("structured_shot"), "{text}");
     }
 
     #[test]

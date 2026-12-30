@@ -95,6 +95,11 @@ function handle(message) {
     return;
   }
   if (method === "session/prompt") {
+    if (process.env.MOCK_ACP_PROMPT_FILE) {
+      try {
+        require("node:fs").writeFileSync(process.env.MOCK_ACP_PROMPT_FILE, "prompt");
+      } catch {}
+    }
     if (mode === "error") {
       send({
         jsonrpc: "2.0",

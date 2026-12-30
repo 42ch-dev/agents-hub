@@ -455,6 +455,59 @@ fn serve_round_trips_all_session_methods() {
 }
 
 #[test]
+fn serve_session_rejects_non_agentic_open_and_unsupported_turn_fields() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-profile-guard", Some("ok"));
+
+    for profile in ["pure_reasoning", "structured_shot"] {
+        let open = serve.call(
+            "session/open",
+            json!({"runtime": runtime, "profile": profile}),
+        );
+        assert_eq!(error_code(&open), -32000, "profile {profile}: {open}");
+        assert_eq!(
+            open["error"]["message"], "capability not supported",
+            "{open}"
+        );
+        assert_eq!(open["error"]["data"]["refusal"], "UNSUPPORTED", "{open}");
+        assert!(
+            open["error"]["data"].get("stage").is_none(),
+            "non-agentic refusal must come from the CLI before opening: {open}"
+        );
+        assert_no_host_leak(&open.to_string(), &fixture);
+    }
+
+    let invalid = serve.call(
+        "session/open",
+        json!({"runtime": runtime, "profile": "bogus"}),
+    );
+    assert_eq!(error_code(&invalid), -32602, "{invalid}");
+    assert_eq!(invalid["error"]["message"], "invalid profile", "{invalid}");
+
+    let session_id = serve.open_mock_session(&runtime, json!({"profile": "agentic"}));
+    for (field, value) in [
+        ("instructions", json!("be brief")),
+        ("outputSchema", json!({"type": "object"})),
+        ("consent", json!({"destination": "example"})),
+    ] {
+        let mut params = json!({"session": session_id, "prompt": "Reply with OK"});
+        params[field] = value;
+        let turn = serve.call("session/turn", params);
+        assert_eq!(error_code(&turn), -32602, "{field}: {turn}");
+        assert_eq!(
+            turn["error"]["message"], "unsupported turn parameter",
+            "{field}: {turn}"
+        );
+    }
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
 fn serve_cancel_interrupts_running_turn_concurrently() {
     let mut serve = Serve::spawn(&[]);
     let runtime = serve.register_mock("mock-hang", Some("hang"));
