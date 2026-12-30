@@ -570,16 +570,25 @@ fn join_refusal<T>(
     joined.unwrap_or_else(|_| Err(Refused::from(Refusal::Internal)))
 }
 
-async fn cancel_on_abort(session: &Arc<dyn DriverSession>, turn_started: bool) -> Refused {
+async fn cancel_on_abort(
+    session: &Arc<dyn DriverSession>,
+    turn_started: bool,
+    previous_dispatched: bool,
+    observed_clear: bool,
+) -> Refused {
     let cancel_error = match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
         Ok(Err(error)) => Some(error),
         _ => None,
     };
     let dispatched = turn_started
-        && (cancel_error
-            .as_ref()
-            .is_some_and(|error| error.prompt_dispatched)
-            || session.prompt_dispatched());
+        && if previous_dispatched {
+            observed_clear && session.prompt_dispatched()
+        } else {
+            cancel_error
+                .as_ref()
+                .is_some_and(|error| error.prompt_dispatched)
+                || session.prompt_dispatched()
+        };
     Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched)
 }
 
@@ -600,12 +609,18 @@ pub(crate) async fn stream_turn(
     signal: Option<AbortSignal>,
 ) -> Result<TurnOutcomeView, JsError> {
     if signal.as_ref().is_some_and(AbortSignal::aborted) {
-        return Err(refusal_to_js_error(cancel_on_abort(&session, false).await));
+        return Err(refusal_to_js_error(
+            cancel_on_abort(&session, false, false, false).await,
+        ));
     }
+    let previous_dispatched = session.prompt_dispatched();
     let cancel_session = Arc::clone(&session);
+    let observe_session = Arc::clone(&session);
     let turn_started = Arc::new(AtomicBool::new(false));
+    let observed_clear = Arc::new(AtomicBool::new(false));
     let turn_started_notify = Arc::new(tokio::sync::Notify::new());
     let task_turn_started = Arc::clone(&turn_started);
+    let task_observed_clear = Arc::clone(&observed_clear);
     let task_turn_started_notify = Arc::clone(&turn_started_notify);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
@@ -620,6 +635,9 @@ pub(crate) async fn stream_turn(
             let poll = turn.as_mut().poll(cx);
             if !task_turn_started.swap(true, Ordering::SeqCst) {
                 task_turn_started_notify.notify_one();
+            }
+            if !task_observed_clear.load(Ordering::SeqCst) && !observe_session.prompt_dispatched() {
+                task_observed_clear.store(true, Ordering::SeqCst);
             }
             poll
         })
@@ -642,6 +660,8 @@ pub(crate) async fn stream_turn(
         cancel_session,
         turn_started,
         turn_started_notify,
+        previous_dispatched,
+        observed_clear,
         turn_timeout,
         signal,
     )
@@ -660,6 +680,8 @@ async fn pump_frames<T>(
     session: Arc<dyn DriverSession>,
     turn_started: Arc<AtomicBool>,
     turn_started_notify: Arc<tokio::sync::Notify>,
+    previous_dispatched: bool,
+    observed_clear: Arc<AtomicBool>,
     turn_timeout: Option<Duration>,
     signal: Option<AbortSignal>,
 ) -> Result<T, Refused> {
@@ -668,6 +690,12 @@ async fn pump_frames<T>(
         turn_timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let mut paused_at: Option<tokio::time::Instant> = None;
     let result = loop {
+        if turn_started.load(Ordering::SeqCst)
+            && !observed_clear.load(Ordering::SeqCst)
+            && !session.prompt_dispatched()
+        {
+            observed_clear.store(true, Ordering::SeqCst);
+        }
         tokio::select! {
             biased;
             joined = &mut task => {
@@ -689,7 +717,13 @@ async fn pump_frames<T>(
                     turn_started_notify.notified().await;
                 }
             }, if signal.is_some() => {
-                break Err(cancel_on_abort(&session, true).await);
+                break Err(cancel_on_abort(
+                    &session,
+                    true,
+                    previous_dispatched,
+                    observed_clear.load(Ordering::SeqCst),
+                )
+                .await);
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -723,6 +757,12 @@ async fn pump_frames<T>(
                 },
                 None => approval_rx = None,
             },
+            _ = tokio::time::sleep(Duration::from_millis(10)),
+                if previous_dispatched && !observed_clear.load(Ordering::SeqCst) => {
+                if turn_started.load(Ordering::SeqCst) && !session.prompt_dispatched() {
+                    observed_clear.store(true, Ordering::SeqCst);
+                }
+            }
             done = next_approval(&mut pending), if !pending.is_empty() => {
                 if let PendingOutcome::Answered(result, reply) = done {
                     let decision = match result {
@@ -881,7 +921,9 @@ impl Session {
             && !session.pure_reasoning_support().is_supported()
         {
             if signal.as_ref().is_some_and(AbortSignal::aborted) {
-                return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+                return Err(refusal_to_js_error(
+                    cancel_on_abort(session, false, false, false).await,
+                ));
             }
             let driver = Arc::clone(session);
             let mut attestation = BackgroundTask::spawn(async move { driver.attest().await });
@@ -896,11 +938,15 @@ impl Session {
                         None => std::future::pending::<()>().await,
                     }
                 }, if signal.is_some() => {
-                    return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+                    return Err(refusal_to_js_error(
+                        cancel_on_abort(session, false, false, false).await,
+                    ));
                 }
             };
             if signal.as_ref().is_some_and(AbortSignal::aborted) {
-                return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+                return Err(refusal_to_js_error(
+                    cancel_on_abort(session, false, false, false).await,
+                ));
             }
             attestation
                 .check_prelude(&pure.destination)
@@ -1381,6 +1427,8 @@ mod tests {
             Arc::new(ZombieDriver),
             Arc::new(AtomicBool::new(false)),
             Arc::new(tokio::sync::Notify::new()),
+            false,
+            Arc::new(AtomicBool::new(false)),
             None,
             None,
         )
