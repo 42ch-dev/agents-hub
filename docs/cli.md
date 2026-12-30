@@ -1,15 +1,22 @@
 # `agents-hub` CLI
 
-`agents-hub` is a standalone local binary over the `agents-hub` kernel. It gives
+`agents-hub` is a local binary over the `agents-hub` kernel. It gives
 non-Rust workflows a terminal entry point (`doctor`, `run`) and an NDJSON
 JSON-RPC 2.0 daemon (`serve`) over stdio.
 
-The binary lives in `crates/agents-hub-cli` (`publish = false`, `[[bin]] name =
-"agents-hub"`, Rust edition 2024, MSRV `1.89`, minimal dependencies with a
-hand-rolled argument parser). Build it from a repository checkout:
+The binary ships in the `agents-hub` crate behind the default `cli` feature
+(`[[bin]] name = "agents-hub"`, Rust edition 2024, MSRV `1.89`, minimal
+dependencies with a hand-rolled argument parser). Install it with:
 
 ```sh
-cargo build -p agents-hub-cli
+cargo install agents-hub
+agents-hub doctor
+```
+
+Or build it from a repository checkout:
+
+```sh
+cargo build -p agents-hub --bin agents-hub
 ./target/debug/agents-hub --help
 ```
 

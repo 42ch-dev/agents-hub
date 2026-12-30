@@ -39,25 +39,27 @@
 
 ### 独立 CLI（30 秒）
 
-构建非发布二进制 `agents-hub` 并运行无提示诊断：
+安装已发布的 `agents-hub` crate 并运行无提示诊断：
 
 ```sh
-cargo build -p agents-hub-cli
-./target/debug/agents-hub doctor
+cargo install agents-hub
+agents-hub doctor
 ```
+
+在仓库检出中可用 `cargo build -p agents-hub --bin agents-hub` 构建同一二进制，并将下文的 `agents-hub` 替换为 `./target/debug/agents-hub`。
 
 按 id 或别名对已安装 harness 跑一个有界回合，也可以直接跑任意 ACP stdio 程序。没有安装 harness？使用仓库自带的 mock ACP 测试替身：
 
 ```sh
-./target/debug/agents-hub run --agent codex "Reply with OK"
-./target/debug/agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
+agents-hub run --agent codex "Reply with OK"
+agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
 `run` 实时流式输出文本，支持 `--permission interactive`（stderr 上的 `[y/N]` 审批），在 `Ctrl-C` 时协作取消，并始终打印 `ReclaimProof`。完整参数、JSON NDJSON 事件、退出码与脱敏规则见 [CLI 参考](docs/cli.md)。
 
 ### Rust
 
-添加 `agents-hub`（默认 feature 为 `all-drivers`）以及启用 `macros` 和 `rt-multi-thread` 的 `tokio`。将 `<version>` 替换为 crates.io 上的版本，或直接运行 `cargo add agents-hub`。
+添加 `agents-hub`（默认 feature 为 `all-drivers` 与 `cli`）以及启用 `macros` 和 `rt-multi-thread` 的 `tokio`。将 `<version>` 替换为 crates.io 上的版本，或直接运行 `cargo add agents-hub`。仅使用库的精简构建可设置 `default-features = false`。
 
 ```toml
 [dependencies]
@@ -144,20 +146,21 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 
 ## 双宿主与 feature
 
-两个 crate 共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。非发布的 `crates/agents-hub-cli` 二进制在同一内核上提供 `doctor`、`run` 与 `serve`。
+两个 crate 共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。`crates/agents-hub` 还在默认 `cli` feature 下提供 `agents-hub` 二进制（`doctor`、`run` 与 `serve`）。
 
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
-| Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
+| Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers`、`cli` | `1.89` | — |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
-| `default` | `all-drivers` | `[]`（无） |
+| `default` | `all-drivers`、`cli` | `[]`（无） |
 | `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 支持 | 转发给 `agents-hub` |
 | `all-drivers` | 支持（7 个驱动） | 支持（7 个驱动） |
+| `cli` | 支持（`agents-hub` 二进制） | 否 |
 
-使用 `default-features = false` 可构建仅含内核的精简 `agents-hub`。若运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED` 并指出所需 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
+使用 `default-features = false` 可构建不含驱动和 CLI 二进制的仅内核精简版 `agents-hub`。若运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED` 并指出所需 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
 
 ## 平台与范围
 

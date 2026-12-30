@@ -75,17 +75,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agents-hub-cli"
-version = "0.6.0"
-dependencies = [
- "agents-hub",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "agents-hub-conformance"
 version = "0.6.0"
 dependencies = [

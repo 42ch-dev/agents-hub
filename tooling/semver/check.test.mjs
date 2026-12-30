@@ -61,7 +61,11 @@ const cleanFixture = (root) => {
     const deps = PUBLIC_DEPS[name]
       .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
       .join('');
-    crateToml(root, name, { deps });
+    const extra =
+      name === 'agents-hub'
+        ? '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\nrequired-features = ["cli"]\ndoc = false\n'
+        : '';
+    crateToml(root, name, { deps, extra });
   }
   for (const name of PRIVATE_CRATES) {
     crateToml(root, name, {
@@ -178,7 +182,8 @@ test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean 
 
   for (const [label, mutate, terms] of [
     ['fixture feature', (r) => crateToml(r, 'agents-hub', { features: 'fixture = []\n' }), ['agents-hub', 'fixture']],
-    ['[[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['probe [[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['multiple [[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\n\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/other.rs"\n' }), ['agents-hub', '[[bin]]']],
     ['[[bin]] with comment', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
     ['non-SemVer workspace', (r) => workspace(r, '0.2'), ['SemVer']],
   ]) {
@@ -188,7 +193,8 @@ test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean 
   }
 
   for (const [label, crate, opts] of [
-    ['commented [[bin]]', 'agents-hub', { extra: '\n# [[bin]]\n' }],
+    ['single agents-hub [[bin]]', 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\nrequired-features = ["cli"]\ndoc = false\n' }],
+    ['commented [[bin]]', 'agents-hub', { extra: '\n[[bin]]\nname = "agents-hub"\npath = "src/bin/agents-hub/main.rs"\n# [[bin]]\n' }],
     ['nshm [[bin]]', 'agents-hub-nshm', { deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n', extra: '\n[[bin]]\nname = "nshm-latency-fixture"\npath = "src/bin/nshm-latency-fixture.rs"\n' }],
   ]) {
     const root = fixture(cleanFixture);
@@ -247,6 +253,20 @@ test('checkPublicApiEvolution follows pub use selectors and skips private module
     assert.equal(errors.length, 1, `${label}: ${errors.join('\n')}`);
     assert.match(errors[0], expected, label);
   }
+});
+
+test('checkPublicApiEvolution ignores src/bin/** and src/main.rs', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use shared::Thing;\n');
+  apiSource(root, 'agents-hub', 'shared.rs', 'pub struct Thing;\n');
+  apiSource(
+    root,
+    'agents-hub',
+    'bin/agents-hub/main.rs',
+    'pub struct Thing { pub prompt: String }\n',
+  );
+  apiSource(root, 'agents-hub', 'main.rs', 'pub struct Thing { pub prompt: String }\n');
+  assert.deepEqual(checkPublicApiEvolution(root), []);
 });
 
 test('rejects exact = SemVer pins and accepts caret, range, and path deps', () => {

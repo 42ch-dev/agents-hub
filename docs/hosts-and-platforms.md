@@ -13,17 +13,17 @@ choices, platform support, CI triggers, development tooling, and workspace layou
 | Rust edition | `2024` |
 | agents-hub MSRV (rust-version) | `1.89` |
 | agents-hub-nshm MSRV (rust-version) | `1.97` |
-| agents-hub default features | `all-drivers` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `tracing` |
+| agents-hub default features | `all-drivers`, `cli` |
+| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `cli`, `tracing` |
 | agents-hub-nshm default features | `none` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | nsh-core | `0.11.1` |
 
 Each crate declares its own `rust-version`, and CI checks each manifest separately.
-`agents-hub` enables `all-drivers` by default. Pass `default-features = false` for a
-kernel-only build and enable individual driver features as needed. `agents-hub-nshm`
-uses an empty default feature set and forwards `all-drivers` or individual driver
-features to `agents-hub`. Every built-in driver reports its code-level support
+`agents-hub` enables `all-drivers` and `cli` by default. Pass `default-features = false`
+for a kernel-only build without drivers or the CLI binary, and enable individual
+driver features as needed. `agents-hub-nshm` uses an empty default feature set and
+forwards `all-drivers` or individual driver features to `agents-hub`. Every built-in driver reports its code-level support
 levels directly; see [driver capability support
 levels](supported-harnesses.md#driver-capability-support-levels).
 
@@ -38,9 +38,9 @@ Choose `agents-hub` for Rust services, CLIs, and applications that embed the ker
 in process. Choose `agents-hub-nshm` for Native Shell 0.11 apps that need a JavaScript
 boundary that hides commands, paths, process handles, and environment details. Both
 crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
-The non-published `agents-hub` binary in `crates/agents-hub-cli` exposes the kernel to
-terminals and non-Rust runtimes through `doctor`, `run`, and an NDJSON JSON-RPC 2.0
-`serve` daemon; see the [CLI reference](cli.md).
+The `agents-hub` crate also ships the `agents-hub` binary behind its default `cli`
+feature, exposing the kernel to terminals and non-Rust runtimes through `doctor`,
+`run`, and an NDJSON JSON-RPC 2.0 `serve` daemon; see the [CLI reference](cli.md).
 
 Driver child processes on both hosts inherit your caller environment unchanged, and
 the kernel handles no provider secrets. Read [Credentials and process
@@ -171,9 +171,8 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 
 | Crate | Publishable | Role |
 |---|---|---|
-| `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, and examples. |
+| `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, examples, and the `agents-hub` CLI binary (`doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; default `cli` feature); see the [CLI reference](cli.md). |
 | `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.11 boundary over `agents-hub`. |
-| `crates/agents-hub-cli` | no (`publish = false`) | Standalone `agents-hub` binary with `doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; see the [CLI reference](cli.md). |
 | `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes. |
 | `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |

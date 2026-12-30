@@ -10,9 +10,9 @@
 
 `agents-hub` is the capability-typed local harness kernel for Rust. It discovers verified coding-agent harnesses on your `PATH`, opens bounded headless sessions, streams ordered frames, and proves process-tree reclaim on close.
 
-Run `cargo add agents-hub` to install with default `all-drivers`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`. Rust edition 2024, MSRV `1.89`.
+Run `cargo add agents-hub` to install with default features `all-drivers` and `cli`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`, which also disables the `cli` feature and its binary. Rust edition 2024, MSRV `1.89`.
 
-Need a no-Rust entry point? The repository ships a standalone `agents-hub` CLI (`doctor`, `run`, `serve`) and zero-dependency Node.js/Python stdio clients. See the [CLI reference](https://github.com/42ch-dev/agents-hub/blob/main/docs/cli.md) and [stdio clients](https://github.com/42ch-dev/agents-hub/blob/main/examples/stdio-clients/README.md).
+Need a no-Rust entry point? `cargo install agents-hub` installs the `agents-hub` CLI (`doctor`, `run`, `serve`) from this crate, alongside zero-dependency Node.js/Python stdio clients. See the [CLI reference](https://github.com/42ch-dev/agents-hub/blob/main/docs/cli.md) and [stdio clients](https://github.com/42ch-dev/agents-hub/blob/main/examples/stdio-clients/README.md).
 
 ## Minimal example
 
@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features
 
-| Feature | Driver |
+| Feature | Effect |
 |---|---|
 | `acp` | ACP over stdio. |
 | `claude` | Claude Code SDK. |
@@ -49,7 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `omp-rpc` | `omp --mode rpc` PureReasoning. |
 | `omp-structured-shot` | `omp --mode json` StructuredShot over the `headless` transport. |
 | `pi-rpc` | Pi JSONL RPC. |
-| `all-drivers` | Default. Enables all seven drivers above. |
+| `all-drivers` | Enables all seven drivers above. |
+| `cli` | Default. Builds the `agents-hub` binary (`doctor`, `run`, `serve`); enables `all-drivers` and the tokio runtime, stdio, and signal features. |
 
 The embedded `harnesses.json` manifest (schema version 2) declares 26 hosts and 29 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature.
 

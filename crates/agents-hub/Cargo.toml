@@ -9,7 +9,7 @@ readme = "README.md"
 publish = true
 description = "Capability-typed local harness kernel: verified runtimes, headless sessions and optional ACP/native drivers"
 keywords = ["agents", "harness", "acp", "cli", "tokio"]
-categories = ["concurrency", "development-tools"]
+categories = ["command-line-utilities", "concurrency", "development-tools"]
 include = ["src/**", "harnesses.json", "examples/discover_and_run.rs", "examples/stream_and_approve.rs", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [package.metadata.docs.rs]
@@ -37,8 +37,26 @@ rustix = { version = "1", features = ["process"] }
 win32job = "2.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
+[[bin]]
+name = "agents-hub"
+path = "src/bin/agents-hub/main.rs"
+required-features = ["cli"]
+doc = false
+
+[[test]]
+name = "cli_doctor"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_run"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_serve"
+required-features = ["cli"]
+
 [features]
-default = ["all-drivers"]
+default = ["all-drivers", "cli"]
 acp = ["dep:agent-client-protocol", "dep:tokio-util"]
 claude = ["dep:claude-codes"]
 codex = ["dep:codex-codes"]
@@ -47,6 +65,7 @@ omp-rpc = []
 omp-structured-shot = []
 pi-rpc = []
 all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
+cli = ["all-drivers", "tokio/rt-multi-thread", "tokio/io-std", "tokio/signal"]
 tracing = ["dep:tracing"]
 
 [dev-dependencies]
