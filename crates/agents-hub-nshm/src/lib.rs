@@ -391,18 +391,61 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let hub = this.with(|value| value.hub.clone());
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
         let options: agents_hub::DiscoveryOptions =
             options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
+        let summary_hub = hub.clone();
         let summaries =
-            nsh_core::element::background(async move { hub.discover_summary(options).await })
-                .await
-                .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-                .map_err(refusal_to_js_error)?;
-        Ok(summaries
+            nsh_core::element::background(
+                async move { summary_hub.discover_summary(options).await },
+            )
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
+        let mut views: Vec<RuntimeSummaryView> = summaries
             .into_iter()
             .map(RuntimeSummaryView::from)
-            .collect())
+            .collect();
+        for extra in extra_runtimes {
+            let runtime_handle = extra.handle.as_str().to_owned();
+            let adaptation =
+                agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
+            let profile_bindings: Vec<ProfileBindingView> = adaptation
+                .profile_bindings
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect();
+            let host_auth = aggregate_host_auth(&profile_bindings);
+            let mut adaptation = adaptation_view(&extra.entry, adaptation);
+            let mut catalog_tier = adaptation.catalog_tier;
+            if let Some(source) = extra.catalog_source {
+                adaptation.catalog_available = true;
+                adaptation.catalog_source = Some(source);
+                adaptation.catalog_tier = CatalogTier::Catalog;
+                adaptation.catalog_reason = None;
+                catalog_tier = CatalogTier::Catalog;
+            }
+            views.push(RuntimeSummaryView {
+                entry: extra.entry.id.clone(),
+                display_name: extra.entry.display_name.clone(),
+                homepage: extra.entry.homepage.clone(),
+                login_hint: extra.entry.login_hint.clone(),
+                install_hint: extra.entry.install_hint.clone(),
+                status: RuntimeStatus::Verified,
+                runtime: Some(RuntimeView {
+                    handle: runtime_handle,
+                    entry: extra.entry.id.clone(),
+                }),
+                trust_failure_reason: None,
+                adaptation,
+                profile_bindings,
+                host_auth,
+                catalog_tier,
+            });
+        }
+        Ok(views)
     }
 
     /// Diagnoses selected manifest entries without sending prompts or reading credentials.
@@ -965,6 +1008,22 @@ fn adaptation_view(entry: &agents_hub::manifest::Entry, adaptation: Adaptation) 
     view.login_hint = entry.login_hint.clone();
     view.install_hint = entry.install_hint.clone();
     view
+}
+
+fn aggregate_host_auth(rows: &[ProfileBindingView]) -> HostAuthStatus {
+    if rows
+        .iter()
+        .any(|row| row.host_auth == HostAuthStatus::Ready)
+    {
+        HostAuthStatus::Ready
+    } else if rows
+        .iter()
+        .any(|row| row.host_auth == HostAuthStatus::Unavailable)
+    {
+        HostAuthStatus::Unavailable
+    } else {
+        HostAuthStatus::Unobserved
+    }
 }
 
 #[cfg(test)]

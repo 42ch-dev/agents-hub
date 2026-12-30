@@ -1164,6 +1164,118 @@ async fn discover_summary_returns_joined_metadata_for_all_manifest_entries() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn discover_summary_includes_extra_runtimes_with_discover_parity() {
+    use agents_hub_nshm::HostAuthStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fixture-extra-runtime");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture script");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        ModelDriver.transport(),
+    )];
+    let entry = Entry::new(
+        "fixture-extra-summary".to_owned(),
+        Some("Fixture Extra".to_owned()),
+        None,
+        Vec::new(),
+        bindings.clone(),
+        None,
+    )
+    .with_homepage(Some("https://example.test/fixture".to_owned()))
+    .with_login_hint(Some("Run fixture login".to_owned()))
+    .with_install_hint(Some("Install fixture".to_owned()));
+    let runtime =
+        VerifiedRuntime::verify("fixture-extra-summary".to_owned(), bindings, None, &script)
+            .expect("verify fixture runtime");
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(ModelDriver) as Arc<dyn Driver>],
+        dir.path(),
+        vec![
+            ExtraRuntime::new(entry, runtime)
+                .with_catalog_source(Some(CatalogSource::OmpRpcAvailableModels)),
+        ],
+    );
+    let instance = Instance::new(hub);
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+
+    let discovery = AgentsHub::discover(instance.clone(), None)
+        .await
+        .expect("discover");
+    let summaries = AgentsHub::discover_summary(instance.clone(), None)
+        .await
+        .expect("discover summary");
+    assert_eq!(summaries.len(), manifest.entries.len() + 1);
+    let summary = summaries
+        .iter()
+        .find(|summary| summary.entry == "fixture-extra-summary")
+        .expect("extra runtime summary");
+    assert_eq!(summary.display_name.as_deref(), Some("Fixture Extra"));
+    assert_eq!(
+        summary.homepage.as_deref(),
+        Some("https://example.test/fixture")
+    );
+    assert_eq!(summary.login_hint.as_deref(), Some("Run fixture login"));
+    assert_eq!(summary.install_hint.as_deref(), Some("Install fixture"));
+    assert_eq!(summary.status, RuntimeStatus::Verified);
+    assert_eq!(summary.trust_failure_reason, None);
+    let runtime = summary.runtime.as_ref().expect("verified runtime view");
+    assert_eq!(runtime.entry, "fixture-extra-summary");
+    assert!(runtime.handle.starts_with("rt_"));
+
+    let discovered_runtime = discovery
+        .runtimes
+        .iter()
+        .find(|row| row.entry == "fixture-extra-summary")
+        .expect("extra runtime in discover");
+    assert_eq!(discovered_runtime, runtime);
+    let discovered_adaptation = discovery
+        .adaptations
+        .iter()
+        .find(|row| row.entry == "fixture-extra-summary")
+        .expect("extra adaptation in discover");
+    assert_eq!(&summary.adaptation, discovered_adaptation);
+    assert_eq!(
+        summary.adaptation.display_name.as_deref(),
+        Some("Fixture Extra")
+    );
+    assert_eq!(
+        summary.adaptation.homepage.as_deref(),
+        Some("https://example.test/fixture")
+    );
+    assert_eq!(
+        summary.adaptation.login_hint.as_deref(),
+        Some("Run fixture login")
+    );
+    assert_eq!(
+        summary.adaptation.install_hint.as_deref(),
+        Some("Install fixture")
+    );
+    assert!(summary.adaptation.catalog_available);
+    assert_eq!(
+        summary.adaptation.catalog_source,
+        Some(CatalogSource::OmpRpcAvailableModels)
+    );
+    assert_eq!(summary.adaptation.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(summary.adaptation.catalog_reason, None);
+    assert_eq!(summary.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(
+        summary.profile_bindings,
+        summary.adaptation.profile_bindings
+    );
+    assert_eq!(summary.profile_bindings.len(), 1);
+    assert_eq!(summary.profile_bindings[0].binding, "agentic");
+    assert_eq!(summary.host_auth, HostAuthStatus::Unobserved);
+    assert_eq!(summary.profile_bindings[0].host_auth, summary.host_auth);
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn discover_summary_reports_untrusted_status_and_trust_reason() {
     use std::os::unix::fs::PermissionsExt;
 
