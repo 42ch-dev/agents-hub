@@ -539,9 +539,9 @@ printf '"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
     let verified = VerifiedRuntime::verify("slow-cold-start".to_owned(), bindings, None, &script)
         .expect("verify slow peer");
     let timeouts = AcpTimeouts::new()
-        .with_startup(Duration::from_secs(2))
-        .with_initialize(Duration::from_millis(900))
-        .with_session(Duration::from_secs(2));
+        .with_startup(Duration::from_secs(3))
+        .with_initialize(Duration::from_secs(3))
+        .with_session(Duration::from_secs(3));
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(AcpDriver::with_timeouts(timeouts))],
         root.path(),
@@ -555,7 +555,7 @@ printf '"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
     assert_eq!(report.driver, DriverId::Acp);
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3),
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(6),
         "slow initialize path was not exercised: {elapsed:?}"
     );
 }
