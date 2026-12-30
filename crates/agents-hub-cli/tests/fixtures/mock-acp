@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, permission-stuck, hang, leak, split-leak, ignore-cancel, slow-init, or never-init mode.
+// Minimal ACP stdio test double: ok (default), permission, permission-stuck, hang, leak, split-leak, split-leak-long, ignore-cancel, slow-init, or never-init mode.
 const mode = process.argv[2] || "ok";
 const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
 const keyCanaryPath = ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/");
@@ -210,6 +210,42 @@ function handle(message) {
           ],
         },
       });
+      return;
+    }
+    if (mode === "split-leak-long") {
+      const longEnv = canaryEnv;
+      const midEnv = process.env.MID_SECRET_TOKEN || "";
+      const longPath =
+        "/Users/long-victim-9f27/" + "p".repeat(300) + "/path-tail-canary";
+      const longToken = "sk-" + "t".repeat(300) + "tokentailcanary";
+      const pemBody = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".repeat(12);
+      const pem =
+        "-----BEGIN " +
+        "PRIVATE KEY-----\n" +
+        pemBody +
+        "\n-----END " +
+        "PRIVATE KEY-----";
+      const chunks = (value, size) => {
+        const out = [];
+        for (let i = 0; i < value.length; i += size) {
+          out.push(value.slice(i, i + size));
+        }
+        return out;
+      };
+      const deltas = ["split-long-ok ", ...chunks(longPath, 19), " "];
+      deltas.push(...chunks(longToken, 17), " ");
+      deltas.push(...chunks(pem, 23), " after-pem ");
+      if (longEnv) {
+        deltas.push("env=", ...chunks(longEnv, 13), " ");
+      }
+      if (midEnv) {
+        deltas.push("foo" + midEnv.slice(0, 1), midEnv.slice(1), " ");
+      }
+      deltas.push("visible-long-text");
+      for (const delta of deltas) {
+        text(delta);
+      }
+      reply(id, { stopReason: "end_turn" });
       return;
     }
     if (mode === "split-leak") {

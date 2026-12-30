@@ -428,10 +428,12 @@ non-agentic turn fields `instructions`, `outputSchema`, and `consent` with
 - **Redaction layer.** `run` (human and `--json`) and every `serve` stdout
   payload (including `session/frame`, `session/approval_request`, errors, and
   `hub/closed`) pass through one redactor. Streamed text and thought deltas
-  keep a bounded per-stream carry buffer so a path, secret, or sensitive env
-  value split across deltas is redacted before it is written; pending carry is
-  flushed at turn end, before non-text frames, on session close, and on
-  shutdown. It replaces the process `HOME`
+  keep a bounded per-stream carry buffer and in-progress secret state so a
+  path, secret, sensitive env value, or PEM private-key block split across
+  deltas stays redacted before it is written; long tokens/paths and PEM bodies
+  are suppressed through their terminator/end marker instead of being flushed,
+  and pending carry is flushed at turn end, before non-text frames, on session
+  close, and on shutdown. It replaces the process `HOME`
   prefix with `<home>`, host and temp paths (`/Users`, `/home`, `/private`,
   `/tmp`, `/var/folders`, `/var/tmp`, `C:\Users`, plus `TMPDIR`/`TEMP`/`TMP`)
   with `<path>`, and values of environment variables whose uppercased key

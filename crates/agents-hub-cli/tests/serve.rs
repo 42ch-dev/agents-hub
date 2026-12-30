@@ -663,7 +663,9 @@ fn serve_cancel_interrupts_running_turn_concurrently() {
     );
     serve.wait_for(Duration::from_secs(10), |message| {
         message.get("method") == Some(&json!("session/frame"))
-            && message["params"]["frame"]["delta"] == "waiting"
+            && message["params"]["frame"]["delta"]
+                .as_str()
+                .is_some_and(|delta| !delta.is_empty())
     });
     let cancel = serve.call("session/cancel", json!({"session": session_id}));
     assert_eq!(cancel["result"], json!({}));
@@ -910,7 +912,9 @@ fn serve_sigint_and_sigterm_with_open_stdin_close_all_and_emit_hub_closed() {
         );
         serve.wait_for(Duration::from_secs(10), |message| {
             message.get("method") == Some(&json!("session/frame"))
-                && message["params"]["frame"]["delta"] == "waiting"
+                && message["params"]["frame"]["delta"]
+                    .as_str()
+                    .is_some_and(|delta| !delta.is_empty())
         });
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .expect("pid file written")
@@ -1244,6 +1248,72 @@ fn serve_redacts_split_canaries_across_frames() {
         assert!(
             !remaining.contains(canary),
             "serve remaining leaked split canary {canary}: {remaining}"
+        );
+    }
+}
+
+#[test]
+fn serve_redacts_long_split_canaries_across_frames() {
+    let long_env = format!("env-long-canary-{}-env-tail-canary", "e".repeat(280));
+    let mid_env = "MidWordCanary42";
+    let canaries = [
+        "path-tail-canary",
+        "tokentailcanary",
+        "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo",
+        "PRIVATE KEY",
+        "env-long-canary",
+        "env-tail-canary",
+        mid_env,
+    ];
+    let mut serve = Serve::spawn(&[
+        ("SERVE_SECRET_TOKEN", long_env.as_str()),
+        ("MID_SECRET_TOKEN", mid_env),
+    ]);
+    let runtime = serve.register_mock("mock-split-long", Some("split-leak-long"));
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "split-long"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let raw = serve.raw_stdout();
+    for canary in canaries {
+        assert!(
+            !raw.contains(canary),
+            "serve stdout leaked long split canary {canary}: {raw}"
+        );
+    }
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    for canary in canaries {
+        assert!(
+            !text.contains(canary),
+            "serve text leaked long split canary {canary}: {text}"
+        );
+    }
+    assert!(text.contains("split-long-ok"), "text: {text}");
+    assert!(text.contains("after-pem"), "text: {text}");
+    assert!(text.contains("visible-long-text"), "text: {text}");
+    assert!(text.contains("foo<redacted>"), "text: {text}");
+    assert!(text.contains("<path>"), "text: {text}");
+    assert!(text.contains("<redacted>"), "text: {text}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    for canary in canaries {
+        assert!(
+            !remaining.contains(canary),
+            "serve remaining leaked long split canary {canary}: {remaining}"
+        );
+        assert!(
+            !stderr.contains(canary),
+            "serve stderr leaked long split canary {canary}: {stderr}"
         );
     }
 }

@@ -39,8 +39,12 @@ const SECRET_PREFIXES: [&str; 12] = [
 const BEARER_PREFIX: &str = "Bearer";
 const PEM_BEGIN: &str = "-----BEGIN ";
 
-/// Upper bound on the suffix held back between streamed deltas.
+/// Upper bound on the suffix held back between streamed deltas for open patterns.
 const MAX_CARRY_CHARS: usize = 256;
+const PEM_END: &str = "-----END ";
+const PEM_KEY: &str = "PRIVATE KEY-----";
+/// Bound on a partial `-----END ... PRIVATE KEY-----` marker retained inside a PEM block.
+const MAX_PEM_END_CHARS: usize = 64;
 
 /// Replaces the process HOME prefix, sensitive env values, host paths and secret patterns.
 #[must_use]
@@ -55,22 +59,64 @@ pub fn redact_json(value: &mut Value) {
 
 /// Cross-frame redaction for streamed text and thought deltas.
 ///
-/// A delta may split a path, secret or sensitive env value across frames, so
-/// each push holds back the longest suffix that could still extend into a
-/// protected token, redacts only the safe prefix, and returns that prefix.
-/// Call [`Self::finish`] at turn end or before emitting a non-text frame.
+/// A delta may split a path, secret or sensitive env value across frames. Each
+/// push holds back the longest suffix that could still extend into a protected
+/// token, redacts only the safe prefix, and returns that prefix. Long tokens and
+/// paths switch to a suppressing state until their terminator, and PEM private
+/// key bodies stay suppressed through their `-----END` marker. Call
+/// [`Self::finish`] at turn end or before emitting a non-text frame.
 pub struct RedactStream {
     redactor: Redactor,
     carry: String,
+    mode: StreamMode,
+}
+
+#[derive(Clone, Copy)]
+enum StreamMode {
+    Normal,
+    Pem,
+    Secret(SecretKind),
+}
+
+#[derive(Clone, Copy)]
+enum SecretKind {
+    Path,
+    Token(TokenKind),
+    Bearer,
+}
+
+#[derive(Clone, Copy)]
+enum TokenKind {
+    Key,
+    Alnum,
+    Slack,
+    Akia,
+}
+
+#[derive(Clone, Copy)]
+enum HoldKind {
+    Env,
+    Literal,
+    Path,
+    Token(TokenKind),
+    Bearer,
+    PemOpen,
+    PemComplete,
+    PemHeaderPending,
 }
 
 impl RedactStream {
     /// Creates a stream redactor bound to the current process environment.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_redactor(Redactor::new())
+    }
+
+    fn with_redactor(redactor: Redactor) -> Self {
         Self {
-            redactor: Redactor::new(),
+            redactor,
             carry: String::new(),
+            mode: StreamMode::Normal,
         }
     }
 
@@ -79,49 +125,126 @@ impl RedactStream {
         if delta.is_empty() && self.carry.is_empty() {
             return String::new();
         }
-        let mut combined = std::mem::take(&mut self.carry);
-        combined.push_str(delta);
-        let hold = self.hold_len(&combined);
-        if hold > MAX_CARRY_CHARS {
-            // shortcut: token longer than the carry cap flushes without tail continuation, raise the cap if longer streams need continuity
-            return self.redactor.text(&combined);
+        let mut buffer = std::mem::take(&mut self.carry);
+        buffer.push_str(delta);
+        let mut out = String::new();
+        loop {
+            if buffer.is_empty() {
+                break;
+            }
+            match self.mode {
+                StreamMode::Pem => {
+                    if let Some(end) = pem_stream_end(&buffer) {
+                        buffer.drain(..end);
+                        self.mode = StreamMode::Normal;
+                        continue;
+                    }
+                    let hold = pem_end_prefix_len(&buffer);
+                    let cut = buffer.len() - hold;
+                    self.carry = buffer[cut..].to_owned();
+                    return out;
+                }
+                StreamMode::Secret(kind) => {
+                    if let Some(pos) = first_terminator(&buffer, kind) {
+                        buffer.drain(..pos);
+                        self.mode = StreamMode::Normal;
+                        continue;
+                    }
+                    return out;
+                }
+                StreamMode::Normal => {
+                    let Some((pos, kind)) = self.hold_len(&buffer) else {
+                        out.push_str(&self.redactor.text(&buffer));
+                        return out;
+                    };
+                    let hold = buffer.len() - pos;
+                    if hold <= MAX_CARRY_CHARS || matches!(kind, HoldKind::Env | HoldKind::Literal)
+                    {
+                        if pos > 0 {
+                            out.push_str(&self.redactor.text(&buffer[..pos]));
+                            buffer.drain(..pos);
+                        }
+                        self.carry = buffer;
+                        return out;
+                    }
+                    if pos > 0 {
+                        out.push_str(&self.redactor.text(&buffer[..pos]));
+                        buffer.drain(..pos);
+                    }
+                    match kind {
+                        HoldKind::Env | HoldKind::Literal => return out,
+                        HoldKind::PemHeaderPending | HoldKind::PemComplete => {
+                            out.push_str(&self.redactor.text(&buffer));
+                            return out;
+                        }
+                        HoldKind::PemOpen => {
+                            out.push_str(REDACTED_MARKER);
+                            self.mode = StreamMode::Pem;
+                            let hold = pem_end_prefix_len(&buffer);
+                            let cut = buffer.len() - hold;
+                            self.carry = buffer[cut..].to_owned();
+                            return out;
+                        }
+                        HoldKind::Path => {
+                            out.push_str(PATH_MARKER);
+                            self.mode = StreamMode::Secret(SecretKind::Path);
+                            continue;
+                        }
+                        HoldKind::Token(token) => {
+                            out.push_str(REDACTED_MARKER);
+                            self.mode = StreamMode::Secret(SecretKind::Token(token));
+                            buffer.drain(..token_prefix_len(token));
+                            continue;
+                        }
+                        HoldKind::Bearer => {
+                            out.push_str(REDACTED_MARKER);
+                            self.mode = StreamMode::Secret(SecretKind::Bearer);
+                            if let Some(skip) = bearer_prefix_len(&buffer) {
+                                buffer.drain(..skip);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
         }
-        let cut = combined.len() - hold;
-        self.carry = combined[cut..].to_owned();
-        if cut == 0 {
-            return String::new();
-        }
-        self.redactor.text(&combined[..cut])
+        out
     }
 
-    /// Flushes the held suffix as redacted text and empties the carry buffer.
+    /// Flushes the held suffix as redacted text and resets stream state.
     pub fn finish(&mut self) -> String {
+        let mode = std::mem::replace(&mut self.mode, StreamMode::Normal);
         let carry = std::mem::take(&mut self.carry);
-        self.redactor.text(&carry)
+        match mode {
+            // Suppressed PEM body fragments and open secrets must never be emitted.
+            StreamMode::Pem | StreamMode::Secret(_) => String::new(),
+            StreamMode::Normal => self.redactor.text(&carry),
+        }
     }
 
-    fn hold_len(&self, input: &str) -> usize {
+    fn hold_len(&self, input: &str) -> Option<(usize, HoldKind)> {
         for (pos, _) in input.char_indices() {
             let rest = &input[pos..];
-            let boundary = input[..pos].chars().next_back().is_none_or(is_boundary);
-            let env_prefix = self
+            if self
                 .redactor
                 .env_values
                 .iter()
-                .any(|value| value.starts_with(rest));
-            // A single mid-word character matching the first character of an env
-            // value would stall ordinary streaming text; two or more still catch splits.
-            if env_prefix && (boundary || rest.chars().nth(1).is_some()) {
-                return input.len() - pos;
+                .any(|value| value.starts_with(rest))
+            {
+                return Some((pos, HoldKind::Env));
             }
+            let boundary = input[..pos].chars().next_back().is_none_or(is_boundary);
             if !boundary {
                 continue;
             }
-            if self.literal_prefix(rest) || self.pattern_open(input, pos, rest) {
-                return input.len() - pos;
+            if self.literal_prefix(rest) {
+                return Some((pos, HoldKind::Literal));
+            }
+            if let Some(kind) = self.pattern_open(input, pos, rest) {
+                return Some((pos, kind));
             }
         }
-        0
+        None
     }
 
     fn literal_prefix(&self, rest: &str) -> bool {
@@ -139,48 +262,129 @@ impl RedactStream {
             || PEM_BEGIN.starts_with(rest)
     }
 
-    fn pattern_open(&self, input: &str, pos: usize, rest: &str) -> bool {
+    fn pattern_open(&self, input: &str, pos: usize, rest: &str) -> Option<HoldKind> {
         for root in &self.redactor.path_roots {
             if let Some(after) = rest.strip_prefix(root.as_str())
                 && after.starts_with(['/', '\\'])
                 && !after.chars().any(is_path_delimiter)
             {
-                return true;
+                return Some(HoldKind::Path);
             }
         }
         if let Some(tail) = rest.strip_prefix("sk-")
             && tail.bytes().all(is_key_char)
         {
-            return true;
+            return Some(HoldKind::Token(TokenKind::Key));
         }
         for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
             if let Some(tail) = rest.strip_prefix(prefix)
                 && tail.bytes().all(is_ascii_alnum)
             {
-                return true;
+                return Some(HoldKind::Token(TokenKind::Alnum));
             }
         }
         for prefix in ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"] {
             if let Some(tail) = rest.strip_prefix(prefix)
                 && tail.bytes().all(is_slack_char)
             {
-                return true;
+                return Some(HoldKind::Token(TokenKind::Slack));
             }
         }
         if let Some(tail) = rest.strip_prefix("AKIA")
             && tail.bytes().all(is_akia_char)
         {
-            return true;
+            return Some(HoldKind::Token(TokenKind::Akia));
         }
         if let Some(tail) = rest.strip_prefix(BEARER_PREFIX) {
             let trimmed = tail.trim_start_matches(char::is_whitespace);
             let had_space = trimmed.len() != tail.len();
             if (had_space || tail.is_empty()) && trimmed.bytes().all(is_bearer_char) {
-                return true;
+                return Some(HoldKind::Bearer);
             }
         }
-        rest.starts_with(PEM_BEGIN) && pem_end(input, pos).is_none_or(|end| end == input.len())
+        if rest.starts_with(PEM_BEGIN) {
+            if let Some(header_end) = pem_header_end(input, pos) {
+                if let Some(end) = pem_complete_end(input, header_end) {
+                    return (end == input.len()).then_some(HoldKind::PemComplete);
+                }
+                return Some(HoldKind::PemOpen);
+            }
+            let tail = &input[pos + PEM_BEGIN.len()..];
+            if !tail.contains(['\n', '\r']) && !tail.contains(PEM_KEY) {
+                return Some(HoldKind::PemHeaderPending);
+            }
+        }
+        None
     }
+}
+
+fn first_terminator(input: &str, kind: SecretKind) -> Option<usize> {
+    for (pos, ch) in input.char_indices() {
+        let allowed = match kind {
+            SecretKind::Path => !is_path_delimiter(ch),
+            SecretKind::Token(TokenKind::Key) => ch.is_ascii() && is_key_char(ch as u8),
+            SecretKind::Token(TokenKind::Alnum) => ch.is_ascii() && is_ascii_alnum(ch as u8),
+            SecretKind::Token(TokenKind::Slack) => ch.is_ascii() && is_slack_char(ch as u8),
+            SecretKind::Token(TokenKind::Akia) => ch.is_ascii() && is_akia_char(ch as u8),
+            SecretKind::Bearer => ch.is_ascii() && is_bearer_char(ch as u8),
+        };
+        if !allowed {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn token_prefix_len(kind: TokenKind) -> usize {
+    match kind {
+        TokenKind::Key => "sk-".len(),
+        TokenKind::Alnum => "ghp_".len(),
+        TokenKind::Slack => "xoxb-".len(),
+        TokenKind::Akia => "AKIA".len(),
+    }
+}
+
+fn bearer_prefix_len(input: &str) -> Option<usize> {
+    let tail = input.strip_prefix(BEARER_PREFIX)?;
+    let rest = tail.trim_start_matches(char::is_whitespace);
+    let whitespace = tail.len() - rest.len();
+    (whitespace > 0).then_some(BEARER_PREFIX.len() + whitespace)
+}
+
+fn pem_stream_end(input: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(offset) = input[search..].find(PEM_END) {
+        let start = search + offset;
+        let after_end = start + PEM_END.len();
+        let rest = &input[after_end..];
+        if let Some(key) = rest.find(PEM_KEY)
+            && !rest[..key].contains(['\n', '\r'])
+        {
+            return Some(after_end + key + PEM_KEY.len());
+        }
+        search = start + 1;
+    }
+    None
+}
+
+fn pem_end_prefix_len(input: &str) -> usize {
+    if let Some(pos) = input.rfind(PEM_END) {
+        let tail = &input[pos..];
+        if tail.len() <= MAX_PEM_END_CHARS
+            && !tail.contains(['\n', '\r'])
+            && !tail.contains(PEM_KEY)
+        {
+            return tail.len();
+        }
+    }
+    let bytes = input.as_bytes();
+    let max = PEM_END.len().min(bytes.len());
+    for len in (1..=max).rev() {
+        if bytes[bytes.len() - len..] == PEM_END.as_bytes()[..len] {
+            return len;
+        }
+    }
+    0
 }
 
 struct Redactor {
@@ -448,29 +652,33 @@ fn token_after(
     (cursor - start >= min_len).then_some(cursor)
 }
 
-fn pem_end(input: &str, index: usize) -> Option<usize> {
+fn pem_header_end(input: &str, index: usize) -> Option<usize> {
     let rest = input.get(index..)?;
-    const KEY: &str = "PRIVATE KEY-----";
     if !rest.starts_with(PEM_BEGIN) {
         return None;
     }
     let after_begin = index + PEM_BEGIN.len();
-    let marker = input.get(after_begin..)?.find(KEY)?;
-    let header_end = after_begin + marker + KEY.len();
+    let marker = input.get(after_begin..)?.find(PEM_KEY)?;
     if marker > 0 && input[after_begin..after_begin + marker].contains(['\n', '\r']) {
         return None;
     }
+    Some(after_begin + marker + PEM_KEY.len())
+}
+
+fn pem_complete_end(input: &str, header_end: usize) -> Option<usize> {
     let tail = input.get(header_end..)?;
-    if let Some(end_marker) = tail.find("-----END ") {
-        let after_end = header_end + end_marker + "-----END ".len();
-        if let Some(key_marker) = input.get(after_end..)?.find(KEY) {
-            let end = after_end + key_marker + KEY.len();
-            if !input[after_end..after_end + key_marker].contains(['\n', '\r']) {
-                return Some(end);
-            }
-        }
+    let end_marker = tail.find(PEM_END)?;
+    let after_end = header_end + end_marker + PEM_END.len();
+    let key_marker = input.get(after_end..)?.find(PEM_KEY)?;
+    if input[after_end..after_end + key_marker].contains(['\n', '\r']) {
+        return None;
     }
-    Some(input.len())
+    Some(after_end + key_marker + PEM_KEY.len())
+}
+
+fn pem_end(input: &str, index: usize) -> Option<usize> {
+    let header_end = pem_header_end(input, index)?;
+    Some(pem_complete_end(input, header_end).unwrap_or(input.len()))
 }
 
 fn is_ascii_alnum(byte: u8) -> bool {
@@ -706,10 +914,7 @@ mod tests {
 
     #[test]
     fn stream_redacts_patterns_split_across_deltas() {
-        let mut stream = RedactStream {
-            redactor: redactor(),
-            carry: String::new(),
-        };
+        let mut stream = RedactStream::with_redactor(redactor());
         let path = host_path();
         let token = secret_token();
         let env = "env-leak-canary-123456";
@@ -721,20 +926,106 @@ mod tests {
         out.push_str(&stream.push("env-leak"));
         out.push_str(&stream.push("-canary-123456 "));
         out.push_str(&stream.push("done"));
+        out.push_str(&stream.finish());
         assert_eq!(out, "see <path> <redacted> <redacted> done");
         assert!(!out.contains(&path), "{out}");
         assert!(!out.contains(&token), "{out}");
         assert!(!out.contains(env), "{out}");
 
-        let mut held = RedactStream {
-            redactor: redactor(),
-            carry: String::new(),
-        };
+        let mut held = RedactStream::with_redactor(redactor());
         assert!(held.push("/Us").is_empty());
         assert!(held.push(&path[3..]).is_empty());
         assert_eq!(held.finish(), "<path>");
         assert!(held.finish().is_empty());
         assert_eq!(held.push("plain"), "plain");
+    }
+
+    fn feed(stream: &mut RedactStream, input: &str, chunk: usize) -> String {
+        let mut out = String::new();
+        for piece in input.as_bytes().chunks(chunk) {
+            let piece = std::str::from_utf8(piece).expect("ascii test chunks");
+            out.push_str(&stream.push(piece));
+        }
+        out.push_str(&stream.finish());
+        out
+    }
+
+    #[test]
+    fn stream_redacts_long_pem_body_split_across_deltas() {
+        let mut stream = RedactStream::with_redactor(redactor());
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".repeat(12);
+        let pem = format!("{PEM_BEGIN}PRIVATE KEY-----\n{body}\n{PEM_END}PRIVATE KEY-----");
+        let out = feed(&mut stream, &format!("before {pem} after"), 20);
+        assert_eq!(out, "before <redacted> after");
+        assert!(
+            !out.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo"),
+            "{out}"
+        );
+        assert!(!out.contains("PRIVATE KEY"), "{out}");
+        assert!(body.len() > MAX_CARRY_CHARS);
+    }
+
+    #[test]
+    fn stream_redacts_long_env_path_and_tokens_split_across_deltas() {
+        let env = format!("env-long-canary-{}-env-tail-canary", "e".repeat(280));
+        let env_redactor = Redactor {
+            home: String::new(),
+            env_values: vec![env.clone()],
+            path_roots: Vec::new(),
+        };
+        let mut stream = RedactStream::with_redactor(env_redactor);
+        let out = feed(&mut stream, &format!("value {env} done"), 17);
+        assert_eq!(out, "value <redacted> done");
+        assert!(!out.contains("env-long-canary"), "{out}");
+        assert!(!out.contains("env-tail-canary"), "{out}");
+
+        let path = format!("/Users/long-victim-9f27/{}-path-tail", "p".repeat(300));
+        let mut stream = RedactStream::with_redactor(redactor());
+        let out = feed(&mut stream, &format!("open {path} done"), 21);
+        assert_eq!(out, "open <path> done");
+        assert!(!out.contains("path-tail"), "{out}");
+
+        for token in [
+            format!("sk-{}keytail", "k".repeat(300)),
+            format!("ghp_{}ghtail", "g".repeat(300)),
+            format!("xoxb-{}slacktail", "s".repeat(300)),
+            format!("AKIA{}AKIATAIL", "A".repeat(300)),
+            format!("Bearer {}bearertail", "b".repeat(300)),
+        ] {
+            let mut stream = RedactStream::with_redactor(redactor());
+            let out = feed(&mut stream, &format!("auth {token} done"), 23);
+            assert_eq!(out, "auth <redacted> done", "{token}");
+            assert!(!out.contains("tail"), "{out}");
+        }
+    }
+
+    #[test]
+    fn stream_holds_mid_word_single_char_env_prefix() {
+        let env = "ABCDEFGH";
+        let text_redactor = Redactor {
+            home: String::new(),
+            env_values: vec![env.to_owned()],
+            path_roots: Vec::new(),
+        };
+        assert_eq!(text_redactor.text(&format!("foo{env}")), "foo<redacted>");
+
+        let mut stream = RedactStream::with_redactor(Redactor {
+            home: String::new(),
+            env_values: vec![env.to_owned()],
+            path_roots: Vec::new(),
+        });
+        let mut out = stream.push("fooA");
+        out.push_str(&stream.push("BCDEFGH"));
+        out.push_str(&stream.finish());
+        assert_eq!(out, "foo<redacted>");
+        assert!(!out.contains(env), "{out}");
+    }
+
+    #[test]
+    fn stream_passes_normal_text_promptly() {
+        let mut stream = RedactStream::with_redactor(redactor());
+        assert_eq!(stream.push("plain streaming text"), "plain streaming text");
+        assert!(stream.finish().is_empty());
     }
 
     #[test]

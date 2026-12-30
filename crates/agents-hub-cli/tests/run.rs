@@ -323,7 +323,7 @@ fn run_with_signals(
 
     let mut seen = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !seen.contains("waiting") {
+    while seen.is_empty() {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .expect("turn did not start");
@@ -605,6 +605,84 @@ fn run_redacts_split_canaries_across_streamed_deltas() {
             assert!(text.contains("<redacted>"), "text: {text}");
             assert!(thought.contains("<path>"), "thought: {thought}");
             assert!(thought.contains("<redacted>"), "thought: {thought}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_redacts_long_split_canaries_across_streamed_deltas() {
+    let fixture = mock_acp();
+    let long_env = format!("env-long-canary-{}-env-tail-canary", "e".repeat(280));
+    let mid_env = "MidWordCanary42";
+    let env = [
+        ("SERVE_SECRET_TOKEN", long_env.as_str()),
+        ("MID_SECRET_TOKEN", mid_env),
+    ];
+    let canaries = [
+        "path-tail-canary",
+        "tokentailcanary",
+        "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo",
+        "PRIVATE KEY",
+        "env-long-canary",
+        "env-tail-canary",
+        mid_env,
+    ];
+    for extra in [Vec::<&str>::new(), vec!["--json"]] {
+        let mut args = vec!["run"];
+        args.extend(extra);
+        args.extend([
+            "--acp",
+            fixture.as_str(),
+            "--acp-arg",
+            "split-leak-long",
+            "leak",
+        ]);
+        let output = run_with_env(&args, &env);
+        assert!(
+            output.status.success(),
+            "args {args:?} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        for (label, text) in [("stdout", out.as_str()), ("stderr", err.as_str())] {
+            for canary in canaries {
+                assert!(
+                    !text.contains(canary),
+                    "{label} leaked long split canary {canary}: {text}"
+                );
+            }
+        }
+        assert!(out.contains("<path>"), "stdout: {out}");
+        assert!(out.contains("<redacted>"), "stdout: {out}");
+        if args.contains(&"--json") {
+            let events: Vec<serde_json::Value> = out
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+                .collect();
+            let text: String = events
+                .iter()
+                .filter(|event| event["type"] == "frame" && event["kind"] == "text")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            for canary in canaries {
+                assert!(
+                    !text.contains(canary),
+                    "text leaked long split canary {canary}: {text}"
+                );
+            }
+            assert!(text.contains("split-long-ok"), "text: {text}");
+            assert!(text.contains("after-pem"), "text: {text}");
+            assert!(text.contains("visible-long-text"), "text: {text}");
+            assert!(text.contains("foo<redacted>"), "text: {text}");
+            assert!(text.contains("<path>"), "text: {text}");
+            assert!(text.contains("<redacted>"), "text: {text}");
+        } else {
+            assert!(out.contains("split-long-ok"), "stdout: {out}");
+            assert!(out.contains("after-pem"), "stdout: {out}");
+            assert!(out.contains("visible-long-text"), "stdout: {out}");
+            assert!(out.contains("foo<redacted>"), "stdout: {out}");
         }
     }
 }
