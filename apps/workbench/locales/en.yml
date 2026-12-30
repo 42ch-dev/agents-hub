@@ -1,7 +1,7 @@
 _version: 1
 app:
   title: "agents-hub workbench"
-  subtitle: "Native Shell 0.11 · opaque handles · zero PTY/TUI/OSC scraping"
+  subtitle: "Native Shell 0.12 · opaque handles · zero PTY/TUI/OSC scraping"
   badge: "desktop acceptance"
   refresh: "Refresh"
   refreshing: "Refreshing…"

@@ -1,7 +1,7 @@
 _version: 1
 app:
   title: "agents-hub 工作台"
-  subtitle: "Native Shell 0.11 · 不透明句柄 · 零 PTY/TUI/OSC 抓屏"
+  subtitle: "Native Shell 0.12 · 不透明句柄 · 零 PTY/TUI/OSC 抓屏"
   badge: "桌面验收"
   refresh: "刷新"
   refreshing: "正在刷新…"

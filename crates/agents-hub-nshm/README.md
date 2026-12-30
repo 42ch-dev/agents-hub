@@ -8,9 +8,9 @@
   <a href="https://github.com/42ch-dev/agents-hub/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-047857"></a>
 </p>
 
-`agents-hub-nshm` is the opaque Native Shell 0.11 boundary over the `agents-hub` kernel. It exposes only `AgentsHub` and `Session` to TypeScript so host commands, executable paths, process IDs, and environment values stay inside the kernel.
+`agents-hub-nshm` is the opaque Native Shell 0.12 boundary over the `agents-hub` kernel. It exposes only `AgentsHub` and `Session` to TypeScript so host commands, executable paths, process IDs, and environment values stay inside the kernel.
 
-Requires `nsh-core` `0.11.1`, Rust edition 2024, and MSRV `1.97`. Its default feature set is `[]`, so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, while TypeScript imports the registered module `"agents-hub"`. Replace `"<version>"` with the published version on crates.io.
+Requires `nsh-core` `0.12.0`, Rust edition 2024, and MSRV `1.97`. Its default feature set is `[]`, so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, while TypeScript imports the registered module `"agents-hub"`. Replace `"<version>"` with the published version on crates.io.
 
 ## Minimal example
 
