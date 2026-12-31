@@ -129,6 +129,27 @@ fixture test plans and raw measurement logs live with the code or local evidence
   environment. When an opt-in probe batch exceeds `ProbeEnv.deadline`, `run_batch`
   captures the `ReclaimProof` from process reclaim and records its cleanup/proof
   class in `ProbeFailure.detail`.
+- **Brand metadata and icons.** `agents_hub::brand` is compiled only with the
+  `brand-assets` feature (default for `agents-hub`; `agents-hub-nshm` always
+  enables it through its `agents-hub` dependency). One `LazyLock` table parses
+  the embedded `harnesses.json`, `assets/harnesses/provenance.json`, and 25
+  bundled SVG assets once and indexes every canonical id, command, and alias
+  case-insensitively in O(1). `HarnessPresentation` carries `id`, display and
+  short names, vendor, aliases, homepage, login/install hints, transports,
+  profiles, light/dark `AccentColor`, `HarnessIconKind`, and
+  `has_official_icon`; `HarnessIcon` carries `kind`, `view_box`, parsed
+  `IconPath` elements (inherited `IconFillRule`, optional stroke and stroke
+  width), exact `svg` text, and fallback `initials`, with `data_uri()`
+  percent-encoding the SVG. `catalog()`, `get()`, `icon()`, and
+  `icon_or_fallback()` never touch discovery; `prime-agent` is the built-in
+  monogram fallback (`PA`), and unknown keys derive a deterministic one- or
+  two-character monogram. Discovery, doctor, and session payloads stay free of
+  brand data. NSHM exposes the same catalog through static
+  `AgentsHub.harnessCatalog`/`harnessMeta`/`harnessIcon`/`harnessIconOrFallback`
+  methods and `HarnessCatalogEntryView`/`HarnessIconView`/`AccentColorView`/
+  `IconPathView`/`HarnessIconKind`/`IconFillRule` views, callable before
+  `open()` or discovery and mirrored on `DevAgentsHub`; the `agents-hub
+  harnesses` CLI prints the same data.
 - **Routing, supervision and launch composition.** `AgentsHub::resolve_profile_binding(runtime,
   profile, binding_id)` resolves the verified binding owning the profile (filtered
   to `binding_id` when explicitly selected on `SessionOptions.binding` /
@@ -346,9 +367,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `PermissionMode` (including `"interactive"`), `SandboxPolicyView`,
   `DiscoveryFailureReason`, `ToolCallStatusView`, `ApprovalKindView`, `StopReason`,
   `ReclaimReason`, `LeaderExit`, `TreeExit`, `AbortObservation`, `Cleanup`
-  (including `"not_needed"`), `ReclaimClass` and `RefusalCode` (including
+  (including `"not_needed"`), `ReclaimClass`, `RefusalCode` (including
   `"HANDLE_CLOSED"`, `"RATE_LIMITED"`, `"QUOTA_EXCEEDED"`, `"MODEL_NOT_FOUND"` and
-  `"CONTEXT_OVERFLOW"`). `ApprovalDecisionView` and `ContentBlockView` are tagged
+  `"CONTEXT_OVERFLOW"`), `HarnessIconKind` (`official`/`fallback`) and
+  `IconFillRule` (`nonzero`/`evenodd`). Static `harnessCatalog`, `harnessMeta`,
+  `harnessIcon` and `harnessIconOrFallback` expose the brand catalog without a
+  hub handle or discovery. `ApprovalDecisionView` and `ContentBlockView` are tagged
   discriminated unions on `kind` and `type`. `McpServerView` is a tagged
   discriminated union on `transport` (`stdio` with `name`/`program`/`args`/`envKeys`,
   `http` and `sse` with `name`/`url` plus optional `headerEnvKeys`), not an interface.
@@ -880,6 +904,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   rich `Usage`/`UsageView` fields, structured `FrameView` `tool_call_update`,
   `RATE_LIMITED`/`QUOTA_EXCEEDED`/`MODEL_NOT_FOUND`/`CONTEXT_OVERFLOW`, and
   `DiscoveryView.probeFailedReasons`/`untrustedReasons`.
+- **Static brand API.** With the default `brand-assets` feature, `agents_hub::brand`
+  exports `HarnessPresentation`, `HarnessIcon`, `IconPath`, `AccentColor`,
+  `HarnessIconKind`, `IconFillRule`, `catalog`, `get`, `icon`, and
+  `icon_or_fallback`; building without the feature excludes the module and its
+  embedded assets. The NSHM static methods and views stay out of
+  `open()`/discovery, are recorded in `nsh-api/types/agents-hub.d.ts` and
+  `since.txt`, and add no brand bytes to discovery, doctor, or session payloads.
+  All brand types are `#[non_exhaustive]`.
 - **Release changelog and CI hygiene.** `cliff.toml` and
   `tooling/release/render-changelog.mjs` emit PR-linked (`/pull/`) changelogs with
   normalized spacing, filtered internal/test-exception noise, and preserved SDK
@@ -896,6 +928,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - `crates/agents-hub/src/acp/` and `src/native/{shared,pure,agentic,providers}/`
 - `crates/agents-hub/src/native/shared/omp_structured_shot.rs` and
   `crates/agents-hub/harnesses.json`
+- `crates/agents-hub/src/brand/`, `crates/agents-hub/assets/harnesses/` (25 SVG
+  assets and `provenance.json`), and
+  `crates/agents-hub/src/bin/agents-hub/harnesses.rs`
 - `crates/agents-hub-fixtures/src/bin/` and `tests/`
 - `crates/agents-hub-nshm/src/lib.rs`, `src/views.rs`, `src/session.rs`,
   `src/events.rs`, and `tests/`; development-only Mock, latency and fixture drivers
@@ -920,6 +955,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `DiscoveryOptions` or NSHM DTOs/generated hub methods
   updates this page, declarations, parity/boundary tests, public docs and
   docs-drift guards in the same change.
+- Changing `agents_hub::brand` types or functions, bundled assets or provenance,
+  the static NSHM brand methods/views, or the `harnesses` CLI updates this page,
+  declarations, parity/boundary/brand tests, public docs, crate READMEs, and
+  docs-drift guards in the same change; brand payloads stay out of discovery,
+  doctor, and session responses.
 - Adding or changing a driver updates feature wiring, capability and support
   declarations, `supported_profiles()`, manifest bindings, fixture evidence,
   conformance handling, public docs and this page. A `Supported` level requires

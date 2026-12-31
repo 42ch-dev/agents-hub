@@ -18,11 +18,11 @@ pub(crate) use agents_hub::FailureStage;
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
     CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView,
-    DoctorOptionsView, DoctorReportView, FrameView, ModelCatalogView, ModelSelectionView,
-    ModelView, OpenOptions, ProbeView, ProfileBindingView, ReclaimProofView, RecoveryClass,
-    RefusalCode, RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView,
-    RuntimeSummaryView, RuntimeView, Session, SessionProfileView, TrustFailureReason,
-    TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+    DoctorOptionsView, DoctorReportView, FrameView, HarnessCatalogEntryView, HarnessIconView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, ProbeView, ProfileBindingView,
+    ReclaimProofView, RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe, RefusalView,
+    RunOnceResultView, RuntimeSummaryView, RuntimeView, Session, SessionProfileView,
+    TrustFailureReason, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -326,6 +326,33 @@ impl DevAgentsHub {
     #[must_use]
     pub fn capability_names() -> Vec<String> {
         AgentsHub::capability_names()
+    }
+
+    /// Returns static harness presentation metadata in manifest order.
+    #[must_use]
+    pub fn harness_catalog() -> Vec<HarnessCatalogEntryView> {
+        AgentsHub::harness_catalog()
+    }
+
+    /// Resolves one harness presentation by canonical id or alias.
+    #[must_use]
+    pub fn harness_meta(id_or_alias: String) -> Option<HarnessCatalogEntryView> {
+        AgentsHub::harness_meta(id_or_alias)
+    }
+
+    /// Returns the built-in icon for a harness, or `None` for an unknown key.
+    #[must_use]
+    pub fn harness_icon(id_or_alias: String) -> Option<HarnessIconView> {
+        AgentsHub::harness_icon(id_or_alias)
+    }
+
+    /// Returns a built-in icon when known, otherwise a deterministic monogram fallback.
+    #[must_use]
+    pub fn harness_icon_or_fallback(
+        id_or_alias: String,
+        display_name: Option<String>,
+    ) -> HarnessIconView {
+        AgentsHub::harness_icon_or_fallback(id_or_alias, display_name)
     }
 
     /// Returns an opaque runtime view for a well-formed token.

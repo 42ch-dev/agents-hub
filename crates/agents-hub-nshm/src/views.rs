@@ -1,5 +1,10 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
+use agents_hub::brand::{
+    AccentColor as CoreAccentColor, HarnessIcon as CoreHarnessIcon,
+    HarnessIconKind as CoreHarnessIconKind, HarnessPresentation, IconFillRule as CoreIconFillRule,
+    IconPath as CoreIconPath,
+};
 use agents_hub::discovery::Discovered as CoreDiscovered;
 use agents_hub::{
     AbortObservation as CoreAbortObservation, AcpAgentSpec, Adaptation,
@@ -2810,6 +2815,178 @@ impl From<ModelCatalog> for ModelCatalogView {
             default_provider: catalog.default_provider,
             default_model: catalog.default_model,
             dropped_count: catalog.dropped_count,
+        }
+    }
+}
+
+/// Whether a harness icon comes from a bundled asset or a monogram fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum HarnessIconKind {
+    /// Bundled official SVG asset.
+    #[prop(rename = "official")]
+    Official,
+    /// Deterministic initials fallback.
+    #[prop(rename = "fallback")]
+    Fallback,
+}
+
+impl From<CoreHarnessIconKind> for HarnessIconKind {
+    fn from(kind: CoreHarnessIconKind) -> Self {
+        match kind {
+            CoreHarnessIconKind::Official => Self::Official,
+            CoreHarnessIconKind::Fallback => Self::Fallback,
+            _ => Self::Fallback,
+        }
+    }
+}
+
+/// SVG fill rule for one icon path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum IconFillRule {
+    /// Non-zero winding fill rule (`nonzero`).
+    #[prop(rename = "nonzero")]
+    NonZero,
+    /// Even-odd fill rule (`evenodd`).
+    #[prop(rename = "evenodd")]
+    EvenOdd,
+}
+
+impl From<CoreIconFillRule> for IconFillRule {
+    fn from(rule: CoreIconFillRule) -> Self {
+        match rule {
+            CoreIconFillRule::NonZero => Self::NonZero,
+            CoreIconFillRule::EvenOdd => Self::EvenOdd,
+            _ => Self::NonZero,
+        }
+    }
+}
+
+/// Light and dark accent colors for a harness brand.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct AccentColorView {
+    /// Accent color for light backgrounds.
+    pub light: String,
+    /// Accent color for dark backgrounds.
+    pub dark: String,
+}
+
+impl From<CoreAccentColor> for AccentColorView {
+    fn from(color: CoreAccentColor) -> Self {
+        Self {
+            light: color.light,
+            dark: color.dark,
+        }
+    }
+}
+
+/// One SVG path element extracted from a harness icon asset.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct IconPathView {
+    /// Path geometry `d` attribute.
+    pub d: String,
+    /// Effective fill rule after inheriting from the root `<svg>` element.
+    pub fill_rule: IconFillRule,
+    /// Whether a stroke is requested on the path.
+    pub stroke: bool,
+    /// Effective stroke width in viewBox units, if declared.
+    pub stroke_width: Option<f32>,
+}
+
+impl From<CoreIconPath> for IconPathView {
+    fn from(path: CoreIconPath) -> Self {
+        Self {
+            d: path.d,
+            fill_rule: path.fill_rule.into(),
+            stroke: path.stroke,
+            stroke_width: path.stroke_width,
+        }
+    }
+}
+
+/// Parsed icon for a harness, either an official SVG asset or a fallback.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct HarnessIconView {
+    /// Asset or fallback origin.
+    pub kind: HarnessIconKind,
+    /// SVG viewBox coordinate space, e.g. `0 0 24 24`.
+    pub view_box: String,
+    /// Parsed path elements; empty for monogram fallbacks.
+    pub paths: Vec<IconPathView>,
+    /// Exact SVG asset text for official icons; empty for fallbacks.
+    pub svg: String,
+    /// One- or two-character monogram for fallback icons.
+    pub initials: Option<String>,
+}
+
+impl From<CoreHarnessIcon> for HarnessIconView {
+    fn from(icon: CoreHarnessIcon) -> Self {
+        Self {
+            kind: icon.kind.into(),
+            view_box: icon.view_box,
+            paths: icon.paths.into_iter().map(Into::into).collect(),
+            svg: icon.svg,
+            initials: icon.initials,
+        }
+    }
+}
+
+/// Static presentation metadata for one harness entry.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct HarnessCatalogEntryView {
+    /// Canonical manifest id.
+    pub id: String,
+    /// Human display name.
+    pub display_name: String,
+    /// Short brand name.
+    pub short_name: String,
+    /// Vendor or maintainer label.
+    pub vendor: String,
+    /// Manifest aliases.
+    pub aliases: Vec<String>,
+    /// Documentation homepage.
+    pub homepage: String,
+    /// Optional sign-in hint.
+    pub login_hint: Option<String>,
+    /// Optional installation hint.
+    pub install_hint: Option<String>,
+    /// Transport kinds declared across bindings, in manifest order.
+    pub transports: Vec<String>,
+    /// Profiles declared across bindings, in manifest order.
+    pub profiles: Vec<String>,
+    /// Light and dark accent colors.
+    pub accent_color: AccentColorView,
+    /// Official or fallback icon kind.
+    pub icon_kind: HarnessIconKind,
+    /// Whether a bundled official icon asset exists.
+    pub has_official_icon: bool,
+}
+
+impl From<HarnessPresentation> for HarnessCatalogEntryView {
+    fn from(presentation: HarnessPresentation) -> Self {
+        Self {
+            id: presentation.id,
+            display_name: presentation.display_name,
+            short_name: presentation.short_name,
+            vendor: presentation.vendor,
+            aliases: presentation.aliases,
+            homepage: presentation.homepage,
+            login_hint: presentation.login_hint,
+            install_hint: presentation.install_hint,
+            transports: presentation.transports,
+            profiles: presentation.profiles,
+            accent_color: presentation.accent_color.into(),
+            icon_kind: presentation.icon_kind.into(),
+            has_official_icon: presentation.has_official_icon,
         }
     }
 }

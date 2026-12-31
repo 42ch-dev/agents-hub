@@ -22,6 +22,7 @@ Building on headless coding-agent CLIs usually means maintaining fragile subproc
 ## What you get
 
 - **One interface for 26 local agents** — discover installed CLIs automatically and switch between 7 drivers without rewriting protocol glue.
+- **Built-in brand assets** — bundled presentation metadata and official SVG icons for all 26 harnesses, with a deterministic monogram fallback for custom entries, exposed as a static catalog on Rust and Native Shell boundaries without discovery or a session.
 - **Focused session modes** — run multi-turn coding tasks or strict structured-output jobs through the same handle; the sealed single-turn `PureReasoning` mode is advanced and currently provided only by `omp`, not a default first-run mode.
 - **Live streaming & human approvals** — stream text, tool calls, and plans in real time, steer mid-turn, attach files/images, and pause on risky actions for approval.
 - **Zero secrets in the kernel** — agents reuse their own logins and inherited environment; recognized auth failures return clean, sanitized errors.
@@ -55,11 +56,11 @@ agents-hub run --agent codex "Reply with OK"
 agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
-`run` streams text live, supports `--permission interactive` (`[y/N]` approvals on stderr), cancels cooperatively on `Ctrl-C`, and always prints a `ReclaimProof`. See the [CLI reference](docs/cli.md) for all flags, JSON NDJSON events, exit codes, and sanitization rules.
+`run` streams text live, supports `--permission interactive` (`[y/N]` approvals on stderr), cancels cooperatively on `Ctrl-C`, and always prints a `ReclaimProof`. `agents-hub harnesses [--json] [--agent <id>] [--include-icons]` prints the static harness presentation catalog without touching discovered runtimes. See the [CLI reference](docs/cli.md) for all flags, JSON NDJSON events, exit codes, and sanitization rules.
 
 ### Rust
 
-Add `agents-hub` (default features `all-drivers` and `cli`) and `tokio` with `macros` and `rt-multi-thread`. Replace `<version>` with the version on crates.io, or run `cargo add agents-hub`. For a library-only build, set `default-features = false`.
+Add `agents-hub` (default features `all-drivers`, `cli`, and `brand-assets`) and `tokio` with `macros` and `rt-multi-thread`. Replace `<version>` with the version on crates.io, or run `cargo add agents-hub`. For a library-only build, set `default-features = false`.
 
 ```toml
 [dependencies]
@@ -114,6 +115,8 @@ The standalone CLI additionally redacts host paths, secret patterns, and sensiti
 
 The built-in manifest (`crates/agents-hub/harnesses.json`, schema version 2) declares **26 hosts** and **29 execution-profile bindings**: 23 `acp`, 3 `native_sdk` (`claude`, `codex`, `dsh`), 2 `rpc` (`omp-rpc`, `pi-rpc`), and 1 `headless` (`omp-structured-shot`). `dsh` declares ordered multi-binding fallback from `native_sdk` to `acp` (`--profile acp`).
 
+Every built-in entry also ships static presentation metadata (display name, short name, vendor, homepage, login and install hints, transports, profiles, light and dark accent colors, and an official or monogram icon) through `agents_hub::brand` and the static Native Shell methods; see [logos and presentation](docs/supported-harnesses.md#logos-and-presentation).
+
 Verification evidence is tracked separately from code-level capability support in [supported harnesses](docs/supported-harnesses.md) and [verification tiers](docs/supported-harnesses.md#verification-tiers):
 
 | Tier | Hosts | Status |
@@ -155,12 +158,13 @@ Both crates share the same kernel, use Rust edition 2024, and ship under Apache-
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
-| `default` | `all-drivers`, `cli` | `[]` (none) |
+| `default` | `all-drivers`, `cli`, `brand-assets` | `[]` (none) |
+| `brand-assets` | yes (bundled harness icons/metadata and `brand` module) | always enabled via `agents-hub` |
 | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | yes | forwarded to `agents-hub` |
 | `all-drivers` | yes (7 drivers) | yes (7 drivers) |
 | `cli` | yes (`agents-hub` binary) | no |
 
-Use `default-features = false` on `agents-hub` for a slim kernel-only build without drivers or the CLI binary. Opening a session whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature. Published crates ship no test-only Cargo features or mock artifacts.
+Use `default-features = false` on `agents-hub` for a slim kernel-only build without drivers, the CLI binary, or the `brand` module. Opening a session whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature. Published crates ship no test-only Cargo features or mock artifacts.
 
 ## Platforms and scope
 

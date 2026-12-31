@@ -20,6 +20,43 @@ Covers the first-class Native Shell 0.12 desktop acceptance app at `apps/workben
 - **Localization.** `locales/en.yml` and `locales/zh-CN.yml` (`_version: 1`) hold matching English and Simplified Chinese key paths for every UI string, including Inspector task labels, reason categories, header status, capability-table copy, catalog tier/reason/provider-kind/metadata copy (`catalog.tier.{catalog,default_only,session_advertised,unavailable}`, `catalog.reason.{no_recipe,driver_not_registered,source_unsupported,runtime_unverified,protocol_has_no_listing}`, `catalog.providerKind.{real,host_managed}`, `catalog.defaultProvider`, `catalog.defaultModel`, `catalog.droppedCount`, `catalog.sourceManual`, `catalog.modelMeta.{contextWindow,capabilities}`), and Inspector discovery/model copy (`inspector.defaultModel`, `inspector.catalogTier`, `inspector.catalogReason`, `inspector.sessionAdvertisedModels`, `inspector.sessionCurrentModel`), v0.5.0 approval prompt/option/user-input copy, attachment composer/validation copy, resume panel/sandbox policy/steer copy, structured tool-update and rich usage labels, and the seven discovery failure reason categories; `nsh check` generates typed `t()` keys and `TranslationLocales` (`en`, `zh-CN`) in `.nsh/types/nsh/translations.d.ts`. The header exposes `id:language-en` and `id:language-zh-CN` toggles that call `setLocale` reactively; `RefusalCode`, `readonly_reason` and `AdaptationReason` values map to localized human copy while every `testID` and protocol literal (`agentic`, `pure_reasoning`, `structured_shot`, `none`, `allowAll`, `denyAll`, `interactive`, `UNSUPPORTED`, `catalog`/`default_only`/`session_advertised`/`unavailable` tier values, `real`/`host_managed` kind values, `ReclaimProofView`, `TurnOutcomeView`, `ProbeView`, `prelude_state` etc.) stays untranslated.
 - **Tests.** `workbench.test.tsx` runs under `nsh test` in the headless debug CI suite (`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`) and under `nsh test --release` locally, and covers discovery buckets, opaque handle prefixes, the compact single-row three-tag legend with grouped tooltip copy, selected-panel copy, disabled-action and hint tooltips, loopback helper inline-only behavior, alias spelling mapping, canonical sidebar helpers and UI for raw/deduplicated payloads (alias aggregation, verified suppression, canonical counts, no `Ready` in non-verified buckets, attention merging/priority, Retry re-running discovery), Master-Detail catalog picker (fixed 300-point height across provider switches, bounded provider/model scrolls, provider rail counts/active highlight, full-width model rows with selected `✓`, 381-model fixture, global search, persistent selected summary, read-only destination line, Customize gating for `api`/`baseUrl` and the Customize toggle), decoupled `modelId` editing and `modelId`-only `openSession` forwarding without a catalog, on non-catalog tiers, and under `UNSUPPORTED` catalog refusal for `claude`/`dsh`/`pi`/`acp` bindings, plus `dsh` `default_only` `loadCatalog` fetching and rendering the default destination with amber `Default model only` status and no `UNSUPPORTED` banner, provider override editing/forwarding via `effectiveProviderOverride` (independent of `customizable`, catalog tier and refusal, including read-only `codex` and absent catalogs, with unknown ids and `harnessId` passed through and `host_managed`-only catalogs omitted), customizable vs read-only `catalog-source` copy in `en` and `zh-CN`, `targetSource` `Manual input` when `catalog()` is null (no `· Catalog`), `model-override-note` visibility without a catalog or on catalog refusal, localized `catalogTier` (4 values) and `catalogReason` (5 values) copy in `en` and `zh-CN`, `host_managed` vs `real` provider kind labels without `harness_id` provider faking, `defaultProvider`/`defaultModel`, model `displayName`/`isDefault`/`contextWindow`/`capabilities`, `droppedCount` notice, Inspector catalog tier/default model/session advertised and current models, Profile-scoped Inspector (5/5 Agentic, 3/3 PureReasoning, 3/3 Structured Schema Shot with no per-turn deadline capability or field, header supported-Profile badges, zero `protocol_unsupported` noise), ProbeResult parity, inspection not-installed/failed overrides with cause, technical-id tooltips, locale switching `en -> zh-CN -> en` for Inspector and table copy, permission-mode and probe flows, async race/state guards, default-collapsed Profile-scoped capability table metadata, and the `track4` regression tests (Real `pure_reasoning` Customize editability and Loopback lock, multi-binding Inspector/Console binding sync, `session_advertised` skip/preserve/select across close, closed/open ACP and `pi_rpc` advertised click with provider forwarding, sending guard and `turnRefusal` clearing, `outputSchema`/`instructions` validation and refusal, `promptDispatched`/binding/close-while-sending UI, amber tier with search reset, and `FrameView::Plan` rendering). The v0.5.0 suite adds 10 tests covering HITL option and `user_input` resolution, exactly-once settlement and pending cleanup on refusal/cancel/close/dispose, attachment add/validate/remove and agentic forwarding/non-agentic omission, resume token prefill/clear, contract controls and `steer()` success/refusals, rich `UsageView` fields, structured `tool_call_update` and sanitized discovery failure reasons in both locales, plus the hex-free theme toggle test (113 tests total).
 
+## Harness presentation requirements
+
+- **Static catalog, no hub required.** Harness metadata and icons come from the
+  static NSHM API (`AgentsHub.harnessCatalog()`, `AgentsHub.harnessMeta(idOrAlias)`,
+  `AgentsHub.harnessIcon(idOrAlias)`, and
+  `AgentsHub.harnessIconOrFallback(idOrAlias, displayName?)`), callable before
+  `AgentsHub.open()` and without discovery. Views are `HarnessCatalogEntryView`
+  (`id`, `displayName`, `shortName`, `vendor`, `aliases`, `homepage`,
+  `loginHint`, `installHint`, `transports`, `profiles`,
+  `accentColor { light, dark }`, `iconKind`, `hasOfficialIcon`) and
+  `HarnessIconView` (`kind`, `viewBox`, `paths` entries with
+  `d`/`fillRule`/`stroke`/`strokeWidth`, `svg`, `initials`), with
+  `HarnessIconKind` (`official`/`fallback`) and `IconFillRule`
+  (`nonzero`/`evenodd`).
+- **`HarnessIcon` component.** `apps/workbench/src/components/common/HarnessIcon.tsx`
+  renders a `HarnessIconView` as an inline SVG built from `viewBox` and one
+  `<path>` per `paths` entry (applying `fillRule`, `stroke`, and `strokeWidth`),
+  or, for `kind === "fallback"` or empty `paths`, as a themed monogram chip
+  showing `initials` on the entry's `accentColor` for the active color scheme.
+  Unknown or custom ids use
+  `AgentsHub.harnessIconOrFallback(id, displayName)`. The component is
+  decorative (`aria-hidden`), never injects the raw `svg` string through
+  `dangerouslySetInnerHTML`, and takes colors only from design tokens or the
+  catalog `accentColor` fields.
+- **Sidebar.** Each canonical runtime row renders `HarnessIcon` beside the entry
+  `displayName` (falling back to the manifest `id` or raw spelling when no
+  catalog row resolves) while keeping alias sub-lines, status tags, Profile
+  grouping, and localized copy unchanged.
+- **Inspector.** The selected runtime or adaptation header renders the same
+  `HarnessIcon` with `displayName`, `shortName`, and `vendor` from the catalog
+  row, applying `accentColor` for the active light or dark theme; custom or
+  unresolved entries use the monogram fallback.
+- **Coverage.** `workbench.test.tsx` covers official SVG path rendering
+  (including `evenodd` `dsh` and three-path `hermes`), the `prime-agent` `PA`
+  fallback, deterministic custom monograms, and Sidebar/Inspector icon presence
+  without exposing host paths or raw SVG asset text.
+
 ## Invariants
 
 - **Opaque boundary.** The UI renders only NSHM views: no host paths, command lines, PIDs, environment values, credentials or raw protocol frames. Runtime handles display only their `rt_xxxxxxxx…` prefix; entry names are manifest ids.
@@ -43,9 +80,11 @@ Covers the first-class Native Shell 0.12 desktop acceptance app at `apps/workben
 - `apps/workbench/locales/en.yml`, `apps/workbench/locales/zh-CN.yml` (typed keys generated in `.nsh/types/nsh/translations.d.ts` by `nsh check`)
 - `apps/workbench/App.tsx`, `apps/workbench/src/workbench.tsx`
 - `apps/workbench/src/components/sidebar/Sidebar.tsx`, `ProfileSelector.tsx`, `ProfileGroup.tsx` (top-level Profile filter and Profile-grouped host sidebar)
+- `apps/workbench/src/components/common/HarnessIcon.tsx` (official SVG or monogram harness icon from the static catalog)
 - `apps/workbench/workbench.test.tsx`, `apps/workbench/workbench.harness.tsx`
 - `apps/workbench/scripts/loopback-server.ts`
 - Contracts consumed: `crates/agents-hub-nshm/src/lib.rs` (`DiscoveryView`, `AdaptationView`, `ProfileBindingView`, `HostAuthStatus`, `StructuredShotSupportView`, `CapabilitySupport`, `CapabilitySupportView`, `PureReasoningSupportView`, `SpellingView`, `CapabilityView`, `ProbeView`, `RunOnceResultView`, `ModelCatalogView`, `ProviderView`, `ModelView`, `DestinationView`, `ContractView`, `TurnRequestView`, `UsageView`, `PermissionMode`, `RefusalView`, `RefusalCode`, `ApprovalRequestView`, `ApprovalOptionView`, `ApprovalDecisionView`, `ApprovalKindView`, `ContentBlockView`, `SandboxPolicyView`, `EnvVarView`, `DiscoveryFailureView`, `DiscoveryFailureReason`, `ToolCallStatusView`, `AgentsHub.inspectProfile` / `inspectProfileBinding` / `probeFor` / `probeForBinding` / `listModels` / `openSession` / `runOnce` / `discover` / `registerAcpAgent` / `parseRefusal`, `Session.advertisedModels` / `Session.currentModel` / `Session.setModel` / `Session.resumeToken` / `Session.steer` / `Session.turn(request, onFrame, onApproval)` / `runOnce(..., onApproval)`), `crates/agents-hub-nshm/src/views.rs` and `crates/agents-hub-nshm/tests/declarations.rs`
+- Harness presentation contracts consumed: `HarnessCatalogEntryView`, `HarnessIconView`, `HarnessIconKind`, `IconFillRule`, `AccentColorView`, `IconPathView`, `AgentsHub.harnessCatalog` / `harnessMeta` / `harnessIcon` / `harnessIconOrFallback` (static, no `open()` or discovery)
 - Design baseline: `DESIGN.md`, `DESIGN.dark.md`, `apps/workbench/design/prototype-r3.html`, `apps/workbench/design/design-fixture.json`, `apps/workbench/scripts/derive-design-fixture.mjs`
 - Theme and modules: `apps/workbench/src/theme/{tokens,styles}.ts`, `src/store/create-store.ts`, `src/helpers/{capabilities,format}.ts`, `src/components/catalog/Catalog.tsx`, `src/components/inspector/Inspector.tsx`, `src/components/console/Console.tsx`, `src/components/common/`
 
@@ -61,3 +100,4 @@ Covers the first-class Native Shell 0.12 desktop acceptance app at `apps/workben
 - Changing `nsh.json` identity, capabilities, locales, `agents-hub-nshm` features or the unconditional non-published `agents-hub-dev` dependency updates the manifest section of `README.md` and this spec; the app keeps its own `${dataDir}` identity and minimal capability set, and no published crate depends on `agents-hub-dev`.
 - UI copy or panel changes that alter the acceptance surface update the visual comparison record against the confirmed prototype revision.
 - Changing design tokens, `nsh.json` `"theme"`, `DESIGN.md` / `DESIGN.dark.md`, `src/theme/**`, Light/Dark toggles (`theme-light` / `theme-dark`) or panel styling updates `DESIGN.dark.md` with matching token names, the derived fixture (via the prototype and deriver, never by hand), `nsh.json`, `locales/en.yml`, `locales/zh-CN.yml`, the theme test, `README.md` and this spec.
+- Changing `HarnessIcon`, Sidebar/Inspector harness presentation, or the consumed static catalog/icon views updates `src/components/common/HarnessIcon.tsx`, the Sidebar/Inspector components, `workbench.test.tsx`, the kernel spec and this spec.

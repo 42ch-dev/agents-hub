@@ -335,7 +335,7 @@ impl JsValue for FrameView {
             let tool_call_status = ToolCallStatusView::ts_type(types);
             let usage = UsageView::ts_type(types);
             format!(
-                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string;\n  status?: {tool_call_status} | null;\n  isError?: boolean | null;\n  exitCode?: number | null;\n  diff?: string | null; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}\n  | {{ kind: \"usage\";\n{common}  usage: {usage}; }}",
+                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string;\n  status?: {tool_call_status} | null;\n  isError?: boolean | null;\n  exitCode?: number | null;\n  diff?: string | null; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}\n  | {{ kind: \"usage\";\n{common}  usage: {usage}; }};",
                 Value::ts_type(types),
                 StatusMessage::ts_type(types),
             )

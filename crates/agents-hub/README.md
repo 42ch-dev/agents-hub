@@ -10,7 +10,7 @@
 
 `agents-hub` is the capability-typed local harness kernel for Rust. It discovers verified coding-agent harnesses on your `PATH`, opens bounded headless sessions, streams ordered frames, and proves process-tree reclaim on close.
 
-Run `cargo add agents-hub` to install with default features `all-drivers` and `cli`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`, which also disables the `cli` feature and its binary. Rust edition 2024, MSRV `1.89`.
+Run `cargo add agents-hub` to install with default features `all-drivers`, `cli`, and `brand-assets`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`, which also disables the `cli` feature, its binary, and the `brand` module. Rust edition 2024, MSRV `1.89`.
 
 ## CLI quickstart
 
@@ -59,7 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `omp-structured-shot` | `omp --mode json` StructuredShot over the `headless` transport. |
 | `pi-rpc` | Pi JSONL RPC. |
 | `all-drivers` | Enables all seven drivers above. |
-| `cli` | Default. Builds the `agents-hub` binary (`doctor`, `run`, `serve`); enables `all-drivers` and the tokio runtime, stdio, and signal features. |
+| `brand-assets` | Default. Bundles harness presentation metadata and official SVG icons (`assets/harnesses/`) and enables the `agents_hub::brand` module. |
+| `cli` | Default. Builds the `agents-hub` binary (`doctor`, `harnesses`, `run`, `serve`); enables `all-drivers` and the tokio runtime, stdio, and signal features. |
 
 The embedded `harnesses.json` manifest (schema version 2) declares 26 hosts and 29 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature.
 
@@ -74,6 +75,7 @@ The embedded `harnesses.json` manifest (schema version 2) declares 26 hosts and 
 - **Streaming, lookup and shutdown:** `hub.stream_once(runtime, options, request, on_frame)` is the one-call open/stream/close helper that returns `(TurnOutcome, ReclaimProof)`; `session.turn_stream(request)` / `TurnStream::from_arc` provide a bounded pull-based async stream (`next_frame`, `finish`, `cancel`, `steer`, `session_arc`); `hub.find_runtime` resolves an id or alias to a verified runtime; `hub.close_all()` closes every open hub session and aggregates reclaim proofs. `error.code.is_retryable()` and `error.code.recovery_class()` classify all 29 `Refusal` codes. See the [refusal cheat sheet](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#refusal-code-cheat-sheet) and [Rust quickstart](https://github.com/42ch-dev/agents-hub/blob/main/docs/quickstart-rust.md).
 - **Model catalogs:** `AgentsHub::list_models(runtime)` reads only the verified host catalog binding; `agents_hub::classify` exposes `catalog_tier` / `catalog_reason` / `catalog_source` / `catalog_available`, refusals report `model catalog is <tier> (<reason>)`, and `advertised_models()` / `current_model()` cover `session_advertised` tiers. See the [catalog contract](https://github.com/42ch-dev/agents-hub/blob/main/docs/supported-harnesses.md#catalog-recipes-and-availability).
 - **Permission modes:** `PermissionMode` is closed to `DenyAll` (default), `AllowAll`, `Default`, and `Interactive`. `AllowAll` and `Interactive` require `permission_policy` on an `agentic` session (`acp`, `claude`, `codex`); `Interactive` routes to `ApprovalHandler::approve` (`with_approval_handler`) and fails closed on missing handler, error, timeout, or `Cancel`. Non-agentic profiles return `INVALID_INPUT` for `AllowAll`, `Interactive`, `resume`, MCP servers, `instructions`, and `max_turns`. See [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes).
+- **Brand metadata and icons:** With `brand-assets` (enabled by default), `agents_hub::brand` parses the embedded manifest, provenance, and 25 SVG assets once into a `LazyLock` table with case-insensitive O(1) lookup by id, command, or alias. `catalog()` returns 26 `HarnessPresentation` rows in manifest order; `get(key)` returns one; `icon(key)` returns the bundled icon (or the `prime-agent` monogram fallback `PA`) and `None` for unknown keys; `icon_or_fallback(key, display_name)` derives a deterministic monogram for custom entries. `HarnessIcon::data_uri()` percent-encodes the SVG for HTML and CSS. Discovery, doctor, and session payloads never include brand data. The `agents-hub harnesses` CLI prints the same catalog.
 - **Security:** Zero kernel credential handling. Driver children inherit the caller process environment unchanged; hosts authenticate themselves. Recognized auth failures return sanitized `HOST_AUTH_UNAVAILABLE`, and `host_auth_status_for` / `host_auth_status_for_binding` report `HostAuthStatus`. See [credentials and process environment](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#credentials-and-process-environment).
 
 ## Documentation

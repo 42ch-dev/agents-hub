@@ -8,7 +8,7 @@ To compile-check every Rust snippet in the public documentation, run `bash docs/
 
 ## Run your first agentic turn
 
-Install the crate with `cargo add agents-hub`, or declare `agents-hub = "<version>"` with the version on crates.io. The default `all-drivers` feature enables all built-in drivers. You also need `tokio` with the `macros` and `rt-multi-thread` features, Rust edition 2024, and MSRV `1.89` or newer. Log in to an installed harness before running this example, because each harness authenticates itself.
+Install the crate with `cargo add agents-hub`, or declare `agents-hub = "<version>"` with the version on crates.io. The default features enable all built-in drivers (`all-drivers`), the CLI (`cli`), and bundled harness brand assets (`brand-assets`). You also need `tokio` with the `macros` and `rt-multi-thread` features, Rust edition 2024, and MSRV `1.89` or newer. Log in to an installed harness before running this example, because each harness authenticates itself.
 
 ```toml
 [dependencies]
@@ -52,7 +52,7 @@ Use `default-features = false` when you want the slim kernel without built-in dr
 
 | Feature | Effect |
 |---|---|
-| `default` | Enables `all-drivers`. |
+| `default` | Enables `all-drivers`, `cli`, and `brand-assets`. |
 | `acp` | ACP over stdio driver. |
 | `claude` | Claude Code SDK driver. |
 | `codex` | Codex app-server driver. |
@@ -61,6 +61,7 @@ Use `default-features = false` when you want the slim kernel without built-in dr
 | `omp-structured-shot` | `omp --mode json` StructuredShot driver over `headless`. |
 | `pi-rpc` | Pi JSONL RPC driver. |
 | `all-drivers` | Enables all seven drivers above. |
+| `brand-assets` | Default. Bundles harness presentation metadata and official SVG icons and enables `agents_hub::brand`. |
 
 Opening a session for a profile whose driver feature is disabled returns `UNSUPPORTED` and names the Cargo feature you need. To see discovery, probing, open, and close without sending a prompt, run `cargo run -p agents-hub --example discover_and_run` from the repository root.
 
@@ -79,6 +80,30 @@ Opening a session for a profile whose driver feature is disabled returns `UNSUPP
 Before opening a session, you can inspect `hub.supported_profiles(&runtime)?`, call `hub.inspect_profile(&runtime, profile)?` or `hub.inspect_profile_binding(&runtime, binding_id, profile)?` for one unified binding row (including `supports_model_selection`, `supports_model_provider`, `supports_reasoning_effort`, `supports_service_tier`, and `host_auth`), or run `hub.probe_for(&runtime, profile).await?` or `hub.probe_for_binding(&runtime, binding_id, profile).await?` to complete a handshake without sending a model prompt. For a one-shot turn that always closes the session, use `hub.run_once(&runtime, options, request, &mut sink).await?` to receive `(TurnOutcome, ReclaimProof)`. An empty `cwd` in `SessionOptions` resolves to `hub.cwd()`. A missing or non-directory `cwd` returns `INVALID_INPUT`.
 
 On multi-binding hosts such as `dsh` (`agentic` over `native_sdk`, `acp` fallback with `--profile acp`), use `SessionOptions::with_binding(Some("acp".to_owned()))` to target a specific binding instead of the first runnable binding owning `profile`.
+
+## Read harness presentation and icons
+
+With the default `brand-assets` feature, `agents_hub::brand` exposes static metadata and icons for the 26 built-in harnesses without discovery, spawning, or a session. The table is parsed once, and lookups by manifest id, command, or alias are case-insensitive and O(1).
+
+```rust,no_run
+use agents_hub::brand::{self, HarnessIconKind};
+
+fn brand_example() {
+    let catalog = brand::catalog();
+    assert_eq!(catalog.len(), 26);
+    let dsh = brand::get("DSH").expect("case-insensitive id, command, or alias");
+    assert_eq!(dsh.display_name, "DeepSeek Harness");
+    assert!(dsh.has_official_icon);
+    let icon = brand::icon("dsh").expect("built-in icon");
+    assert_eq!(icon.kind, HarnessIconKind::Official);
+    assert!(icon.data_uri().starts_with("data:image/svg+xml;utf8,"));
+    let custom = brand::icon_or_fallback("my-agent", Some("My Agent"));
+    assert_eq!(custom.initials.as_deref(), Some("MA"));
+    assert!(brand::get("not-a-harness").is_none());
+}
+```
+
+`prime-agent` is the only built-in fallback entry (`PA`). `icon_or_fallback` resolves built-in keys first and derives a deterministic one- or two-character monogram for custom entries. `HarnessIcon::data_uri()` percent-encodes the SVG for HTML and CSS; discovery, doctor, and session payloads never include brand data.
 
 ## Choose a profile and request
 

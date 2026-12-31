@@ -2,6 +2,9 @@
 # nsh-api/types/, by the names `nsh compat` reports them. Written by
 # `nsh compat record`: do not edit.
 agents-hub.d.ts: AbortObservation 0.4.0
+agents-hub.d.ts: AccentColorView 0.6.2
+agents-hub.d.ts: AccentColorView.dark 0.6.2
+agents-hub.d.ts: AccentColorView.light 0.6.2
 agents-hub.d.ts: AcpAgentSpecView 0.4.0
 agents-hub.d.ts: AcpAgentSpecView.argv 0.4.0
 agents-hub.d.ts: AcpAgentSpecView.clientInfo 0.4.0
@@ -42,6 +45,10 @@ agents-hub.d.ts: AgentsHub.probeForBinding 0.4.0
 agents-hub.d.ts: AgentsHub.registerAcpAgent 0.4.0
 agents-hub.d.ts: AgentsHub.runOnce 0.4.0
 agents-hub.d.ts: AgentsHub.static capabilityNames 0.4.0
+agents-hub.d.ts: AgentsHub.static harnessCatalog 0.6.2
+agents-hub.d.ts: AgentsHub.static harnessIcon 0.6.2
+agents-hub.d.ts: AgentsHub.static harnessIconOrFallback 0.6.2
+agents-hub.d.ts: AgentsHub.static harnessMeta 0.6.2
 agents-hub.d.ts: AgentsHub.static open 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRefusal 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRuntime 0.4.0
@@ -155,6 +162,34 @@ agents-hub.d.ts: EnvVarView.key 0.5.0
 agents-hub.d.ts: EnvVarView.value 0.5.0
 agents-hub.d.ts: FailureStage 0.6.0
 agents-hub.d.ts: FrameView 0.4.0
+agents-hub.d.ts: HarnessCatalogEntryView 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.accentColor 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.aliases 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.displayName 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.hasOfficialIcon 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.homepage 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.iconKind 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.id 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.installHint 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.loginHint 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.profiles 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.shortName 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.transports 0.6.2
+agents-hub.d.ts: HarnessCatalogEntryView.vendor 0.6.2
+agents-hub.d.ts: HarnessIconKind 0.6.2
+agents-hub.d.ts: HarnessIconView 0.6.2
+agents-hub.d.ts: HarnessIconView.initials 0.6.2
+agents-hub.d.ts: HarnessIconView.kind 0.6.2
+agents-hub.d.ts: HarnessIconView.paths 0.6.2
+agents-hub.d.ts: HarnessIconView.svg 0.6.2
+agents-hub.d.ts: HarnessIconView.viewBox 0.6.2
+agents-hub.d.ts: HostAuthStatus 0.6.2
+agents-hub.d.ts: IconFillRule 0.6.2
+agents-hub.d.ts: IconPathView 0.6.2
+agents-hub.d.ts: IconPathView.d 0.6.2
+agents-hub.d.ts: IconPathView.fillRule 0.6.2
+agents-hub.d.ts: IconPathView.stroke 0.6.2
+agents-hub.d.ts: IconPathView.strokeWidth 0.6.2
 agents-hub.d.ts: LeaderExit 0.4.0
 agents-hub.d.ts: McpServerView 0.4.0
 agents-hub.d.ts: ModelCatalogView 0.4.0

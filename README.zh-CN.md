@@ -22,6 +22,7 @@
 ## 核心特性
 
 - **一套接口接入 26 个本地 Agent** — 自动扫描并验证本机已安装的 CLI，覆盖 7 个驱动，告别各写一套协议胶水。
+- **内置品牌素材** — 为全部 26 个 harness 提供打包的展示元数据与官方 SVG 图标，自定义条目回退为确定性字首字母徽标；在 Rust 与 Native Shell 边界以静态目录读取，无需发现或会话。
 - **聚焦的会话模式** — 用同一个句柄跑多轮编码协作或严格 JSON 结构化输出任务；密封单回合的 `PureReasoning` 模式属于高级模式，目前仅由 `omp` 提供，并非默认的首次运行模式。
 - **实时流式与人工审批** — 实时接收文本、工具调用和执行计划，支持回合中插话纠偏、图片/文件附件，高危操作可暂停交由人工审批。
 - **内核不碰 API 密钥** — 直接复用工具自身的登录态与调用方环境，认证失败只返回脱敏错误，不泄露子进程敏感输出。
@@ -55,11 +56,11 @@ agents-hub run --agent codex "Reply with OK"
 agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
-`run` 实时流式输出文本，支持 `--permission interactive`（stderr 上的 `[y/N]` 审批），在 `Ctrl-C` 时协作取消，并始终打印 `ReclaimProof`。完整参数、JSON NDJSON 事件、退出码与脱敏规则见 [CLI 参考](docs/cli.md)。
+`run` 实时流式输出文本，支持 `--permission interactive`（stderr 上的 `[y/N]` 审批），在 `Ctrl-C` 时协作取消，并始终打印 `ReclaimProof`。`agents-hub harnesses [--json] [--agent <id>] [--include-icons]` 无需发现运行时即可打印静态 harness 展示目录。完整参数、JSON NDJSON 事件、退出码与脱敏规则见 [CLI 参考](docs/cli.md)。
 
 ### Rust
 
-添加 `agents-hub`（默认 feature 为 `all-drivers` 与 `cli`）以及启用 `macros` 和 `rt-multi-thread` 的 `tokio`。将 `<version>` 替换为 crates.io 上的版本，或直接运行 `cargo add agents-hub`。仅使用库的精简构建可设置 `default-features = false`。
+添加 `agents-hub`（默认 feature 为 `all-drivers`、`cli` 与 `brand-assets`）以及启用 `macros` 和 `rt-multi-thread` 的 `tokio`。将 `<version>` 替换为 crates.io 上的版本，或直接运行 `cargo add agents-hub`。仅使用库的精简构建可设置 `default-features = false`。
 
 ```toml
 [dependencies]
@@ -114,6 +115,8 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 
 内置清单（`crates/agents-hub/harnesses.json`，schema 版本 2）声明 **26 个宿主**与 **29 个执行 profile 绑定**：23 个 `acp`、3 个 `native_sdk`（`claude`、`codex`、`dsh`）、2 个 `rpc`（`omp-rpc`、`pi-rpc`）与 1 个 `headless`（`omp-structured-shot`）。`dsh` 声明有序多绑定回退：优先 `native_sdk`，回退 `acp`（`--profile acp`）。
 
+每个内置条目还提供静态展示元数据（显示名、简称、厂商、主页、登录与安装提示、传输、profile、明暗主题强调色以及官方或字首字母图标），可通过 `agents_hub::brand` 与 Native Shell 静态方法读取；见[图标与展示信息](docs/supported-harnesses.md#logos-and-presentation)。
+
 验证证据与代码级能力支持分开记录，详见[支持的 harness](docs/supported-harnesses.md) 与[验证分层](docs/supported-harnesses.md#verification-tiers)：
 
 | 层级 | 宿主 | 状态 |
@@ -155,12 +158,13 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
-| `default` | `all-drivers`、`cli` | `[]`（无） |
+| `default` | `all-drivers`、`cli`、`brand-assets` | `[]`（无） |
+| `brand-assets` | 支持（打包 harness 图标/元数据与 `brand` 模块） | 通过 `agents-hub` 始终启用 |
 | `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 支持 | 转发给 `agents-hub` |
 | `all-drivers` | 支持（7 个驱动） | 支持（7 个驱动） |
 | `cli` | 支持（`agents-hub` 二进制） | 否 |
 
-使用 `default-features = false` 可构建不含驱动和 CLI 二进制的仅内核精简版 `agents-hub`。若运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED` 并指出所需 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
+使用 `default-features = false` 可构建不含驱动、CLI 二进制与 `brand` 模块的仅内核精简版 `agents-hub`。若运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED` 并指出所需 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
 
 ## 平台与范围
 

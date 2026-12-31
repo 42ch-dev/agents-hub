@@ -99,6 +99,32 @@ refuses extras with `UNSUPPORTED`.
 - The host catalog runs `get_available_models` through the `omp-rpc` binding with ambient `HOME`, an offline `--config` overlay, a catalog timeout, bounded drained stderr, and no prompt. `omp-rpc` is sealed with `--no-session --no-tools` and supports `zero_tool_seal`, `destination_attestation`, and `get_available_models`.
 - When `omp --mode rpc` exits before emitting `ready` with `No default model selected` in the stderr tail, `OmpRpcDriver::list_models` returns a sanitized `PROBE_FAILED` with a bounded stderr byte count and no echoed paths or secrets. Other protocol or framing failures remain `PROTOCOL_ERROR`.
 
+## Logos and presentation
+
+Every built-in entry has static presentation metadata and an icon in
+`crates/agents-hub/assets/harnesses/`:
+
+- 25 entries ship official SVG assets (`<id>.svg`, `viewBox="0 0 24 24"`,
+  `currentColor`), sourced from `lobehub/lobe-icons` and `can1357/oh-my-pi` under
+  the MIT license with pinned commits recorded in
+  `assets/harnesses/provenance.json`; see `NOTICE` for attribution.
+- `prime-agent` has no official asset and uses the deterministic monogram fallback
+  with initials `PA`.
+- `provenance.json` also records each entry's short name, vendor, and light/dark
+  accent colors. The built-in manifest supplies display name, homepage,
+  login/install hints, aliases, transports, and profiles.
+
+Rust callers with the `brand-assets` feature (default for `agents-hub`, always
+enabled for `agents-hub-nshm`) use `agents_hub::brand::{catalog, get, icon,
+icon_or_fallback}`: `catalog()` returns 26 `HarnessPresentation` rows in manifest
+order, `get` and `icon` resolve ids, commands, and aliases case-insensitively in
+O(1), and `icon_or_fallback` derives a deterministic one- or two-character
+monogram for custom entries. `HarnessIcon::data_uri()` returns a percent-encoded
+SVG data URI. Native Shell apps use the static `AgentsHub.harnessCatalog()`,
+`harnessMeta()`, `harnessIcon()`, and `harnessIconOrFallback()` methods; the CLI
+exposes the same data through `agents-hub harnesses`. Brand data stays out of
+discovery, doctor, and session payloads.
+
 ## Runtime manifest and discovery queries
 
 Manifest and input types are public constructible data (`::new()` and `with_*()`
