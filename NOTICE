@@ -2,4 +2,61 @@ agents-hub — Copyright 2026 42ch.dev
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
 
-No third-party upstream extraction records are included in this release.
+Third-party brand assets
+------------------------
+
+Built-in harness logo assets under crates/agents-hub/assets/harnesses/ include
+monochrome vector icons extracted from the following upstream repositories.
+Per-asset upstream paths, commits, and licenses are recorded in
+crates/agents-hub/assets/harnesses/provenance.json.
+
+lobehub/lobe-icons
+  repository: https://github.com/lobehub/lobe-icons
+  commit: c71762f85b4eb965f369de91a1063cd5cebbd623
+  license: MIT
+  copyright: Copyright (c) 2023 LobeHub
+  upstream paths: packages/static-svg/icons/*.svg (one per entry in provenance.json)
+
+can1357/oh-my-pi
+  repository: https://github.com/can1357/oh-my-pi
+  commit: cc0344ea0a28
+  license: MIT
+  copyright: Copyright (c) 2025 Mario Zechner
+  copyright: Copyright (c) 2025-2026 Can Bölük
+  copyright: Copyright (c) 2026 Stencil Labs, Inc.
+  upstream path: site/public/favicon.svg (harness id "omp", scaled to a 24x24
+  viewBox with currentColor fill)
+
+MIT License
+-----------
+
+Copyright (c) 2023 LobeHub
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025-2026 Can Bölük
+Copyright (c) 2026 Stencil Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Trademarks and nominative use
+-----------------------------
+
+Harness names, logos, and brand marks are the property of their respective
+owners. They are used here only to identify the corresponding software harness
+(nominative fair use) and do not imply endorsement, sponsorship, or affiliation
+with agents-hub, 42ch.dev, or any upstream vendor.
