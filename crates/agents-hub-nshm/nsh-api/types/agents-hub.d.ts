@@ -3,6 +3,14 @@
 /** Fact 3: the handed-in abort observation. */
 export type AbortObservation = "not_requested" | "requested" | "observed";
 
+/** Light and dark accent colors for a harness brand. */
+export interface AccentColorView {
+  /** Accent color for light backgrounds. */
+  light: string;
+  /** Accent color for dark backgrounds. */
+  dark: string;
+}
+
 /** Custom ACP agent registration input; host details stay in the kernel. */
 export interface AcpAgentSpecView {
   /** Stable entry identifier; unique within the hub. */
@@ -340,10 +348,72 @@ export type FrameView =
   text: string; }
   | { kind: "usage";
   seq: number;
-  usage: UsageView; }
+  usage: UsageView; };
+
+/** Static presentation metadata for one harness entry. */
+export interface HarnessCatalogEntryView {
+  /** Canonical manifest id. */
+  id: string;
+  /** Human display name. */
+  displayName: string;
+  /** Short brand name. */
+  shortName: string;
+  /** Vendor or maintainer label. */
+  vendor: string;
+  /** Manifest aliases. */
+  aliases: (string)[];
+  /** Documentation homepage. */
+  homepage: string;
+  /** Optional sign-in hint. */
+  loginHint?: string | null;
+  /** Optional installation hint. */
+  installHint?: string | null;
+  /** Transport kinds declared across bindings, in manifest order. */
+  transports: (string)[];
+  /** Profiles declared across bindings, in manifest order. */
+  profiles: (string)[];
+  /** Light and dark accent colors. */
+  accentColor: AccentColorView;
+  /** Official or fallback icon kind. */
+  iconKind: HarnessIconKind;
+  /** Whether a bundled official icon asset exists. */
+  hasOfficialIcon: boolean;
+}
+
+/** Whether a harness icon comes from a bundled asset or a monogram fallback. */
+export type HarnessIconKind = "official" | "fallback";
+
+/** Parsed icon for a harness, either an official SVG asset or a fallback. */
+export interface HarnessIconView {
+  /** Asset or fallback origin. */
+  kind: HarnessIconKind;
+  /** SVG viewBox coordinate space, e.g. `0 0 24 24`. */
+  viewBox: string;
+  /** Parsed path elements; empty for monogram fallbacks. */
+  paths: (IconPathView)[];
+  /** Exact SVG asset text for official icons; empty for fallbacks. */
+  svg: string;
+  /** One- or two-character monogram for fallback icons. */
+  initials?: string | null;
+}
 
 /** Host authentication readiness observed for a runtime binding. */
 export type HostAuthStatus = "unobserved" | "ready" | "unavailable";
+
+/** SVG fill rule for one icon path. */
+export type IconFillRule = "nonzero" | "evenodd";
+
+/** One SVG path element extracted from a harness icon asset. */
+export interface IconPathView {
+  /** Path geometry `d` attribute. */
+  d: string;
+  /** Effective fill rule after inheriting from the root `<svg>` element. */
+  fillRule: IconFillRule;
+  /** Whether a stroke is requested on the path. */
+  stroke: boolean;
+  /** Effective stroke width in viewBox units, if declared. */
+  strokeWidth?: number | null;
+}
 
 /** Fact 1: the leader itself. */
 export type LeaderExit = "not_observed" | "exited" | "gone";
@@ -720,6 +790,14 @@ export declare class AgentsHub {
   static refusalCodes(): (RefusalCode)[];
   /** Returns the stable capability names in declaration order. */
   static capabilityNames(): (string)[];
+  /** Returns static harness presentation metadata in manifest order. */
+  static harnessCatalog(): (HarnessCatalogEntryView)[];
+  /** Resolves one harness presentation by canonical id or alias. */
+  static harnessMeta(idOrAlias: string): HarnessCatalogEntryView | null;
+  /** Returns the built-in icon for a harness, or `None` for an unknown key. */
+  static harnessIcon(idOrAlias: string): HarnessIconView | null;
+  /** Returns a built-in icon when known, otherwise a deterministic monogram fallback. */
+  static harnessIconOrFallback(idOrAlias: string, displayName?: string | null): HarnessIconView;
   /** Returns an opaque runtime view for a well-formed token. */
   static parseRuntime(token: string): RuntimeView | null;
   /** Returns a refusal view when the error carries a stable code. */
