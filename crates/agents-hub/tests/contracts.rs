@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "all-drivers")]
+use agents_hub::AgentsHub;
 use agents_hub::{
-    AgentsHub, ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
-    Attestation, Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
-    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, SessionSeal, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, UsageFrame, readonly_reason, validate_mcp_server,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
+    ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, StructuredShotTask, ToolCallStatus, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage, UsageFrame, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -1874,6 +1876,7 @@ fn refusal_recovery_classes_and_retryability_cover_every_variant() {
     assert_eq!(RecoveryClass::ALL.len(), 4);
 }
 
+#[cfg(feature = "all-drivers")]
 #[test]
 fn driver_full_capability_matrix_matches_declared_permission_policy() {
     let hub = AgentsHub::new();
@@ -1976,6 +1979,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
     }
 }
 
+#[cfg(feature = "all-drivers")]
 #[test]
 fn builtin_driver_persist_session_support_is_audited() {
     let hub = AgentsHub::new();

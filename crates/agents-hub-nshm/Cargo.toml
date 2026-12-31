@@ -28,7 +28,7 @@ pi-rpc = ["agents-hub/pi-rpc"]
 all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
 
 [dependencies]
-agents-hub.workspace = true
+agents-hub = { workspace = true, features = ["brand-assets"] }
 async-trait.workspace = true
 nsh-core = "0.12.0"
 serde_json.workspace = true

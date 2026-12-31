@@ -21,6 +21,17 @@ pub struct DoctorArgs {
     pub extra_dirs: Vec<PathBuf>,
 }
 
+/// Parsed `harnesses` options.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessesArgs {
+    /// Print the presentation catalog as JSON.
+    pub json: bool,
+    /// Restrict the output to one entry id, alias or command.
+    pub agent: Option<String>,
+    /// Attach the parsed icon structure to each JSON entry.
+    pub include_icons: bool,
+}
+
 /// Parsed `run` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
@@ -71,6 +82,8 @@ impl Default for RunArgs {
 pub enum Command {
     /// Run the `doctor` subcommand.
     Doctor(DoctorArgs),
+    /// Run the `harnesses` subcommand.
+    Harnesses(HarnessesArgs),
     /// Run the `run` subcommand.
     Run(RunArgs),
     /// Run the NDJSON JSON-RPC 2.0 `serve` subcommand.
@@ -94,6 +107,7 @@ where
         "--help" | "-h" => Ok(Command::Help),
         "--version" | "-V" => Ok(Command::Version),
         "doctor" => parse_doctor(iter.collect()),
+        "harnesses" => parse_harnesses(iter.collect()),
         "run" => parse_run(iter.collect()),
         "serve" => {
             if iter.next().is_some() {
@@ -122,6 +136,24 @@ fn parse_doctor(args: Vec<String>) -> Result<Command, CliError> {
         }
     }
     Ok(Command::Doctor(parsed))
+}
+
+fn parse_harnesses(args: Vec<String>) -> Result<Command, CliError> {
+    let mut parsed = HarnessesArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--json" => parsed.json = true,
+            "--include-icons" => parsed.include_icons = true,
+            "--agent" => {
+                let value = next_non_empty(&mut iter, "--agent")?;
+                set_once(&mut parsed.agent, value, "--agent")?;
+            }
+            _ => return Err(CliError::usage("unknown option for harnesses")),
+        }
+    }
+    Ok(Command::Harnesses(parsed))
 }
 
 fn parse_run(args: Vec<String>) -> Result<Command, CliError> {
@@ -258,15 +290,17 @@ agents-hub {}
 
 Usage:
   agents-hub doctor [--json] [--probe] [--agent <id>] [--login-shell] [--extra-dir <dir>]
+  agents-hub harnesses [--json] [--agent <id>] [--include-icons]
   agents-hub run [options] <prompt>
   agents-hub serve
   agents-hub --help
   agents-hub --version
 
 Commands:
-  doctor  Diagnose installed harness runtimes without prompts or credentials
-  run     Run one bounded turn against a harness runtime
-  serve   Run the NDJSON JSON-RPC 2.0 daemon on stdio
+  doctor     Diagnose installed harness runtimes without prompts or credentials
+  harnesses  List harness presentation metadata and icons
+  run        Run one bounded turn against a harness runtime
+  serve      Run the NDJSON JSON-RPC 2.0 daemon on stdio
 
 Doctor options:
   --json             Print the sanitized DoctorReport as JSON
@@ -274,6 +308,11 @@ Doctor options:
   --agent <id>       Restrict the report to one manifest entry, alias or command
   --login-shell      Discover runtimes through the user's login shell
   --extra-dir <dir>  Prepend an explicit directory to the discovery PATH (repeatable)
+
+Harnesses options:
+  --json             Print the presentation catalog as JSON
+  --agent <id>       Restrict output to one manifest entry, alias or command
+  --include-icons    Attach the parsed icon structure to each JSON entry
 
 Run options:
   --agent <id>         Select a verified runtime, or the id for --acp (default: acp)
@@ -292,7 +331,7 @@ Run options:
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, DoctorArgs, RunArgs, parse};
+    use super::{Command, DoctorArgs, HarnessesArgs, RunArgs, parse};
     use agents_hub::{PermissionMode, SessionProfile};
     use std::path::PathBuf;
 
@@ -431,6 +470,29 @@ mod tests {
         assert!(text.contains("agentic"), "{text}");
         assert!(!text.contains("pure_reasoning"), "{text}");
         assert!(!text.contains("structured_shot"), "{text}");
+    }
+
+    #[test]
+    fn parses_harnesses_flags() {
+        assert_eq!(
+            parse(strings(&[
+                "harnesses",
+                "--json",
+                "--agent",
+                "dsh",
+                "--include-icons",
+            ]))
+            .expect("harnesses flags parse"),
+            Command::Harnesses(HarnessesArgs {
+                json: true,
+                agent: Some("dsh".to_owned()),
+                include_icons: true,
+            })
+        );
+        assert!(parse(strings(&["harnesses", "--bogus"])).is_err());
+        assert!(parse(strings(&["harnesses", "--agent"])).is_err());
+        assert!(parse(strings(&["harnesses", "--agent", " "])).is_err());
+        assert!(parse(strings(&["harnesses", "--agent", "a", "--agent", "b"])).is_err());
     }
 
     #[test]

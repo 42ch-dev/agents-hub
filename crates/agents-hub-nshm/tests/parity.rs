@@ -2976,6 +2976,46 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "DiscoveryFailureReason",
         "NSHM sanitized discovery failure reason category without kernel counterpart",
     ),
+    (
+        "AgentsHub::harnessCatalog",
+        "NSHM static projection of the agents_hub::brand catalog",
+    ),
+    (
+        "AgentsHub::harnessMeta",
+        "NSHM static projection of agents_hub::brand::get",
+    ),
+    (
+        "AgentsHub::harnessIcon",
+        "NSHM static projection of agents_hub::brand::icon",
+    ),
+    (
+        "AgentsHub::harnessIconOrFallback",
+        "NSHM static projection of agents_hub::brand::icon_or_fallback",
+    ),
+    (
+        "HarnessCatalogEntryView",
+        "NSHM static presentation view paired with agents_hub::brand::HarnessPresentation",
+    ),
+    (
+        "HarnessIconView",
+        "NSHM static icon view paired with agents_hub::brand::HarnessIcon",
+    ),
+    (
+        "AccentColorView",
+        "NSHM static accent color view paired with agents_hub::brand::AccentColor",
+    ),
+    (
+        "IconPathView",
+        "NSHM static icon path view paired with agents_hub::brand::IconPath",
+    ),
+    (
+        "HarnessIconKind",
+        "NSHM static icon kind union paired with agents_hub::brand::HarnessIconKind",
+    ),
+    (
+        "IconFillRule",
+        "NSHM static fill rule union paired with agents_hub::brand::IconFillRule",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,7 +10,7 @@ publish = true
 description = "Capability-typed local harness kernel: verified runtimes, headless sessions and optional ACP/native drivers"
 keywords = ["agents", "harness", "acp", "cli", "tokio"]
 categories = ["command-line-utilities", "concurrency", "development-tools"]
-include = ["src/**", "harnesses.json", "examples/discover_and_run.rs", "examples/stream_and_approve.rs", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
+include = ["src/**", "harnesses.json", "assets/harnesses/**", "examples/discover_and_run.rs", "examples/stream_and_approve.rs", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -55,8 +55,13 @@ required-features = ["cli"]
 name = "cli_serve"
 required-features = ["cli"]
 
+[[test]]
+name = "harnesses_cli"
+required-features = ["cli", "brand-assets"]
+
 [features]
-default = ["all-drivers", "cli"]
+default = ["all-drivers", "cli", "brand-assets"]
+brand-assets = []
 acp = ["dep:agent-client-protocol", "dep:tokio-util"]
 claude = ["dep:claude-codes"]
 codex = ["dep:codex-codes"]

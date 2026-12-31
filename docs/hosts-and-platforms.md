@@ -13,15 +13,15 @@ choices, platform support, CI triggers, development tooling, and workspace layou
 | Rust edition | `2024` |
 | agents-hub MSRV (rust-version) | `1.89` |
 | agents-hub-nshm MSRV (rust-version) | `1.97` |
-| agents-hub default features | `all-drivers`, `cli` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `cli`, `tracing` |
+| agents-hub default features | `all-drivers`, `cli`, `brand-assets` |
+| agents-hub features | `brand-assets`, `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `cli`, `tracing` |
 | agents-hub-nshm default features | `none` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | nsh-core | `0.12.0` |
 
 Each crate declares its own `rust-version`, and CI checks each manifest separately.
-`agents-hub` enables `all-drivers` and `cli` by default. Pass `default-features = false`
-for a kernel-only build without drivers or the CLI binary, and enable individual
+`agents-hub` enables `all-drivers`, `cli`, and `brand-assets` by default. Pass `default-features = false`
+for a kernel-only build without drivers, the CLI binary, or the `brand` module, and enable individual
 driver features as needed. `agents-hub-nshm` uses an empty default feature set and
 forwards `all-drivers` or individual driver features to `agents-hub`. Every built-in driver reports its code-level support
 levels directly; see [driver capability support

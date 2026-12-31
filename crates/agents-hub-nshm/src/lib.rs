@@ -65,13 +65,14 @@ use session::{
 use session::{FrameBudget, JsFrameSink};
 use views::handle_closed;
 pub use views::{
-    AbortObservation, AcpAgentSpecView, AdaptationReason, AdaptationStatus, AdaptationView,
-    ApprovalAnswer, ApprovalDecisionView, ApprovalKindView, ApprovalOptionView,
+    AbortObservation, AccentColorView, AcpAgentSpecView, AdaptationReason, AdaptationStatus,
+    AdaptationView, ApprovalAnswer, ApprovalDecisionView, ApprovalKindView, ApprovalOptionView,
     ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
     CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
     DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
     DiscoveryView, DoctorEntryView, DoctorOptionsView, DoctorReportView, DriverId, EnvVarView,
-    FailureStage, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
+    FailureStage, HarnessCatalogEntryView, HarnessIconKind, HarnessIconView, HostAuthStatus,
+    IconFillRule, IconPathView, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
     ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
     ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView, ReclaimReason,
     RecoveryClass, RefusalCode, RefusalDiagnosticProbe, RefusalProbe, RefusalTrustProbe,
@@ -222,6 +223,36 @@ impl AgentsHub {
             .iter()
             .map(|name| (*name).to_owned())
             .collect()
+    }
+
+    /// Returns static harness presentation metadata in manifest order.
+    #[must_use]
+    pub fn harness_catalog() -> Vec<HarnessCatalogEntryView> {
+        agents_hub::brand::catalog()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Resolves one harness presentation by canonical id or alias.
+    #[must_use]
+    pub fn harness_meta(id_or_alias: String) -> Option<HarnessCatalogEntryView> {
+        agents_hub::brand::get(&id_or_alias).map(Into::into)
+    }
+
+    /// Returns the built-in icon for a harness, or `None` for an unknown key.
+    #[must_use]
+    pub fn harness_icon(id_or_alias: String) -> Option<HarnessIconView> {
+        agents_hub::brand::icon(&id_or_alias).map(Into::into)
+    }
+
+    /// Returns a built-in icon when known, otherwise a deterministic monogram fallback.
+    #[must_use]
+    pub fn harness_icon_or_fallback(
+        id_or_alias: String,
+        display_name: Option<String>,
+    ) -> HarnessIconView {
+        agents_hub::brand::icon_or_fallback(&id_or_alias, display_name.as_deref()).into()
     }
 
     /// Returns an opaque runtime view for a well-formed token.

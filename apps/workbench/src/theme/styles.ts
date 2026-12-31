@@ -328,6 +328,30 @@ export const styles = {
   get field(): ViewStyle {
     return { flex: 1, gap: 3 };
   },
+  get runtimeEntry(): ViewStyle {
+    return { flex: 1, flexDirection: "row", alignItems: "center", gap: 8 };
+  },
+  get harnessIconChip(): ViewStyle {
+    return {
+      alignItems: "center",
+      justifyContent: "center",
+      borderWidth: 1,
+      borderColor: color("gray-500"),
+      backgroundColor: color("gray-100"),
+    };
+  },
+  get harnessIconText(): TextStyle {
+    return { fontWeight: "bold" };
+  },
+  get harnessHeader(): ViewStyle {
+    return { flexDirection: "row", alignItems: "center", gap: 8 };
+  },
+  get harnessHeaderName(): TextStyle {
+    return { fontSize: 13, fontWeight: "bold", color: color("gray-1000") };
+  },
+  get harnessGuidance(): ViewStyle {
+    return { gap: 2 };
+  },
   get fieldRow(): ViewStyle {
     return { flexDirection: "row", gap: 8 };
   },

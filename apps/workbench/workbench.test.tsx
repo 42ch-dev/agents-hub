@@ -15,6 +15,7 @@ import type {
   ContentBlockView,
   DiscoveryView,
   FrameView,
+  HarnessIconView,
   ModelCatalogView,
   ModelView,
   ProviderView,
@@ -67,6 +68,11 @@ import {
   isBase64Data,
   validateAttachment,
 } from "./src/helpers/format";
+import {
+  drawHarnessIcon,
+  harnessAccentColor,
+  resolveHarnessPresentation,
+} from "./src/components/common/HarnessIcon";
 import type { WorkbenchRefusal } from "./src/helpers/format";
 import {
   EMPTY_CATALOG,
@@ -6136,4 +6142,140 @@ test("AC-1 RefusalCard renders TrustFailureReason and recovery class in en and z
   await app.waitFor("id:open-refusal-recovery", { timeout: 15_000 });
   expect(app.accessibility("id:open-refusal-code")?.name).toBe("RATE_LIMITED");
   expect(app.shows("id:open-refusal-trust-reason")).toBe(false);
+});
+
+function recordingIconContext() {
+  const scales: [number, number][] = [];
+  const fills: (string | undefined)[] = [];
+  const strokes: number[] = [];
+  const ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 0,
+    lineJoin: "miter",
+    lineCap: "butt",
+    save() {},
+    restore() {},
+    scale(x: number, y: number) {
+      scales.push([x, y]);
+    },
+    fill(_path: unknown, rule?: "nonzero" | "evenodd") {
+      fills.push(rule);
+    },
+    stroke(_path: unknown) {
+      strokes.push(ctx.lineWidth);
+    },
+  };
+  return {
+    ctx: ctx as unknown as Parameters<typeof drawHarnessIcon>[0],
+    scales,
+    fills,
+    strokes,
+  };
+}
+
+test("harness presentation resolves official icons, evenodd paths and deterministic fallbacks", () => {
+  const dsh = resolveHarnessPresentation("dsh");
+  expect(dsh.meta?.displayName).toBe("DeepSeek Harness");
+  expect(dsh.icon.kind).toBe("official");
+  expect(dsh.icon.paths.length).toBe(1);
+  expect(dsh.icon.paths[0].fillRule).toBe("evenodd");
+  expect(harnessAccentColor(dsh.meta, "light")).not.toBe(harnessAccentColor(dsh.meta, "dark"));
+
+  const hermes = resolveHarnessPresentation("hermes");
+  expect(hermes.icon.kind).toBe("official");
+  expect(hermes.icon.paths.length).toBe(3);
+
+  const prime = resolveHarnessPresentation("prime-agent");
+  expect(prime.meta?.displayName).toBe("Prime Agent");
+  expect(prime.icon.kind).toBe("fallback");
+  expect(prime.icon.paths.length).toBe(0);
+  expect(prime.icon.initials).toBe("PA");
+  expect(prime.label).toBe("Prime Agent");
+
+  const custom = resolveHarnessPresentation("acme-agent", "Acme Agent");
+  const customAgain = resolveHarnessPresentation("acme-agent", "Acme Agent");
+  expect(custom.meta).toBe(null);
+  expect(custom.icon.kind).toBe("fallback");
+  expect(custom.icon.initials).toBe("AA");
+  expect(customAgain.icon.initials).toBe("AA");
+  expect(custom.label).toBe("Acme Agent");
+  expect(resolveHarnessPresentation("acme-agent").label).toBe("acme-agent");
+});
+
+test("harness icon draw maps fill rules and stroke settings onto the canvas context", () => {
+  const dsh = resolveHarnessPresentation("dsh");
+  const dshCtx = recordingIconContext();
+  drawHarnessIcon(dshCtx.ctx, dsh.icon, 20, "#101010");
+  expect(dshCtx.scales).toEqual([[20 / 24, 20 / 24]]);
+  expect(dshCtx.fills).toEqual(["evenodd"]);
+  expect(dshCtx.strokes).toEqual([]);
+
+  const hermes = resolveHarnessPresentation("hermes");
+  const hermesCtx = recordingIconContext();
+  drawHarnessIcon(hermesCtx.ctx, hermes.icon, 24, "#202020");
+  expect(hermesCtx.fills).toEqual(["evenodd", "evenodd", "evenodd"]);
+
+  const strokeIcon: HarnessIconView = {
+    kind: "official",
+    viewBox: "0 0 24 24",
+    paths: [{ d: "M1 1h22", fillRule: "nonzero", stroke: true, strokeWidth: 2 }],
+    svg: "",
+    initials: null,
+  };
+  const strokeCtx = recordingIconContext();
+  drawHarnessIcon(strokeCtx.ctx, strokeIcon, 24, "#303030");
+  expect(strokeCtx.fills).toEqual([]);
+  expect(strokeCtx.strokes).toEqual([2]);
+});
+
+test("sidebar and Inspector render harness icons and presentation metadata without raw SVG text", async () => {
+  const app = await launchHarness("harness-icons");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  const sidebar = app.texts();
+  for (const name of ["oh-my-pi", "Codex CLI", "OpenCode", "Hermes Agent", "Qoder CLI"]) {
+    expect(sidebar).toContain(name);
+  }
+  for (const entry of ["omp", "codex", "opencode", "hermes", "qodercli"]) {
+    expect(app.shows(`id:harness-icon-runtime-${entry}`)).toBe(true);
+  }
+
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitFor("id:bucket-row-notInstalled-prime-agent");
+  const expanded = app.texts();
+  for (const name of ["Claude Code", "DeepSeek Harness", "Gemini CLI", "Prime Agent"]) {
+    expect(expanded).toContain(name);
+  }
+  for (const entry of ["claude", "dsh", "gemini", "prime-agent"]) {
+    expect(app.shows(`id:harness-icon-notInstalled-${entry}`)).toBe(true);
+  }
+  expect(app.shows("id:harness-icon-notInstalled-prime-agent-initials")).toBe(true);
+  expect(expanded).toContain("PA");
+
+  await app.press("id:runtime-codex");
+  await app.waitFor("id:inspector-harness-name");
+  expect(app.shows("id:inspector-harness-icon")).toBe(true);
+  expect(app.shows("id:inspector-harness-short-name")).toBe(true);
+  expect(app.shows("id:inspector-harness-vendor")).toBe(true);
+  const inspectorTexts = app.texts();
+  expect(inspectorTexts).toContain("Codex CLI");
+  expect(inspectorTexts).toContain("Codex");
+  expect(inspectorTexts).toContain("OpenAI");
+  expect(app.shows("id:inspector-harness-guidance")).toBe(true);
+  expect(inspectorTexts).toContain("Homepage: https://github.com/openai/codex");
+  expect(inspectorTexts).toContain("Install: npm install -g @openai/codex");
+  expect(inspectorTexts).toContain("Sign in: Run `codex` and sign in when prompted.");
+
+  await app.press("id:bucket-row-notInstalled-prime-agent");
+  await app.waitUntil(() => app.texts().includes("Prime Intellect"), { timeout: 5_000 });
+  expect(app.shows("id:inspector-harness-icon")).toBe(true);
+  expect(app.texts()).toContain("Prime Agent");
+  expect(app.texts()).toContain(
+    "Install: curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+  );
+
+  for (const text of app.texts()) {
+    expect(text.includes("<svg")).toBe(false);
+    expect(text.includes("<path")).toBe(false);
+  }
 });

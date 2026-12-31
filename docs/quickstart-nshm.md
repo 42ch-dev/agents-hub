@@ -60,6 +60,27 @@ You should see the model's reply text followed by a stop reason and a reclaim cl
 
 Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` and names the missing Cargo feature.
 
+## Read static harness presentation
+
+The static `AgentsHub` methods read the bundled harness presentation catalog and icons without calling `AgentsHub.open()` or running discovery. They are available before any hub handle exists and never touch the host:
+
+```ts
+import { AgentsHub } from "agents-hub";
+import type { HarnessCatalogEntryView, HarnessIconKind } from "agents-hub";
+
+const catalog: HarnessCatalogEntryView[] = AgentsHub.harnessCatalog();
+const dsh = AgentsHub.harnessMeta("DSH");
+const kind: HarnessIconKind = AgentsHub.harnessIcon("oh-my-pi")?.kind ?? "fallback";
+const custom = AgentsHub.harnessIconOrFallback("my-agent", "My Agent");
+```
+
+- `AgentsHub.harnessCatalog()` returns the 26 built-in `HarnessCatalogEntryView` rows in manifest order (`id`, `displayName`, `shortName`, `vendor`, `aliases`, `homepage`, `loginHint`, `installHint`, `transports`, `profiles`, `accentColor { light, dark }`, `iconKind`, `hasOfficialIcon`).
+- `AgentsHub.harnessMeta(idOrAlias)` resolves a canonical id, alias, or command name case-insensitively and returns `HarnessCatalogEntryView | null`.
+- `AgentsHub.harnessIcon(idOrAlias)` returns `HarnessIconView | null` (`kind`, `viewBox`, `paths[{ d, fillRule, stroke, strokeWidth }]`, `svg`, `initials`). `prime-agent` uses the monogram fallback `PA` with empty `paths` and `svg`; official entries carry the exact bundled SVG text.
+- `AgentsHub.harnessIconOrFallback(idOrAlias, displayName?)` returns the built-in icon when known and otherwise a deterministic monogram fallback, suitable for custom or unknown entries.
+
+The unions are `HarnessIconKind` (`"official" | "fallback"`) and `IconFillRule` (`"nonzero" | "evenodd"`). Harness presentation data is bundled through `agents-hub`'s `brand-assets` feature and requires no `agents-hub-nshm` feature.
+
 ## Discover, inspect, and probe
 
 Use these methods to inspect a host before you open a session:

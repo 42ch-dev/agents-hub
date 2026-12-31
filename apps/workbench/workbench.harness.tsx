@@ -27,6 +27,7 @@ import {
   fakeHub,
   makeAdaptation,
   makeBinding,
+  makeDiscovery,
   makeModel,
   makeProvider,
   profilesForEntry,
@@ -797,6 +798,28 @@ function createScenarioHub(): AgentsHub {
     }
     case "capture":
       return captureHub();
+    case "harness-icons": {
+      const runtimes: RuntimeView[] = [
+        { handle: "rt_00000000000000000000000000000301", entry: "omp" },
+        { handle: "rt_00000000000000000000000000000302", entry: "codex" },
+        { handle: "rt_00000000000000000000000000000303", entry: "opencode" },
+        { handle: "rt_00000000000000000000000000000304", entry: "hermes" },
+        { handle: "rt_00000000000000000000000000000305", entry: "qodercli" },
+      ];
+      const notInstalled = ["claude", "dsh", "gemini", "prime-agent"];
+      return fakeHub(
+        makeDiscovery({
+          runtimes,
+          notInstalled,
+          adaptations: [
+            ...runtimes.map((runtime) => makeAdaptation(runtime.entry)),
+            ...notInstalled.map((entry) =>
+              makeAdaptation(entry, { status: "unadapted", reason: "not_installed" }),
+            ),
+          ],
+        }),
+      );
+    }
     case "capability-refusal-with-binding":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         inspectCapabilities: () => {

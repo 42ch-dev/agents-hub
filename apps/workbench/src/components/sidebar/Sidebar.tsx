@@ -26,6 +26,7 @@ import type { BucketName } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
+import { HarnessIcon, harnessDisplayName } from "../common/HarnessIcon";
 import { RefusalCard } from "../common/RefusalCard";
 import { ProfileGroup } from "./ProfileGroup";
 import { ProfileSelector } from "./ProfileSelector";
@@ -92,18 +93,27 @@ function AdaptationEntryRow(props: {
       style={[styles.runtimeRow, readSelected() && styles.runtimeRowSelected]}
       disabledStyle={styles.disabledStyle}
     >
-      <View style={styles.field}>
-        <Text style={styles.body}>{props.row().entry}</Text>
-        <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
-          {(aliases) => (
-            <Text
-              testID={`bucket-aliases-${props.bucket}-${props.row().entry}`}
-              style={styles.muted}
-            >
-              {t("discovery.aliases", { aliases: aliases().join(", ") })}
-            </Text>
-          )}
-        </If>
+      <View style={styles.runtimeEntry}>
+        <HarnessIcon
+          entry={props.row().entry}
+          displayName={props.row().spelling}
+          testID={`harness-icon-${props.bucket}-${props.row().entry}`}
+        />
+        <View style={styles.field}>
+          <Text style={styles.body}>
+            {harnessDisplayName(props.row().entry, props.row().spelling)}
+          </Text>
+          <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
+            {(aliases) => (
+              <Text
+                testID={`bucket-aliases-${props.bucket}-${props.row().entry}`}
+                style={styles.muted}
+              >
+                {t("discovery.aliases", { aliases: aliases().join(", ") })}
+              </Text>
+            )}
+          </If>
+        </View>
       </View>
       <If when={props.row().adaptation}>
         {(adaptation) => (
@@ -158,18 +168,27 @@ function AttentionEntryRow(props: {
         style={[styles.runtimeRow, readSelected() && styles.runtimeRowSelected]}
         disabledStyle={styles.disabledStyle}
       >
-        <View style={styles.field}>
-          <Text style={styles.body}>{props.row().entry}</Text>
-          <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
-            {(aliases) => (
-              <Text
-                testID={`bucket-aliases-attention-${props.row().entry}`}
-                style={styles.muted}
-              >
-                {t("discovery.aliases", { aliases: aliases().join(", ") })}
-              </Text>
-            )}
-          </If>
+        <View style={styles.runtimeEntry}>
+          <HarnessIcon
+            entry={props.row().entry}
+            displayName={props.row().spelling}
+            testID={`harness-icon-attention-${props.row().entry}`}
+          />
+          <View style={styles.field}>
+            <Text style={styles.body}>
+              {harnessDisplayName(props.row().entry, props.row().spelling)}
+            </Text>
+            <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
+              {(aliases) => (
+                <Text
+                  testID={`bucket-aliases-attention-${props.row().entry}`}
+                  style={styles.muted}
+                >
+                  {t("discovery.aliases", { aliases: aliases().join(", ") })}
+                </Text>
+              )}
+            </If>
+          </View>
         </View>
         <AdaptationTag
           status={() => props.row().adaptation?.status ?? ""}
@@ -345,19 +364,25 @@ export function Sidebar(props: { store: WorkbenchStore }) {
                       ]}
                       disabledStyle={styles.disabledStyle}
                     >
-                      <View style={styles.field}>
-                        <Text style={styles.body}>{runtime().entry}</Text>
-                        <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
-                        <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
-                          {(aliases) => (
-                            <Text
-                              testID={`runtime-aliases-${runtime().entry}`}
-                              style={styles.muted}
-                            >
-                              {t("discovery.aliases", { aliases: aliases().join(", ") })}
-                            </Text>
-                          )}
-                        </If>
+                      <View style={styles.runtimeEntry}>
+                        <HarnessIcon
+                          entry={runtime().entry}
+                          testID={`harness-icon-runtime-${runtime().entry}`}
+                        />
+                        <View style={styles.field}>
+                          <Text style={styles.body}>{harnessDisplayName(runtime().entry)}</Text>
+                          <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
+                          <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
+                            {(aliases) => (
+                              <Text
+                                testID={`runtime-aliases-${runtime().entry}`}
+                                style={styles.muted}
+                              >
+                                {t("discovery.aliases", { aliases: aliases().join(", ") })}
+                              </Text>
+                            )}
+                          </If>
+                        </View>
                       </View>
                       <AdaptationTag
                         status={() => runtime().adaptation?.status ?? ""}
