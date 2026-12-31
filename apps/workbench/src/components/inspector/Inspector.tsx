@@ -38,6 +38,7 @@ import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
 import { CopyTooltip } from "../common/CopyTooltip";
+import { HarnessIcon, harnessDisplayName, harnessMetaFor } from "../common/HarnessIcon";
 import { HintBadge } from "../common/HintBadge";
 import { RefusalCard } from "../common/RefusalCard";
 import { UserTaskList } from "../common/UserTaskList";
@@ -267,6 +268,16 @@ export function Inspector(props: { store: WorkbenchStore }) {
       : t("policy.selectRuntime");
   }
 
+  function selectedHarnessLabel(): string {
+    const current = selected();
+    return current ? harnessDisplayName(current.entry, current.spelling) : "";
+  }
+
+  function selectedHarnessMeta() {
+    const current = selected();
+    return current ? harnessMetaFor(current.entry) : null;
+  }
+
   function inspectorDefaultModelText(): string {
     const catalog = store.catalog();
     if (!catalog) return t("catalog.notProvided");
@@ -317,6 +328,36 @@ export function Inspector(props: { store: WorkbenchStore }) {
       <View style={styles.headerRow}>
         <View>
           <Text style={styles.sectionTitle}>{t("inspector.title")}</Text>
+          <If when={selected()}>
+            {(current) => (
+              <View testID="inspector-harness" style={styles.harnessHeader}>
+                <HarnessIcon
+                  entry={current().entry}
+                  displayName={current().spelling}
+                  size={28}
+                  mode="accent"
+                  testID="inspector-harness-icon"
+                />
+                <View style={styles.field}>
+                  <Text testID="inspector-harness-name" style={styles.harnessHeaderName}>
+                    {selectedHarnessLabel()}
+                  </Text>
+                  <If when={selectedHarnessMeta()}>
+                    {(meta) => (
+                      <View style={styles.fieldRow}>
+                        <Text testID="inspector-harness-short-name" style={styles.label}>
+                          {meta().shortName}
+                        </Text>
+                        <Text testID="inspector-harness-vendor" style={styles.muted}>
+                          {meta().vendor}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
+                </View>
+              </View>
+            )}
+          </If>
           <If when={selected()}>
             {(current) => (
               <Text testID="selected-runtime" style={styles.body}>

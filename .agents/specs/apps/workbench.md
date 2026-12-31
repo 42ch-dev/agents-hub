@@ -35,15 +35,15 @@ Covers the first-class Native Shell 0.12 desktop acceptance app at `apps/workben
   `HarnessIconKind` (`official`/`fallback`) and `IconFillRule`
   (`nonzero`/`evenodd`).
 - **`HarnessIcon` component.** `apps/workbench/src/components/common/HarnessIcon.tsx`
-  renders a `HarnessIconView` as an inline SVG built from `viewBox` and one
-  `<path>` per `paths` entry (applying `fillRule`, `stroke`, and `strokeWidth`),
-  or, for `kind === "fallback"` or empty `paths`, as a themed monogram chip
-  showing `initials` on the entry's `accentColor` for the active color scheme.
-  Unknown or custom ids use
+  renders a `HarnessIconView` on an NSH `<Canvas>`: for each `paths` entry it
+  builds `new Path2D(d)` and fills with `ctx.fill(path, fillRule)` (applying
+  `stroke`/`strokeWidth` where set), scaled from `viewBox` to the target size;
+  for `kind === "fallback"` or empty `paths`, it draws a themed monogram chip
+  with the rounded frame outline and `initials` text. Unknown or custom ids use
   `AgentsHub.harnessIconOrFallback(id, displayName)`. The component is
-  decorative (`aria-hidden`), never injects the raw `svg` string through
-  `dangerouslySetInnerHTML`, and takes colors only from design tokens or the
-  catalog `accentColor` fields.
+  decorative (`aria-hidden`), never renders the raw `svg` string as markup, and
+  takes colors only from design tokens or the catalog `accentColor` fields
+  (light/dark selected by the active color scheme).
 - **Sidebar.** Each canonical runtime row renders `HarnessIcon` beside the entry
   `displayName` (falling back to the manifest `id` or raw spelling when no
   catalog row resolves) while keeping alias sub-lines, status tags, Profile
@@ -52,7 +52,7 @@ Covers the first-class Native Shell 0.12 desktop acceptance app at `apps/workben
   `HarnessIcon` with `displayName`, `shortName`, and `vendor` from the catalog
   row, applying `accentColor` for the active light or dark theme; custom or
   unresolved entries use the monogram fallback.
-- **Coverage.** `workbench.test.tsx` covers official SVG path rendering
+- **Coverage.** `workbench.test.tsx` covers official icon path resolution/rendering
   (including `evenodd` `dsh` and three-path `hermes`), the `prime-agent` `PA`
   fallback, deterministic custom monograms, and Sidebar/Inspector icon presence
   without exposing host paths or raw SVG asset text.
