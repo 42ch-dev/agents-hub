@@ -178,6 +178,9 @@ inspector:
   unsupported: "Unsupported"
   bindingMeta: "binding: %{binding} · profile: %{profile} · driver: %{driver}"
   bindingMetaNoDriver: "binding: %{binding} · profile: %{profile} · driver: none"
+  harnessHomepage: "Homepage: %{homepage}"
+  harnessInstallHint: "Install: %{hint}"
+  harnessLoginHint: "Sign in: %{hint}"
   discoveryFailureReason: "Failure reason (%{entry}): %{reason}"
   hostAuth:
     label: "host auth"

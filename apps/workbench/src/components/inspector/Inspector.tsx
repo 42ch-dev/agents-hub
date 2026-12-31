@@ -354,6 +354,29 @@ export function Inspector(props: { store: WorkbenchStore }) {
                       </View>
                     )}
                   </If>
+                  <If when={selectedHarnessMeta()}>
+                    {(meta) => (
+                      <View testID="inspector-harness-guidance" style={styles.harnessGuidance}>
+                        <Text testID="inspector-harness-homepage" style={styles.muted}>
+                          {t("inspector.harnessHomepage", { homepage: meta().homepage })}
+                        </Text>
+                        <If when={meta().installHint ?? null}>
+                          {(hint) => (
+                            <Text testID="inspector-harness-install-hint" style={styles.muted}>
+                              {t("inspector.harnessInstallHint", { hint: hint() })}
+                            </Text>
+                          )}
+                        </If>
+                        <If when={meta().loginHint ?? null}>
+                          {(hint) => (
+                            <Text testID="inspector-harness-login-hint" style={styles.muted}>
+                              {t("inspector.harnessLoginHint", { hint: hint() })}
+                            </Text>
+                          )}
+                        </If>
+                      </View>
+                    )}
+                  </If>
                 </View>
               </View>
             )}

@@ -349,6 +349,9 @@ export const styles = {
   get harnessHeaderName(): TextStyle {
     return { fontSize: 13, fontWeight: "bold", color: color("gray-1000") };
   },
+  get harnessGuidance(): ViewStyle {
+    return { gap: 2 };
+  },
   get fieldRow(): ViewStyle {
     return { flexDirection: "row", gap: 8 };
   },

@@ -6261,11 +6261,18 @@ test("sidebar and Inspector render harness icons and presentation metadata witho
   expect(inspectorTexts).toContain("Codex CLI");
   expect(inspectorTexts).toContain("Codex");
   expect(inspectorTexts).toContain("OpenAI");
+  expect(app.shows("id:inspector-harness-guidance")).toBe(true);
+  expect(inspectorTexts).toContain("Homepage: https://github.com/openai/codex");
+  expect(inspectorTexts).toContain("Install: npm install -g @openai/codex");
+  expect(inspectorTexts).toContain("Sign in: Run `codex` and sign in when prompted.");
 
   await app.press("id:bucket-row-notInstalled-prime-agent");
   await app.waitUntil(() => app.texts().includes("Prime Intellect"), { timeout: 5_000 });
   expect(app.shows("id:inspector-harness-icon")).toBe(true);
   expect(app.texts()).toContain("Prime Agent");
+  expect(app.texts()).toContain(
+    "Install: curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+  );
 
   for (const text of app.texts()) {
     expect(text.includes("<svg")).toBe(false);

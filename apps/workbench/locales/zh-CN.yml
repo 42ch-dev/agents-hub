@@ -178,6 +178,9 @@ inspector:
   unsupported: "不支持"
   bindingMeta: "绑定：%{binding} · 模式：%{profile} · 驱动：%{driver}"
   bindingMetaNoDriver: "绑定：%{binding} · 模式：%{profile} · 驱动：无"
+  harnessHomepage: "主页：%{homepage}"
+  harnessInstallHint: "安装：%{hint}"
+  harnessLoginHint: "登录：%{hint}"
   discoveryFailureReason: "失败原因（%{entry}）：%{reason}"
   hostAuth:
     label: "主机认证"
