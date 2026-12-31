@@ -1874,6 +1874,7 @@ fn refusal_recovery_classes_and_retryability_cover_every_variant() {
     assert_eq!(RecoveryClass::ALL.len(), 4);
 }
 
+#[cfg(feature = "all-drivers")]
 #[test]
 fn driver_full_capability_matrix_matches_declared_permission_policy() {
     let hub = AgentsHub::new();
@@ -1976,6 +1977,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
     }
 }
 
+#[cfg(feature = "all-drivers")]
 #[test]
 fn builtin_driver_persist_session_support_is_audited() {
     let hub = AgentsHub::new();

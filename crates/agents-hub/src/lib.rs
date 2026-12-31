@@ -28,6 +28,9 @@ extern crate self as agents_hub;
 
 mod acp_agent;
 mod adaptation;
+#[cfg(feature = "brand-assets")]
+#[cfg_attr(docsrs, doc(cfg(feature = "brand-assets")))]
+pub mod brand;
 mod capability;
 pub(crate) mod catalog;
 mod contracts;

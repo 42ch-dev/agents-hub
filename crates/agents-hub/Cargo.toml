@@ -55,6 +55,10 @@ required-features = ["cli"]
 name = "cli_serve"
 required-features = ["cli"]
 
+[[test]]
+name = "harnesses_cli"
+required-features = ["cli", "brand-assets"]
+
 [features]
 default = ["all-drivers", "cli", "brand-assets"]
 brand-assets = []

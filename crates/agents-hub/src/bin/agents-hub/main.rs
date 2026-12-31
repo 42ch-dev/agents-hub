@@ -4,6 +4,8 @@ mod approval;
 mod args;
 mod doctor;
 mod error;
+#[cfg(feature = "brand-assets")]
+mod harnesses;
 mod json;
 mod redact;
 mod run;
@@ -58,6 +60,12 @@ async fn run() -> Result<(), CliError> {
         Command::Help => json::write_line(&args::help()),
         Command::Version => json::write_line(&format!("agents-hub {}", env!("CARGO_PKG_VERSION"))),
         Command::Doctor(doctor_args) => doctor::run(doctor_args).await,
+        #[cfg(feature = "brand-assets")]
+        Command::Harnesses(harnesses_args) => harnesses::run(harnesses_args),
+        #[cfg(not(feature = "brand-assets"))]
+        Command::Harnesses(_) => Err(CliError::usage(
+            "harnesses requires the brand-assets feature",
+        )),
         Command::Run(run_args) => run::run(run_args).await,
         Command::Serve => serve::run().await,
     }

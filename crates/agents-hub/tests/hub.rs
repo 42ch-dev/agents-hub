@@ -3408,6 +3408,7 @@ fn with_manifest_replaces_the_builtin_manifest() {
     assert_ne!(AgentsHub::new().manifest().expect("builtin"), custom);
 }
 
+#[cfg(feature = "all-drivers")]
 #[test]
 fn register_driver_front_overrides_the_builtin_driver() {
     let transport = Transport::Acp { args: Vec::new() };

@@ -1,8 +1,8 @@
 # `agents-hub` CLI
 
 `agents-hub` is a local binary over the `agents-hub` kernel. It gives
-non-Rust workflows a terminal entry point (`doctor`, `run`) and an NDJSON
-JSON-RPC 2.0 daemon (`serve`) over stdio.
+non-Rust workflows a terminal entry point (`doctor`, `harnesses`, `run`) and an
+NDJSON JSON-RPC 2.0 daemon (`serve`) over stdio.
 
 The binary ships in the `agents-hub` crate behind the default `cli` feature
 (`[[bin]] name = "agents-hub"`, Rust edition 2024, MSRV `1.89`, minimal
@@ -31,7 +31,7 @@ platforms this is a no-op.
 |---|---|
 | `0` | Command completed: diagnosis finished (`doctor`), turn and reclaim succeeded (`run`), or clean shutdown (`serve`). |
 | `1` | Sanitized refusal, turn failure, reclaim failure, or output failure. |
-| `2` | Usage error: unknown subcommand/flag, missing or invalid value, unsupported profile, or extra argument. |
+| `2` | Usage error: unknown subcommand/flag, missing or invalid value, unsupported profile, unknown `harnesses --agent` filter, or extra argument. |
 | `130` | `run` was cancelled by `Ctrl-C`. |
 
 `agents-hub --help` prints usage, `agents-hub --version` prints the binary name
@@ -72,6 +72,52 @@ carries `entry`, display/install/login metadata, `status`, `trust_failure_reason
 the optional `probe_profile`, `probe_latency_ms`, `probe_host_auth`,
 `probe_failure_stage`, and `probe_refusal` fields. In doctor JSON each entry's `runtime` field is always
 `null`; opaque runtime handles belong to `serve`.
+
+## `harnesses`
+
+```sh
+agents-hub harnesses [--json] [--agent <id>] [--include-icons]
+```
+
+`harnesses` prints static presentation metadata and icons for the built-in
+harness catalog. It reads no runtimes or credentials and does not alter
+discovery or doctor output. The subcommand requires the `brand-assets` crate
+feature; a binary built without it exits `2` with
+`usage error: harnesses requires the brand-assets feature`.
+
+| Flag | Effect |
+|---|---|
+| `--json` | Print a pretty-printed JSON array of `HarnessPresentation` objects instead of the table. |
+| `--agent <id>` | Restrict output to one entry by manifest id, alias, or command (case-insensitive). An unmatched filter exits `2` with `usage error: unknown agent`. |
+| `--include-icons` | With `--json`, add an `icon` object to each entry. Ignored in table output. |
+
+Human output is a six-column table:
+
+```text
+ID      DISPLAY NAME      SHORT NAME  VENDOR     ICON KIND  TRANSPORTS
+dsh     DeepSeek Harness  DSH         DeepSeek   official   native_sdk,acp
+muse    Muse Code         Muse        Meta       official   acp
+```
+
+`TRANSPORTS` joins transport kinds with `,` in manifest binding order, and
+`ICON KIND` is `official` or `fallback`. With `--json`, entries appear in
+manifest order and each object carries `id`, `display_name`, `short_name`,
+`vendor`, `aliases`, `homepage`, `login_hint`, `install_hint`, `transports`,
+`profiles`, `accent_color` (`{light, dark}`), `icon_kind` (`official` or
+`fallback`), and `has_official_icon`. Presentation objects never include raw
+SVG. `--include-icons` adds an `icon` object:
+
+| Field | Value |
+|---|---|
+| `kind` | `official` or `fallback`. |
+| `view_box` | SVG viewBox, e.g. `0 0 24 24`. |
+| `paths` | `[{d, fill_rule, stroke, stroke_width}]`; `fill_rule` is `nonzero` or `evenodd`, `stroke` is a boolean, and `stroke_width` is a number or `null`; empty for fallbacks. |
+| `svg` | Exact bundled SVG asset text for official icons; empty string for fallbacks. |
+| `initials` | One- or two-character monogram for fallback icons, otherwise `null`. |
+
+`prime-agent` is the built-in fallback entry with initials `PA`. Rust callers
+can use `agents_hub::brand::icon_or_fallback` to derive the same 24x24 monogram
+shape from a display name or id for custom agents.
 
 ## `run`
 
