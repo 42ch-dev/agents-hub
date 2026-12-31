@@ -206,7 +206,8 @@ fn validate_path_data(data: &str) -> Result<(), String> {
             i += 1;
             continue;
         }
-        let current = command.ok_or_else(|| format!("path data starts with '{byte}' before a command"))?;
+        let current =
+            command.ok_or_else(|| format!("path data starts with '{byte}' before a command"))?;
         if args_per_group(current) == 0 {
             return Err(format!("command '{}' takes no arguments", current as char));
         }
@@ -291,7 +292,10 @@ fn provenance_matches_builtin_harnesses() {
     for (entry, expected_id) in entries.iter().zip(&ids) {
         assert_eq!(entry["id"].as_str(), Some(expected_id.as_str()));
         for key in required_keys {
-            assert!(entry.get(key).is_some(), "missing '{key}' for {expected_id}");
+            assert!(
+                entry.get(key).is_some(),
+                "missing '{key}' for {expected_id}"
+            );
         }
 
         assert_eq!(
@@ -305,13 +309,20 @@ fn provenance_matches_builtin_harnesses() {
         }
         for key in ["accent_light", "accent_dark"] {
             let value = entry[key].as_str().unwrap_or_default();
-            assert!(is_hex_color(value), "invalid {key} for {expected_id}: {value}");
+            assert!(
+                is_hex_color(value),
+                "invalid {key} for {expected_id}: {value}"
+            );
         }
 
         match entry["kind"].as_str() {
             Some("official") => {
                 official += 1;
-                assert_eq!(entry["license"].as_str(), Some("MIT"), "license for {expected_id}");
+                assert_eq!(
+                    entry["license"].as_str(),
+                    Some("MIT"),
+                    "license for {expected_id}"
+                );
                 let source = entry["source"].as_str().expect("official source");
                 let commit = entry["commit"].as_str().expect("official commit");
                 match source {
@@ -324,13 +335,19 @@ fn provenance_matches_builtin_harnesses() {
                     !upstream_path.trim().is_empty(),
                     "empty upstream_path for {expected_id}"
                 );
-                assert!(entry["initials"].is_null(), "official entry {expected_id} has initials");
+                assert!(
+                    entry["initials"].is_null(),
+                    "official entry {expected_id} has initials"
+                );
             }
             Some("fallback") => {
                 fallback += 1;
                 assert_eq!(expected_id, "prime-agent");
                 for key in ["source", "license", "commit", "upstream_path"] {
-                    assert!(entry[key].is_null(), "fallback {key} must be null for {expected_id}");
+                    assert!(
+                        entry[key].is_null(),
+                        "fallback {key} must be null for {expected_id}"
+                    );
                 }
                 assert_eq!(entry["initials"].as_str(), Some("PA"));
             }
@@ -352,7 +369,10 @@ fn official_svgs_exist_and_fallback_has_none() {
         let svg = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
         assert!(!svg.trim().is_empty(), "empty svg for {id}");
-        assert!(svg.contains("viewBox=\"0 0 24 24\""), "missing 24x24 viewBox in {id}");
+        assert!(
+            svg.contains("viewBox=\"0 0 24 24\""),
+            "missing 24x24 viewBox in {id}"
+        );
         assert!(svg.contains("currentColor"), "missing currentColor in {id}");
     }
 
@@ -388,7 +408,10 @@ fn svg_assets_pass_safety_scan() {
                 "forbidden '{needle}' found in {id}.svg"
             );
         }
-        assert!(!has_event_handler(&svg), "event handler attribute found in {id}.svg");
+        assert!(
+            !has_event_handler(&svg),
+            "event handler attribute found in {id}.svg"
+        );
     }
 }
 

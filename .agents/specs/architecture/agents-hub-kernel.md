@@ -909,9 +909,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `HarnessIconKind`, `IconFillRule`, `catalog`, `get`, `icon`, and
   `icon_or_fallback`; building without the feature excludes the module and its
   embedded assets. The NSHM static methods and views stay out of
-  `open()`/discovery, are recorded in `nsh-api/types/agents-hub.d.ts` and
-  `since.txt`, and add no brand bytes to discovery, doctor, or session payloads.
-  All brand types are `#[non_exhaustive]`.
+  `open()`/discovery and add no brand bytes to discovery, doctor, or session
+  payloads; their `nsh-api/types/agents-hub.d.ts` and `since.txt` declarations
+  are recorded in the follow-up release PR when the workspace version leaves
+  the frozen release version. All brand types are `#[non_exhaustive]`.
 - **Release changelog and CI hygiene.** `cliff.toml` and
   `tooling/release/render-changelog.mjs` emit PR-linked (`/pull/`) changelogs with
   normalized spacing, filtered internal/test-exception noise, and preserved SDK
@@ -957,9 +958,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   docs-drift guards in the same change.
 - Changing `agents_hub::brand` types or functions, bundled assets or provenance,
   the static NSHM brand methods/views, or the `harnesses` CLI updates this page,
-  declarations, parity/boundary/brand tests, public docs, crate READMEs, and
-  docs-drift guards in the same change; brand payloads stay out of discovery,
-  doctor, and session responses.
+  parity/boundary/brand tests, public docs, crate READMEs, and docs-drift guards
+  in the same change; `nsh-api` declarations follow the release version bump,
+  and brand payloads stay out of discovery, doctor, and session responses.
 - Adding or changing a driver updates feature wiring, capability and support
   declarations, `supported_profiles()`, manifest bindings, fixture evidence,
   conformance handling, public docs and this page. A `Supported` level requires
