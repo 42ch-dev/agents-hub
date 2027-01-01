@@ -2679,6 +2679,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "core discovery verdict collapse consumed by NSHM AgentsHub::discover; not a JS export",
     ),
     (
+        "sanitize_untrusted_detail",
+        "core shared upstream-error sanitizer consumed by NSHM; not a JS export",
+    ),
+    (
         "same_transport",
         "core transport identity matcher; not a JS export",
     ),

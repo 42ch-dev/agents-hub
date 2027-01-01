@@ -1,6 +1,6 @@
 //! Honest adaptation classification for manifest entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -328,18 +328,34 @@ pub fn collapse_verdicts(
     manifest: &Manifest,
     candidates: &[(String, Discovered)],
 ) -> BTreeMap<String, Discovered> {
+    let mut by_name: HashMap<String, &str> = HashMap::new();
+    for entry in &manifest.entries {
+        if let Some(command) = entry.command.as_deref() {
+            by_name
+                .entry(command.trim().to_lowercase())
+                .or_insert(entry.id.as_str());
+        }
+    }
+    for entry in &manifest.entries {
+        for alias in &entry.aliases {
+            by_name
+                .entry(alias.trim().to_lowercase())
+                .or_insert(entry.id.as_str());
+        }
+    }
     let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
     for (command, discovered) in candidates {
-        if let Some(entry) = manifest.normalize(command) {
-            verdicts
-                .entry(entry.id.clone())
-                .and_modify(|current| {
-                    if verdict_rank(discovered) > verdict_rank(current) {
-                        *current = discovered.clone();
-                    }
-                })
-                .or_insert_with(|| discovered.clone());
-        }
+        let Some(entry_id) = by_name.get(&command.trim().to_lowercase()) else {
+            continue;
+        };
+        verdicts
+            .entry((*entry_id).to_owned())
+            .and_modify(|current| {
+                if verdict_rank(discovered) > verdict_rank(current) {
+                    *current = discovered.clone();
+                }
+            })
+            .or_insert_with(|| discovered.clone());
     }
     verdicts
 }

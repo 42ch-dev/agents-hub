@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-The `agents-hub` crate is supported on the current 0.5.x release line. Older minor
-lines receive best-effort fixes only; upgrade to the current 0.5.x release before
+The `agents-hub` crate is supported on the current 0.7.x release line. Older minor
+lines receive best-effort fixes only; upgrade to the current 0.7.x release before
 reporting unless the issue reproduces there.
 
 ## Security posture

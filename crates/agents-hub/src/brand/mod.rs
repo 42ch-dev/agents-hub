@@ -5,7 +5,7 @@
 //! subcommand; discovery and doctor serialization stay unchanged.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -151,9 +151,30 @@ pub struct HarnessPresentation {
     pub has_official_icon: bool,
 }
 
+enum IconSource {
+    Official(&'static str),
+    Fallback(String),
+}
+
 struct HarnessRecord {
     presentation: HarnessPresentation,
-    icon: HarnessIcon,
+    source: IconSource,
+    icon: OnceLock<HarnessIcon>,
+}
+
+impl HarnessRecord {
+    fn icon(&self) -> &HarnessIcon {
+        self.icon.get_or_init(|| match &self.source {
+            IconSource::Official(svg) => parse_svg(svg, None),
+            IconSource::Fallback(initials) => HarnessIcon {
+                kind: HarnessIconKind::Fallback,
+                view_box: DEFAULT_VIEW_BOX.to_owned(),
+                paths: Vec::new(),
+                svg: String::new(),
+                initials: Some(initials.clone()),
+            },
+        })
+    }
 }
 
 struct BrandTable {
@@ -237,24 +258,19 @@ fn build_table() -> BrandTable {
             }
         }
 
-        let icon =
-            match meta.kind {
-                HarnessIconKind::Official => {
-                    let svg = official_svg(&entry.id).unwrap_or_else(|| {
-                        panic!("official svg asset missing for harness {}", entry.id)
-                    });
-                    parse_svg(svg, None)
-                }
-                HarnessIconKind::Fallback => HarnessIcon {
-                    kind: HarnessIconKind::Fallback,
-                    view_box: DEFAULT_VIEW_BOX.to_owned(),
-                    paths: Vec::new(),
-                    svg: String::new(),
-                    initials: Some(meta.initials.clone().unwrap_or_else(|| {
-                        monogram_initials(Some(&entry.display_name), &entry.id)
-                    })),
-                },
-            };
+        let source = match meta.kind {
+            HarnessIconKind::Official => {
+                let svg = official_svg(&entry.id).unwrap_or_else(|| {
+                    panic!("official svg asset missing for harness {}", entry.id)
+                });
+                IconSource::Official(svg)
+            }
+            HarnessIconKind::Fallback => IconSource::Fallback(
+                meta.initials
+                    .clone()
+                    .unwrap_or_else(|| monogram_initials(Some(&entry.display_name), &entry.id)),
+            ),
+        };
 
         let presentation = HarnessPresentation {
             id: entry.id.clone(),
@@ -282,7 +298,11 @@ fn build_table() -> BrandTable {
         {
             index.insert(key.to_ascii_lowercase(), position);
         }
-        records.push(HarnessRecord { presentation, icon });
+        records.push(HarnessRecord {
+            presentation,
+            source,
+            icon: OnceLock::new(),
+        });
     }
 
     BrandTable { records, index }
@@ -514,7 +534,7 @@ pub fn get(id_or_alias: &str) -> Option<HarnessPresentation> {
 /// Returns the built-in icon for a harness, or `None` for an unknown key.
 pub fn icon(id_or_alias: &str) -> Option<HarnessIcon> {
     let index = *TABLE.index.get(&id_or_alias.to_ascii_lowercase())?;
-    Some(TABLE.records[index].icon.clone())
+    Some(TABLE.records[index].icon().clone())
 }
 
 /// Returns a built-in icon when known, otherwise a deterministic monogram fallback.
@@ -528,5 +548,32 @@ pub fn icon_or_fallback(id_or_alias: &str, display_name: Option<&str>) -> Harnes
         paths: Vec::new(),
         svg: String::new(),
         initials: Some(monogram_initials(display_name, id_or_alias)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_table_defers_icon_parsing_until_icon_is_requested() {
+        let table = build_table();
+        assert!(!table.records.is_empty());
+        assert!(
+            table
+                .records
+                .iter()
+                .all(|record| record.icon.get().is_none())
+        );
+        let record = table
+            .records
+            .iter()
+            .find(|record| matches!(record.source, IconSource::Official(_)))
+            .expect("official icon record");
+        let icon = record.icon();
+        assert_eq!(icon.kind, HarnessIconKind::Official);
+        assert!(!icon.paths.is_empty());
+        assert!(icon.svg.starts_with("<svg"));
+        assert!(record.icon.get().is_some());
     }
 }

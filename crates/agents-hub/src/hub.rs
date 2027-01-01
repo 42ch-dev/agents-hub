@@ -35,6 +35,7 @@ pub struct AgentsHub {
     host_auth: HostAuthStates,
     registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
     sessions: SessionTracker,
+    close_lock: Arc<tokio::sync::Mutex<()>>,
     manifest: Option<Manifest>,
     cwd: PathBuf,
 }
@@ -79,6 +80,7 @@ impl AgentsHub {
             host_auth,
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            close_lock: Arc::new(tokio::sync::Mutex::new(())),
             manifest: None,
             cwd: cwd.into(),
         };
@@ -302,9 +304,11 @@ impl AgentsHub {
         let result = match manifest {
             Ok(manifest) => {
                 let env = ProbeEnv::current();
+                let scan =
+                    single_entry_manifest(&manifest, canonical_entry_id(&manifest, entry_id));
                 let report =
-                    Discovery::run_with_options(&manifest, &env, &self.registry, &options).await;
-                Ok(report.verified(&manifest, entry_id))
+                    Discovery::run_with_options(&scan, &env, &self.registry, &options).await;
+                Ok(report.verified(&scan, entry_id))
             }
             Err(error) => Err(error),
         };
@@ -1125,38 +1129,75 @@ impl AgentsHub {
     pub async fn close_all(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let tracked: Vec<(String, Weak<dyn Session>)> = {
+        let _close_guard = self.close_lock.lock().await;
+        let tracked = {
             let mut sessions = self.sessions.lock().expect("session tracker poisoned");
-            std::mem::take(&mut *sessions).into_iter().collect()
-        };
-        let mut proofs = Vec::new();
-        let mut first_error: Option<Refused> = None;
-        let mut retry = Vec::new();
-        for (id, weak) in tracked {
-            let Some(session) = weak.upgrade() else {
-                continue;
-            };
-            match session.close().await {
-                Ok(proof) => proofs.push(proof),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+            let snapshot: Vec<(String, Weak<dyn Session>)> = sessions
+                .iter()
+                .map(|(id, weak)| (id.clone(), weak.clone()))
+                .collect();
+            let mut live = Vec::new();
+            for (id, weak) in snapshot {
+                match weak.upgrade() {
+                    Some(session) => live.push((id, weak, session)),
+                    None => {
+                        if sessions
+                            .get(&id)
+                            .is_some_and(|current| current.ptr_eq(&weak))
+                        {
+                            sessions.remove(&id);
+                        }
                     }
-                    retry.push((id, weak));
                 }
             }
+            live
+        };
+        let mut proofs: Vec<Option<crate::supervise::ReclaimProof>> =
+            (0..tracked.len()).map(|_| None).collect();
+        let mut first_error: Option<Refused> = None;
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut pending = HashMap::new();
+        for (index, (id, weak, session)) in tracked.into_iter().enumerate() {
+            let abort = join_set.spawn(async move { session.close().await });
+            pending.insert(abort.id(), (index, id, weak));
         }
-        if !retry.is_empty() {
-            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
-            for (id, weak) in retry {
-                if weak.strong_count() > 0 {
-                    sessions.insert(id, weak);
+        while let Some(joined) = join_set.join_next_with_id().await {
+            match joined {
+                Ok((task_id, result)) => {
+                    let Some((index, id, weak)) = pending.remove(&task_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(proof) => {
+                            let mut sessions =
+                                self.sessions.lock().expect("session tracker poisoned");
+                            if sessions
+                                .get(&id)
+                                .is_some_and(|current| current.ptr_eq(&weak))
+                            {
+                                sessions.remove(&id);
+                            }
+                            proofs[index] = Some(proof);
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if pending.remove(&error.id()).is_some() && first_error.is_none() {
+                        first_error =
+                            Some(Refused::new(Refusal::Internal, "session close task failed"));
+                    }
                 }
             }
         }
         if let Some(error) = first_error {
             return Err(error);
         }
+        let proofs: Vec<crate::supervise::ReclaimProof> = proofs.into_iter().flatten().collect();
         let proof = crate::supervise::aggregate_reclaim_proofs(&proofs);
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
@@ -1189,24 +1230,19 @@ impl AgentsHub {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<(TurnOutcome, crate::supervise::ReclaimProof), Refused> {
-        let session = self.open_session(runtime, options).await?;
-        let turn_result = session.turn(request, sink).await;
-        let close_result = session.close().await;
-        match (turn_result, close_result) {
-            (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
-            (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(close_error.with_prompt_dispatched(true)),
-            (Err(turn_error), Err(mut close_error)) => {
-                close_error.prompt_dispatched |= turn_error.prompt_dispatched;
-                close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
-                if !close_error.has_cause() {
-                    close_error = close_error
-                        .with_stage(FailureStage::Reclaim)
-                        .with_cause(turn_error);
-                }
-                Err(close_error.with_default_stage(FailureStage::Reclaim))
-            }
-        }
+        let session: Arc<dyn crate::Session> =
+            Arc::from(self.open_session(runtime, options).await?);
+        let close_guard = crate::ergonomics::CloseGuard::new(session);
+        let turn_result = close_guard.session().turn(request, sink).await;
+        let close_result = match close_guard.session().close().await {
+            Ok(proof) => match crate::supervise::ensure_reclaimed(&proof) {
+                Ok(()) => Ok(proof),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error.with_default_stage(FailureStage::Reclaim)),
+        };
+        drop(close_guard.disarm());
+        crate::ergonomics::combine_turn_close(turn_result, close_result)
     }
 }
 
@@ -1495,6 +1531,7 @@ impl BoundedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        crate::contracts::validate_turn_request(&request)?;
         let deadline = self
             .timeout
             .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
@@ -1596,7 +1633,6 @@ impl BoundedSession {
     }
 }
 
-#[cfg(feature = "tracing")]
 fn canonical_entry_id(manifest: &Manifest, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let wanted = trimmed.to_lowercase();
@@ -1606,6 +1642,16 @@ fn canonical_entry_id(manifest: &Manifest, raw: &str) -> Option<String> {
         .find(|entry| entry.id.trim().to_lowercase() == wanted)
         .or_else(|| manifest.normalize(trimmed))
         .map(|entry| entry.id.clone())
+}
+
+fn single_entry_manifest(manifest: &Manifest, entry_id: Option<String>) -> Manifest {
+    let entries = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry_id.as_deref().is_some_and(|id| entry.id == id))
+        .cloned()
+        .collect();
+    Manifest::new(manifest.version, entries)
 }
 
 /// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.
@@ -1725,8 +1771,17 @@ mod tests {
         bindings: Vec<ProfileBinding>,
         catalog: Option<CatalogBinding>,
     ) -> RuntimeHandle {
+        issue_for(registry, "host", bindings, catalog)
+    }
+
+    fn issue_for(
+        registry: &RuntimeRegistry,
+        entry_id: &str,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+    ) -> RuntimeHandle {
         let verified =
-            VerifiedRuntime::verify("host".to_owned(), bindings, catalog, Path::new("/bin/sh"))
+            VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, Path::new("/bin/sh"))
                 .expect("verify fixture host");
         registry.issue(verified)
     }
@@ -2565,7 +2620,7 @@ mod tests {
         driver.probe_auth = HostAuthStatus::Ready;
         let hub = AgentsHub::with_drivers(vec![Arc::new(driver)], std::env::temp_dir());
         let runtime = issue(&hub.registry, bindings(), None);
-        let other_runtime = issue(&hub.registry, bindings(), None);
+        let other_runtime = issue_for(&hub.registry, "other-host", bindings(), None);
         let entry = Entry {
             id: "omp".to_owned(),
             display_name: None,
@@ -3086,7 +3141,7 @@ mod tests {
     fn invalidate_clears_matching_host_auth_entries() {
         let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
         let runtime = issue(&hub.registry, bindings(), None);
-        let other = issue(&hub.registry, bindings(), None);
+        let other = issue_for(&hub.registry, "other-host", bindings(), None);
         hub.record_host_auth(&runtime, "acp", HostAuthStatus::Unavailable);
         hub.record_host_auth(&runtime, "pure_reasoning", HostAuthStatus::Ready);
         hub.record_host_auth(&other, "acp", HostAuthStatus::Ready);
@@ -3507,5 +3562,37 @@ mod tests {
                 "dispatched={dispatched} settle={settle_with:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn close_all_prunes_dead_weak_session_entries() {
+        let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+        let weak = {
+            let session: Arc<dyn Session> = Arc::new(PlainCancelFailureSession);
+            let id = session.id().as_str().to_owned();
+            let weak = Arc::downgrade(&session);
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .insert(id, weak.clone());
+            weak
+        };
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(
+            hub.sessions.lock().expect("session tracker poisoned").len(),
+            1
+        );
+        let proof = hub.close_all().await.expect("empty close_all");
+        assert!(
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .is_empty(),
+            "close_all must prune dead weak entries"
+        );
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.tree_exit, crate::supervise::TreeExit::Gone);
+        assert_eq!(proof.cleanup, crate::supervise::Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::supervise::ReclaimClass::Reclaimed);
     }
 }

@@ -901,23 +901,72 @@ pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
+// Opens without blocking on FIFOs so `fstat` can reject non-regular files.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+fn open_image_file(path: &str) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 /// Reads a local image path into `(media_type, base64_data)` for drivers whose
 /// native image blocks accept only encoded data.
 #[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 pub(crate) fn load_image_block(path: &str) -> Result<(String, String), Refused> {
-    let metadata = std::fs::metadata(path)
+    use std::io::Read;
+    let file = open_image_file(path)
         .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    if !metadata.is_file() {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "image path must be a regular file",
+        ));
+    }
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(Refused::new(
             Refusal::InvalidInput,
             "image path exceeds the 32 MiB size limit",
         ));
     }
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut limited = file.take(MAX_IMAGE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
         .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "image path exceeds the 32 MiB size limit",
+        ));
+    }
     let media_type = detect_image_media_type(&bytes)
         .ok_or_else(|| Refused::new(Refusal::Unsupported, "image type is not supported"))?;
     Ok((media_type.to_owned(), encode_base64(&bytes)))
+}
+
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+#[allow(dead_code)]
+pub(crate) async fn load_image_block_async(path: &str) -> Result<(String, String), Refused> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || load_image_block(&path))
+        .await
+        .map_err(|_| Refused::new(Refusal::Internal, "image load task failed"))?
 }
 
 /// A request that starts exactly one turn.
@@ -969,6 +1018,21 @@ impl TurnRequest {
         self.into_content_blocks()
             .and_then(|blocks| ContentBlock::plain_text(&blocks))
     }
+}
+
+const MAX_TURN_ATTACHMENTS: usize = 32;
+
+pub(crate) fn validate_turn_request(request: &TurnRequest) -> Result<(), Refused> {
+    if let TurnRequest::Multimodal { content } = request {
+        let attachments = content.iter().filter(|block| !block.is_text()).count();
+        if attachments > MAX_TURN_ATTACHMENTS {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                format!("turn request exceeds the {MAX_TURN_ATTACHMENTS} attachment limit"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Lifecycle status of a tool call reported by a harness.
@@ -1095,6 +1159,18 @@ pub enum StopReason {
     MaxTurns,
     /// Cancellation settled the turn.
     Cancelled,
+}
+
+impl StopReason {
+    /// Returns the stable snake_case literal for this stop reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTurns => "max_turns",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Token usage reported for a completed turn.
@@ -1236,8 +1312,7 @@ struct TurnStreamState {
     outcome: Option<Result<TurnOutcome, Refused>>,
     stopped: bool,
     consumer_closed: bool,
-    cancel_requested: bool,
-    steer_in_flight: usize,
+    cancels_in_flight: usize,
 }
 
 struct TurnStreamQueue {
@@ -1258,8 +1333,7 @@ impl TurnStreamQueue {
                 outcome: None,
                 stopped: false,
                 consumer_closed: false,
-                cancel_requested: false,
-                steer_in_flight: 0,
+                cancels_in_flight: 0,
             }),
             space: Condvar::new(),
             wake: tokio::sync::Notify::new(),
@@ -1275,7 +1349,7 @@ impl TurnStreamQueue {
             .lock()
             .map_err(|_| Refused::from(Refusal::Internal))?;
         while state.frames.len() >= self.capacity && !state.stopped && !state.consumer_closed {
-            if state.cancel_requested {
+            if state.cancels_in_flight > 0 {
                 return Ok(());
             }
             state = self
@@ -1294,7 +1368,7 @@ impl TurnStreamQueue {
 
     fn request_cancel(self: &Arc<Self>) -> CancelGuard {
         if let Ok(mut state) = self.state.lock() {
-            state.cancel_requested = true;
+            state.cancels_in_flight += 1;
         }
         self.space.notify_all();
         CancelGuard {
@@ -1304,24 +1378,7 @@ impl TurnStreamQueue {
 
     fn clear_cancel(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.cancel_requested = false;
-        }
-        self.space.notify_all();
-    }
-
-    fn begin_steer(self: &Arc<Self>) -> SteerGuard {
-        if let Ok(mut state) = self.state.lock() {
-            state.steer_in_flight += 1;
-        }
-        self.space.notify_all();
-        SteerGuard {
-            queue: Arc::clone(self),
-        }
-    }
-
-    fn end_steer(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.steer_in_flight = state.steer_in_flight.saturating_sub(1);
+            state.cancels_in_flight = state.cancels_in_flight.saturating_sub(1);
         }
         self.space.notify_all();
     }
@@ -1366,21 +1423,10 @@ impl TurnStreamQueue {
             state.stopped = true;
             state.consumer_closed = true;
         }
+        self.entered.signal();
         self.space.notify_all();
         self.stop.notify_one();
         self.wake.notify_one();
-    }
-}
-
-/// RAII guard that clears a queued steer request when its control future
-/// finishes or is dropped mid-await.
-struct SteerGuard {
-    queue: Arc<TurnStreamQueue>,
-}
-
-impl Drop for SteerGuard {
-    fn drop(&mut self) {
-        self.queue.end_steer();
     }
 }
 
@@ -1442,6 +1488,10 @@ impl Drop for ProducerGuard {
     }
 }
 
+fn turn_stream_closed_refusal() -> Refused {
+    Refused::new(Refusal::Cancelled, "turn stream closed")
+}
+
 async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
     let mut guard = ProducerGuard {
         queue: Arc::clone(&queue),
@@ -1449,9 +1499,9 @@ async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
     };
     let outcome = run_producer(future, queue).await;
     guard.done = true;
-    if let Some(result) = outcome {
-        guard.queue.set_outcome(result);
-    }
+    guard
+        .queue
+        .set_outcome(outcome.unwrap_or_else(|| Err(turn_stream_closed_refusal())));
 }
 
 fn spawn_producer(
@@ -1566,7 +1616,6 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         if let Some(result) = poll_once(steer.as_mut()).await {
             return result.map_err(|error| error.with_default_stage(FailureStage::PromptDispatch));
         }
-        let _guard = self.queue.begin_steer();
         steer
             .await
             .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))
@@ -1588,6 +1637,8 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        validate_turn_request(&request)
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         self.inner.turn(request, sink).await.map_err(|error| {
             let stage = if error.prompt_dispatched {
                 FailureStage::Stream
@@ -1615,6 +1666,7 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
     }
 
     async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused> {
+        self.queue.stop();
         self.inner
             .close()
             .await
@@ -1783,6 +1835,9 @@ impl TurnStream {
                     Err(error) => Err(error),
                 };
             }
+            if self.queue.is_stopped() {
+                return Err(turn_stream_closed_refusal());
+            }
             self.queue.wake.notified().await;
         }
     }
@@ -1797,6 +1852,7 @@ impl TurnStream {
         while let Ok(Some(_)) = self.next_frame().await {}
         match self.queue.outcome() {
             Some(outcome) => outcome,
+            None if self.queue.is_stopped() => Err(turn_stream_closed_refusal()),
             None => Err(Refused::from(Refusal::Internal).with_stage(FailureStage::Stream)),
         }
     }
@@ -1812,18 +1868,7 @@ impl Drop for TurnStream {
 }
 
 fn clone_refusal(error: &Refused) -> Refused {
-    let mut cloned = Refused::new(error.code, error.message.clone())
-        .with_prompt_dispatched(error.prompt_dispatched);
-    if let Some(exit_code) = error.exit_code() {
-        cloned = cloned.with_exit_code(exit_code);
-    }
-    if let Some(protocol_code) = error.protocol_code() {
-        cloned = cloned.with_protocol_code(protocol_code);
-    }
-    if let Some(stage) = error.stage() {
-        cloned = cloned.with_stage(stage);
-    }
-    cloned
+    crate::refusal::clone_refused(error)
 }
 
 /// A concrete headless driver implementation.
@@ -1847,6 +1892,22 @@ pub enum DriverId {
     PiRpc,
 }
 
+impl DriverId {
+    /// Returns the stable snake_case literal for this driver id.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+            Self::OmpRpc => "omp_rpc",
+            Self::OmpStructuredShot => "omp_structured_shot",
+            Self::PiRpc => "pi_rpc",
+        }
+    }
+}
+
 /// Native SDK implementations supported by the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1858,6 +1919,18 @@ pub enum Sdk {
     Codex,
     /// DeepSeek Harness native SDK.
     Dsh,
+}
+
+impl Sdk {
+    /// Returns the stable snake_case literal for this native SDK.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+        }
+    }
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.
@@ -3265,6 +3338,10 @@ pub trait Driver: Send + Sync {
     }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
+    /// Implementations should sanitize any external harness data in the returned
+    /// catalog, for example by calling [`ModelCatalog::sanitized`]. The hub
+    /// sanitizes the final catalog at its boundary as defense in depth.
+    ///
     /// # Errors
     ///
     /// Returns `UNSUPPORTED` when the driver cannot read a catalog headlessly.
@@ -4396,5 +4473,70 @@ mod tests {
             .expect_err("oversized image must refuse");
         assert_eq!(refused.code, Refusal::InvalidInput);
         assert_eq!(refused.message, "image path exceeds the 32 MiB size limit");
+    }
+
+    #[test]
+    fn load_image_block_accepts_file_at_size_ceiling() {
+        let exact = tempfile::NamedTempFile::new().expect("exact image");
+        std::fs::write(exact.path(), b"\x89PNG\r\n\x1a\n").expect("write png magic");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(exact.path())
+            .expect("open exact image");
+        handle
+            .set_len(MAX_IMAGE_BYTES)
+            .expect("extend sparse image to ceiling");
+        drop(handle);
+        let (media_type, data) = load_image_block(exact.path().to_str().expect("utf8 path"))
+            .expect("file at the size ceiling must load");
+        assert_eq!(media_type, "image/png");
+        assert!(data.starts_with("iVBORw0KGgo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_image_block_rejects_char_device() {
+        let refused = load_image_block("/dev/null").expect_err("char device must be refused");
+        assert_eq!(refused.code, Refusal::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_image_block_rejects_dev_zero() {
+        let refused = load_image_block("/dev/zero").expect_err("infinite device must be refused");
+        assert_eq!(refused.code, Refusal::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_image_block_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create fifo");
+        assert!(status.success(), "mkfifo must succeed");
+        let path = fifo.to_str().expect("utf8 path").to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = load_image_block(&path);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("FIFO path must not block the image loader");
+        let refused = result.expect_err("FIFO must be refused");
+        assert_eq!(refused.code, Refusal::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn load_image_block_async_matches_sync_loader() {
+        let small = tempfile::NamedTempFile::new().expect("small image");
+        std::fs::write(small.path(), b"\x89PNG\r\n\x1a\n").expect("write small png");
+        let path = small.path().to_str().expect("utf8 path");
+        let sync = load_image_block(path).expect("sync load");
+        let async_result = load_image_block_async(path).await.expect("async load");
+        assert_eq!(async_result, sync);
     }
 }

@@ -6,12 +6,13 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FailureStage,
-    FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
-    PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit,
-    TurnOutcome, TurnRequest, VerifiedRuntime, same_transport,
+    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, ContentBlock, Driver, DriverId,
+    FailureStage, FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog,
+    ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProfileBinding, ProviderInfo,
+    PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
+    VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -2806,6 +2807,110 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
 }
 
+struct UnsanitizedCatalogDriver;
+
+#[async_trait::async_trait]
+impl Driver for UnsanitizedCatalogDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        acp_transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        source == CatalogSource::CodexModelList
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn list_models(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        Ok(ModelCatalog::readonly(
+            CatalogSource::CodexModelList,
+            vec![ProviderInfo::new(
+                "gateway".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "safe-model".to_owned(),
+                        Some("bad api value".to_owned()),
+                        Some("https://user:pass@gateway.example/v1".to_owned()),
+                    )
+                    .with_display_name(Some("/Users/alice/.config/app".to_owned()))
+                    .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()]),
+                ],
+            )],
+            "fixture",
+        ))
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn hub_list_models_sanitizes_custom_driver_catalog_at_boundary() {
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(UnsanitizedCatalogDriver)],
+        std::env::temp_dir(),
+    );
+    let runtime = issued_runtime(
+        &hub,
+        vec![binding(
+            "agentic",
+            &[SessionProfile::Agentic],
+            acp_transport(),
+        )],
+        Some(CatalogBinding::new(
+            "agentic".to_owned(),
+            CatalogSource::CodexModelList,
+        )),
+    );
+    let models = hub.list_models(&runtime).await.expect("sanitized catalog");
+    assert_eq!(models.harness_id, "fixture");
+    assert_eq!(models.providers.len(), 1);
+    let model = &models.providers[0].models[0];
+    assert_eq!(model.model_id, "safe-model");
+    assert!(model.api.is_none());
+    assert!(model.base_url.is_none());
+    assert!(model.display_name.is_none());
+    assert_eq!(model.capabilities, vec!["chat"]);
+    let encoded = serde_json::to_string(&models).expect("serialize sanitized catalog");
+    assert!(!encoded.contains("bad api value"));
+    assert!(!encoded.contains("user:pass"));
+    assert!(!encoded.contains("/Users/alice"));
+    assert!(!encoded.contains("api_key"));
+}
+
 #[tokio::test]
 async fn multi_binding_selection_fallback_and_auth_isolation() {
     let primary_transport = Transport::NativeSdk {
@@ -2948,6 +3053,8 @@ struct RunOnceTestDriver {
     supports_persist_session: bool,
     turn_error: Option<Refusal>,
     close_error: Option<Refusal>,
+    turn_pending: bool,
+    reclaim_proof: Option<ReclaimProof>,
     closed: Arc<AtomicUsize>,
     seen_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
@@ -2997,6 +3104,8 @@ impl Driver for RunOnceTestDriver {
         Ok(Box::new(RunOnceTestSession {
             turn_error: self.turn_error,
             close_error: self.close_error,
+            turn_pending: self.turn_pending,
+            reclaim_proof: self.reclaim_proof.clone(),
             closed: Arc::clone(&self.closed),
         }))
     }
@@ -3005,6 +3114,8 @@ impl Driver for RunOnceTestDriver {
 struct RunOnceTestSession {
     turn_error: Option<Refusal>,
     close_error: Option<Refusal>,
+    turn_pending: bool,
+    reclaim_proof: Option<ReclaimProof>,
     closed: Arc<AtomicUsize>,
 }
 
@@ -3027,6 +3138,9 @@ impl Session for RunOnceTestSession {
         _request: TurnRequest,
         _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        if self.turn_pending {
+            std::future::pending::<()>().await;
+        }
         if let Some(error) = self.turn_error {
             return Err(error.into());
         }
@@ -3045,16 +3159,18 @@ impl Session for RunOnceTestSession {
         if let Some(error) = self.close_error {
             return Err(error.into());
         }
-        Ok(ReclaimProof::new(
-            None,
-            ReclaimReason::Shutdown,
-            LeaderExit::Gone,
-            TreeExit::Gone,
-            AbortObservation::NotRequested,
-            Cleanup::Failed {
-                detail: "session did not run reclaim".to_owned(),
-            },
-        ))
+        Ok(self.reclaim_proof.clone().unwrap_or_else(|| {
+            ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            )
+        }))
     }
 }
 
@@ -3077,6 +3193,8 @@ async fn open_session_persist_session_requires_driver_support() {
             supports_persist_session: false,
             turn_error: None,
             close_error: None,
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::new(AtomicUsize::new(0)),
             seen_cwd: Arc::new(Mutex::new(None)),
         })],
@@ -3101,6 +3219,8 @@ async fn open_session_persist_session_requires_driver_support() {
             supports_persist_session: true,
             turn_error: None,
             close_error: None,
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::new(AtomicUsize::new(0)),
             seen_cwd: Arc::new(Mutex::new(None)),
         })],
@@ -3156,6 +3276,8 @@ fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
             supports_persist_session: false,
             turn_error: None,
             close_error: None,
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::new(AtomicUsize::new(0)),
             seen_cwd: Arc::new(Mutex::new(None)),
         })],
@@ -3229,6 +3351,8 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
             supports_persist_session: false,
             turn_error: None,
             close_error: None,
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::clone(&closed),
             seen_cwd: Arc::clone(&seen_cwd),
         })],
@@ -3261,6 +3385,8 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
             supports_persist_session: false,
             turn_error: Some(Refusal::ProtocolError),
             close_error: Some(Refusal::DescendantsAlive),
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::clone(&closed),
             seen_cwd: Arc::new(Mutex::new(None)),
         })],
@@ -3295,6 +3421,8 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
             supports_persist_session: false,
             turn_error: None,
             close_error: Some(Refusal::DescendantsAlive),
+            turn_pending: false,
+            reclaim_proof: None,
             closed: Arc::clone(&closed),
             seen_cwd: Arc::new(Mutex::new(None)),
         })],
@@ -3360,6 +3488,9 @@ fn register_driver_front_overrides_the_builtin_driver() {
 struct ClosingSession {
     id: SessionHandle,
     closed: Arc<AtomicUsize>,
+    close_started: Arc<AtomicUsize>,
+    close_delay: Duration,
+    fail_closes: Arc<AtomicUsize>,
     proof: ReclaimProof,
 }
 
@@ -3397,6 +3528,19 @@ impl Session for ClosingSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
+        self.close_started.fetch_add(1, Ordering::SeqCst);
+        if !self.close_delay.is_zero() {
+            tokio::time::sleep(self.close_delay).await;
+        }
+        let remaining = self.fail_closes.load(Ordering::SeqCst);
+        if remaining > 0
+            && self
+                .fail_closes
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return Err(Refusal::ReclaimUnverified.into());
+        }
         self.closed.fetch_add(1, Ordering::SeqCst);
         Ok(self.proof.clone())
     }
@@ -3405,6 +3549,9 @@ impl Session for ClosingSession {
 struct ClosingDriver {
     transport: Transport,
     closed: Arc<AtomicUsize>,
+    close_started: Arc<AtomicUsize>,
+    close_delay: Duration,
+    fail_closes: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -3443,6 +3590,9 @@ impl Driver for ClosingDriver {
         Ok(Box::new(ClosingSession {
             id: SessionHandle::mint(),
             closed: Arc::clone(&self.closed),
+            close_started: Arc::clone(&self.close_started),
+            close_delay: self.close_delay,
+            fail_closes: Arc::clone(&self.fail_closes),
             proof: ReclaimProof::new(
                 Some(4242),
                 ReclaimReason::Shutdown,
@@ -3468,6 +3618,9 @@ async fn close_all_closes_tracked_sessions_and_aggregates_reclaim_proofs() {
         vec![Arc::new(ClosingDriver {
             transport: transport.clone(),
             closed: Arc::clone(&closed),
+            close_started: Arc::new(AtomicUsize::new(0)),
+            close_delay: Duration::ZERO,
+            fail_closes: Arc::new(AtomicUsize::new(0)),
         })],
         std::env::temp_dir(),
     );
@@ -3512,4 +3665,290 @@ async fn close_all_closes_tracked_sessions_and_aggregates_reclaim_proofs() {
         "explicitly closed sessions must not be closed twice"
     );
     assert_eq!(after_explicit.cleanup, Cleanup::NotNeeded);
+}
+
+fn closing_hub(
+    close_delay: Duration,
+    fail_closes: usize,
+) -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let transport = Transport::NativeSdk {
+        sdk: Sdk::Claude,
+        args: Vec::new(),
+    };
+    let closed = Arc::new(AtomicUsize::new(0));
+    let close_started = Arc::new(AtomicUsize::new(0));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(ClosingDriver {
+            transport: transport.clone(),
+            closed: Arc::clone(&closed),
+            close_started: Arc::clone(&close_started),
+            close_delay,
+            fail_closes: Arc::new(AtomicUsize::new(fail_closes)),
+        })],
+        std::env::temp_dir(),
+    );
+    let handle = issued_handle(&hub, transport);
+    (hub, handle, closed, close_started)
+}
+
+async fn open_tracked_sessions(
+    hub: &AgentsHub,
+    handle: &RuntimeHandle,
+    count: usize,
+) -> Vec<Box<dyn Session>> {
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        sessions.push(
+            hub.open_session(handle, SessionOptions::new(hub.cwd()))
+                .await
+                .expect("open tracked session"),
+        );
+    }
+    sessions
+}
+
+#[tokio::test]
+async fn close_all_closes_sessions_in_parallel() {
+    let (hub, handle, closed, _) = closing_hub(Duration::from_millis(300), 0);
+    let sessions = open_tracked_sessions(&hub, &handle, 3).await;
+    let proof = tokio::time::timeout(Duration::from_millis(600), hub.close_all())
+        .await
+        .expect("close_all must close sessions in parallel")
+        .expect("close all");
+    assert_eq!(closed.load(Ordering::SeqCst), 3);
+    assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn close_all_cancellation_keeps_sessions_tracked_for_retry() {
+    let (hub, handle, closed, _) = closing_hub(Duration::from_millis(250), 0);
+    let sessions = open_tracked_sessions(&hub, &handle, 2).await;
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), hub.close_all()).await;
+    assert!(timed_out.is_err(), "close must still be pending");
+    let proof = hub.close_all().await.expect("retry close all");
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn close_all_concurrent_calls_wait_for_sessions_to_close() {
+    let (hub, handle, closed, started) = closing_hub(Duration::from_millis(250), 0);
+    let sessions = open_tracked_sessions(&hub, &handle, 2).await;
+    let first_hub = hub.clone();
+    let first = tokio::spawn(async move { first_hub.close_all().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("close started");
+    hub.close_all().await.expect("second close all");
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        2,
+        "a concurrent close_all must not report before sessions close"
+    );
+    let proof = first.await.expect("first task").expect("first close_all");
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn close_all_keeps_failed_session_tracked_for_retry() {
+    let (hub, handle, closed, _) = closing_hub(Duration::ZERO, 1);
+    let sessions = open_tracked_sessions(&hub, &handle, 2).await;
+    let error = hub.close_all().await.expect_err("one session fails close");
+    assert_eq!(error.code, Refusal::ReclaimUnverified);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    let proof = hub
+        .close_all()
+        .await
+        .expect("retry closes remaining session");
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn run_once_cancellation_still_closes_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = Transport::Rpc {
+        protocol: "run-once-cancel".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport.clone(),
+    )];
+    let closed = Arc::new(AtomicUsize::new(0));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport,
+            supports_provider: false,
+            supports_persist_session: false,
+            turn_error: None,
+            close_error: None,
+            turn_pending: true,
+            reclaim_proof: None,
+            closed: Arc::clone(&closed),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let runtime = issued_runtime(&hub, bindings, None);
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(50),
+        hub.run_once(
+            &runtime,
+            SessionOptions::default(),
+            TurnRequest::Agentic {
+                prompt: "pending".to_owned(),
+            },
+            &mut NoopSink,
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err(), "turn must remain pending");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while closed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        1,
+        "cancelled run_once must still close the session"
+    );
+}
+
+#[tokio::test]
+async fn run_once_rejects_alive_and_unverified_reclaim_proofs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = Transport::Rpc {
+        protocol: "run-once-proof".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport.clone(),
+    )];
+    let cases = [
+        (
+            ReclaimProof::new(
+                Some(99),
+                ReclaimReason::Shutdown,
+                LeaderExit::Exited,
+                TreeExit::Alive { survivors: vec![] },
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ),
+            Refusal::DescendantsAlive,
+        ),
+        (
+            ReclaimProof::new(
+                Some(99),
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Unverified,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ),
+            Refusal::ReclaimUnverified,
+        ),
+    ];
+    for (proof, expected) in cases {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(RunOnceTestDriver {
+                transport: transport.clone(),
+                supports_provider: false,
+                supports_persist_session: false,
+                turn_error: None,
+                close_error: None,
+                turn_pending: false,
+                reclaim_proof: Some(proof),
+                closed: Arc::new(AtomicUsize::new(0)),
+                seen_cwd: Arc::new(Mutex::new(None)),
+            })],
+            dir.path(),
+        );
+        let runtime = issued_runtime(&hub, bindings.clone(), None);
+        let error = hub
+            .run_once(
+                &runtime,
+                SessionOptions::default(),
+                TurnRequest::Agentic {
+                    prompt: "proof".to_owned(),
+                },
+                &mut NoopSink,
+            )
+            .await
+            .expect_err("unreclaimed proof must be refused");
+        assert_eq!(error.code, expected);
+        assert_eq!(error.stage(), Some(FailureStage::Reclaim));
+    }
+}
+
+#[tokio::test]
+async fn run_once_rejects_oversized_multimodal_attachment_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transport = Transport::Rpc {
+        protocol: "run-once-attachments".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport.clone(),
+    )];
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport,
+            supports_provider: false,
+            supports_persist_session: false,
+            turn_error: None,
+            close_error: None,
+            turn_pending: false,
+            reclaim_proof: None,
+            closed: Arc::new(AtomicUsize::new(0)),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let runtime = issued_runtime(&hub, bindings, None);
+    let content = (0..33)
+        .map(|_| ContentBlock::image_path("shot.png"))
+        .collect();
+    let error = hub
+        .run_once(
+            &runtime,
+            SessionOptions::default(),
+            TurnRequest::Multimodal { content },
+            &mut NoopSink,
+        )
+        .await
+        .expect_err("oversized attachment count must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
 }
