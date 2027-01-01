@@ -67,8 +67,9 @@ const MAX_PEM_END_CHARS: usize = 64;
 const MAX_TOOL_STREAMS: usize = 64;
 
 /// Protocol fields whose keys and values are never rewritten by redaction.
-const PROTECTED_PROTOCOL_KEYS: [&str; 19] = [
+const PROTECTED_PROTOCOL_KEYS: [&str; 20] = [
     "sessionId",
+    "runtime",
     "handle",
     "kind",
     "type",
@@ -1875,6 +1876,7 @@ mod tests {
             "id": 1,
             "result": {
                 "sessionId": "sess-1",
+                "runtime": "rt-1",
                 "handle": "rt-1",
                 "profile": "agentic",
                 "permission": "deny-all",
@@ -1885,6 +1887,7 @@ mod tests {
         assert_eq!(message["jsonrpc"], "2.0");
         assert_eq!(message["id"], 1);
         assert_eq!(message["result"]["sessionId"], "sess-1");
+        assert_eq!(message["result"]["runtime"], "rt-1");
         assert_eq!(message["result"]["handle"], "rt-1");
         assert_eq!(message["result"]["profile"], "agentic");
         assert_eq!(message["result"]["permission"], "deny-all");

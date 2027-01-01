@@ -1564,6 +1564,7 @@ fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
     let open = serve.call("session/open", json!({"runtime": runtime}));
     assert_eq!(open["jsonrpc"], "2.0", "{open}");
     assert_eq!(open["result"]["sessionId"], "sess-1", "{open}");
+    assert_eq!(open["result"]["runtime"], runtime, "{open}");
 
     let missing = serve.call(
         "hub/inspectProfile",
