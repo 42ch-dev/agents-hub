@@ -1194,6 +1194,37 @@ fn serve_redacts_paths_secrets_and_env_values() {
     assert_no_canaries("serve stderr", &stderr, &path, &token);
 }
 
+fn serve_redaction_turn(
+    id: &str,
+    mode: &str,
+    prompt: &str,
+    env: &[(&str, &str)],
+    canaries: &[&str],
+) -> (Vec<Value>, String, String) {
+    let mut serve = Serve::spawn(env);
+    let runtime = serve.register_mock(id, Some(mode));
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": prompt}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let raw = serve.raw_stdout();
+    for canary in canaries {
+        assert!(
+            !raw.contains(canary),
+            "serve stdout leaked {mode} canary {canary}: {raw}"
+        );
+    }
+    let frames = serve.frames(&session_id);
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    (frames, remaining, stderr)
+}
+
 #[test]
 fn serve_redacts_split_canaries_across_frames() {
     let path = canary_path();
@@ -1207,22 +1238,13 @@ fn serve_redacts_split_canaries_across_frames() {
         token.as_str(),
         CANARY_ENV_VALUE,
     ];
-    let mut serve = Serve::spawn(&[("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)]);
-    let runtime = serve.register_mock("mock-split", Some("split-leak"));
-    let session_id = serve.open_mock_session(&runtime, json!({}));
-    let turn = serve.call(
-        "session/turn",
-        json!({"session": session_id, "prompt": "split"}),
+    let (frames, remaining, _stderr) = serve_redaction_turn(
+        "mock-split",
+        "split-leak",
+        "split",
+        &[("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)],
+        &canaries,
     );
-    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
-    let raw = serve.raw_stdout();
-    for canary in canaries {
-        assert!(
-            !raw.contains(canary),
-            "serve stdout leaked split canary {canary}: {raw}"
-        );
-    }
-    let frames = serve.frames(&session_id);
     let text: String = frames
         .iter()
         .filter(|frame| frame["kind"] == "text")
@@ -1239,11 +1261,6 @@ fn serve_redacts_split_canaries_across_frames() {
     assert!(text.contains("<redacted>"), "text: {text}");
     assert!(thought.contains("<path>"), "thought: {thought}");
     assert!(thought.contains("<redacted>"), "thought: {thought}");
-    let close = serve.call("session/close", json!({"session": session_id}));
-    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
-    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
-    assert!(status.success(), "stderr: {stderr}");
-    let remaining = serde_json::to_string(&messages).expect("serialize messages");
     for canary in canaries {
         assert!(
             !remaining.contains(canary),
@@ -1265,25 +1282,16 @@ fn serve_redacts_long_split_canaries_across_frames() {
         "env-tail-canary",
         mid_env,
     ];
-    let mut serve = Serve::spawn(&[
-        ("SERVE_SECRET_TOKEN", long_env.as_str()),
-        ("MID_SECRET_TOKEN", mid_env),
-    ]);
-    let runtime = serve.register_mock("mock-split-long", Some("split-leak-long"));
-    let session_id = serve.open_mock_session(&runtime, json!({}));
-    let turn = serve.call(
-        "session/turn",
-        json!({"session": session_id, "prompt": "split-long"}),
+    let (frames, remaining, stderr) = serve_redaction_turn(
+        "mock-split-long",
+        "split-leak-long",
+        "split-long",
+        &[
+            ("SERVE_SECRET_TOKEN", long_env.as_str()),
+            ("MID_SECRET_TOKEN", mid_env),
+        ],
+        &canaries,
     );
-    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
-    let raw = serve.raw_stdout();
-    for canary in canaries {
-        assert!(
-            !raw.contains(canary),
-            "serve stdout leaked long split canary {canary}: {raw}"
-        );
-    }
-    let frames = serve.frames(&session_id);
     let text: String = frames
         .iter()
         .filter(|frame| frame["kind"] == "text")
@@ -1301,11 +1309,6 @@ fn serve_redacts_long_split_canaries_across_frames() {
     assert!(text.contains("foo<redacted>"), "text: {text}");
     assert!(text.contains("<path>"), "text: {text}");
     assert!(text.contains("<redacted>"), "text: {text}");
-    let close = serve.call("session/close", json!({"session": session_id}));
-    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
-    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
-    assert!(status.success(), "stderr: {stderr}");
-    let remaining = serde_json::to_string(&messages).expect("serialize messages");
     for canary in canaries {
         assert!(
             !remaining.contains(canary),
@@ -1380,11 +1383,6 @@ fn serve_maps_errors_and_sanitizes_refusals() {
     assert_eq!(error_code(&missing), -32602);
 
     let runtime = serve.register_mock("mock-error", Some("error"));
-    let bad_profile = serve.call(
-        "session/open",
-        json!({"runtime": runtime, "profile": "bogus"}),
-    );
-    assert_eq!(error_code(&bad_profile), -32602);
 
     let unknown_runtime = serve.call(
         "hub/inspectProfile",

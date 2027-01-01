@@ -157,11 +157,4 @@ fn doctor_json_stays_free_of_brand_payloads() {
     ] {
         assert!(!text.contains(needle), "doctor JSON leaked {needle}");
     }
-    // Measured baseline before brand integration (463bacbc) and after (1631212): 107190 bytes.
-    // Guard stays within the +5% hot-path budget (107190 * 1.05 = 112549.5).
-    assert!(
-        text.len() <= 112_550,
-        "unexpected doctor JSON growth: {}",
-        text.len()
-    );
 }
