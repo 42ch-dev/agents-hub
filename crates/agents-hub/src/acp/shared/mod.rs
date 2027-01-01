@@ -743,14 +743,52 @@ fn refine_process_exit_refusal(
     refusal
 }
 
-fn acp_content_blocks(
+fn file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !normalized.starts_with('/') {
+        uri.push('/');
+    }
+    for byte in normalized.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if keep {
+            uri.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+async fn acp_content_blocks(
     content: Vec<crate::ContentBlock>,
     prompt: &PromptCapabilities,
 ) -> Result<Vec<ContentBlock>, Refused> {
-    content
-        .into_iter()
-        .map(|block| match block {
-            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextContent::new(text))),
+    let mut blocks = Vec::with_capacity(content.len());
+    for block in content {
+        let mapped = match block {
+            crate::ContentBlock::Text { text } => ContentBlock::Text(TextContent::new(text)),
             crate::ContentBlock::ImageBase64 { media_type, data } => {
                 if !prompt.image {
                     return Err(refused(
@@ -758,7 +796,7 @@ fn acp_content_blocks(
                         "ACP agent does not advertise image prompts",
                     ));
                 }
-                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+                ContentBlock::Image(ImageContent::new(data, media_type))
             }
             crate::ContentBlock::ImagePath { path } => {
                 if !prompt.image {
@@ -767,8 +805,8 @@ fn acp_content_blocks(
                         "ACP agent does not advertise image prompts",
                     ));
                 }
-                let (media_type, data) = crate::contracts::load_image_block(&path)?;
-                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+                let (media_type, data) = crate::contracts::load_image_block_async(&path).await?;
+                ContentBlock::Image(ImageContent::new(data, media_type))
             }
             crate::ContentBlock::FileRef { path, mime_type } => {
                 let name = Path::new(&path)
@@ -776,15 +814,17 @@ fn acp_content_blocks(
                     .and_then(|name| name.to_str())
                     .unwrap_or("file")
                     .to_owned();
-                let link = ResourceLink::new(name, format!("file://{path}"));
+                let link = ResourceLink::new(name, file_uri(&path));
                 let link = match mime_type {
                     Some(mime_type) => link.mime_type(Some(mime_type)),
                     None => link,
                 };
-                Ok(ContentBlock::ResourceLink(link))
+                ContentBlock::ResourceLink(link)
             }
-        })
-        .collect()
+        };
+        blocks.push(mapped);
+    }
+    Ok(blocks)
 }
 
 fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
@@ -1093,23 +1133,54 @@ async fn route_notification(notification: SessionNotification, shared: &SessionS
     let Some(frame) = map_notification(&notification, shared) else {
         return;
     };
+    let pending = {
+        let _enqueue = shared.enqueue.lock().await;
+        let turn = shared
+            .turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|(id, tx)| (*id, tx.clone()));
+        let Some((turn_id, tx)) = turn else {
+            if shared.replaying.load(Ordering::SeqCst) {
+                let mut replay = shared
+                    .replay
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if replay.len() < REPLAY_FRAME_LIMIT {
+                    replay.push(frame);
+                }
+            }
+            return;
+        };
+        let full = match tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(TurnEvent::Frame(frame));
+                return;
+            }
+            Err(mpsc::error::TrySendError::Full(())) => true,
+            Err(mpsc::error::TrySendError::Closed(())) => false,
+        };
+        if !full {
+            return;
+        }
+        (turn_id, tx)
+    };
+    let (turn_id, tx) = pending;
+    // Backpressure wait stays outside the enqueue lock; finish_turn can clear
+    // the turn slot while we wait, so re-check turn activity before sending.
+    let Ok(permit) = tx.reserve().await else {
+        return;
+    };
     let _enqueue = shared.enqueue.lock().await;
-    let tx = shared
+    let same_turn = shared
         .turn
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
-        .map(|(_, tx)| tx.clone());
-    if let Some(tx) = tx {
-        let _ = tx.send(TurnEvent::Frame(frame)).await;
-    } else if shared.replaying.load(Ordering::SeqCst) {
-        let mut replay = shared
-            .replay
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if replay.len() < REPLAY_FRAME_LIMIT {
-            replay.push(frame);
-        }
+        .is_some_and(|(id, active_tx)| *id == turn_id && active_tx.same_channel(&tx));
+    if same_turn {
+        permit.send(TurnEvent::Frame(frame));
     }
 }
 
@@ -2279,6 +2350,7 @@ impl Session for AcpSession {
             }
         };
         let blocks = acp_content_blocks(content, &self.prompt_capabilities)
+            .await
             .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
@@ -3332,6 +3404,22 @@ mod tests {
         assert!(rx.try_recv().is_err(), "frame must not follow Done");
         assert!(shared.turn.lock().expect("turn slot lock").is_none());
         assert!(!*shared.active.borrow());
+    }
+
+    #[test]
+    fn file_uri_encodes_paths_as_rfc8089_urls() {
+        assert_eq!(
+            file_uri("/tmp/notes file 笔记.txt"),
+            "file:///tmp/notes%20file%20%E7%AC%94%E8%AE%B0.txt"
+        );
+        assert_eq!(
+            file_uri("C:/Users/a b/x%?#.txt"),
+            "file:///C:/Users/a%20b/x%25%3F%23.txt"
+        );
+        assert_eq!(
+            file_uri("C:\\Users\\a b\\x.txt"),
+            "file:///C:/Users/a%20b/x.txt"
+        );
     }
 
     #[tokio::test]

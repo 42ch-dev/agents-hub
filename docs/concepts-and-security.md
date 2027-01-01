@@ -385,8 +385,10 @@ Frames are payload-faithful and not semantically redacted by the boundary. Befor
 
 Driver child processes run in supervised process groups on Unix and in a Win32
 Job Object on Windows. `cancel()` is cooperative, and a turn timeout or session
-close runs a bounded termination ladder with `SIGKILL` escalation when needed;
-on Windows the job is terminated (`TerminateJobObject`) and the reclaim proof
+close runs a bounded termination ladder with `SIGKILL` escalation when needed.
+Cancelling an idle session or cancelling the same turn twice returns
+`INVALID_INPUT` consistently across all drivers, including ACP. On Windows the
+job is terminated (`TerminateJobObject`) and the reclaim proof
 reports real observations from the job's PID list. On Unix, reclaim is
 process-group scoped: a descendant that calls `setsid()` leaves the supervised
 process group and is not observed or signalled by the group-scoped ladder.

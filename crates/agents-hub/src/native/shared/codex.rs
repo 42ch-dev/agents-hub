@@ -526,6 +526,7 @@ impl Driver for CodexDriver {
             client: AsyncMutex::new(Some(connected.client)),
             client_release_requested: AtomicBool::new(false),
             thread_id: connected.thread_id,
+            thread_provider: StdMutex::new(connected.thread_provider),
             tree: AsyncMutex::new(Some(connected.tree)),
             mode: connected.mode,
             approval_handler: options.approval_handler,
@@ -558,6 +559,7 @@ impl Driver for CodexDriver {
 pub struct Connected {
     client: AsyncClient,
     thread_id: String,
+    thread_provider: String,
     tree: TreeGuard,
     mode: PermissionMode,
 }
@@ -736,7 +738,7 @@ pub(crate) async fn spawn_connected(
 
         // A timed-out start or resume may already have created/loaded a thread, so
         // never retry either call.
-        let thread_id = if let Some(token) = resume {
+        let (thread_id, thread_provider) = if let Some(token) = resume {
             let resumed = tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
                 client.thread_resume(&ThreadResumeParams {
@@ -758,14 +760,16 @@ pub(crate) async fn spawn_connected(
             .await
             .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
             .map_err(|error| thread_error("thread/resume", error))?;
-            checked_thread(
+            let thread_provider = resumed.model_provider.clone();
+            let thread_id = checked_thread(
                 "thread/resume",
                 resumed.thread.id,
                 &resumed.model,
                 &resumed.model_provider,
                 effective_model,
                 Some(token),
-            )?
+            )?;
+            (thread_id, thread_provider)
         } else {
             let started = tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -787,23 +791,26 @@ pub(crate) async fn spawn_connected(
             .await
             .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
             .map_err(|error| thread_error("thread/start", error))?;
-            checked_thread(
+            let thread_provider = started.model_provider.clone();
+            let thread_id = checked_thread(
                 "thread/start",
                 started.thread.id,
                 &started.model,
                 &started.model_provider,
                 effective_model,
                 None,
-            )?
+            )?;
+            (thread_id, thread_provider)
         };
 
-        Ok::<_, Refused>(thread_id)
+        Ok::<_, Refused>((thread_id, thread_provider))
     })
     .await;
     match result {
-        Ok(Ok(thread_id)) => Ok(Connected {
+        Ok(Ok((thread_id, thread_provider))) => Ok(Connected {
             client,
             thread_id,
+            thread_provider,
             tree,
             mode,
         }),
@@ -1115,6 +1122,7 @@ pub struct CodexSession {
     client: AsyncMutex<Option<AsyncClient>>,
     client_release_requested: AtomicBool,
     thread_id: String,
+    thread_provider: StdMutex<String>,
     mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     profile: SessionProfile,
@@ -1357,6 +1365,18 @@ impl Session for CodexSession {
         }
         crate::contracts::validate_model_switch(&selection)
             .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
+        if self.profile == SessionProfile::Agentic
+            && let Some(provider) = selection.provider.as_deref()
+        {
+            let current = lock_std(&self.thread_provider).clone();
+            if provider != current {
+                return Err(Refused::new(
+                    Refusal::Unsupported,
+                    "codex cannot switch model provider for an existing agentic thread",
+                )
+                .with_stage(FailureStage::Catalog));
+            }
+        }
         let _turning = match self.turning.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -1481,14 +1501,17 @@ impl Session for CodexSession {
                         .map_err(|error| {
                             sdk_error(error).with_default_stage(FailureStage::SessionNew)
                         })?;
-                    checked_thread(
+                    let provider = started.model_provider.clone();
+                    let thread_id = checked_thread(
                         "thread/start",
                         started.thread.id,
                         &started.model,
                         &started.model_provider,
                         model_selection.as_ref(),
                         None,
-                    )?
+                    )?;
+                    *lock_std(&self.thread_provider) = provider;
+                    thread_id
                 } else {
                     self.thread_id.clone()
                 };
@@ -3631,6 +3654,7 @@ mod tests {
         CodexSession {
             client: AsyncMutex::new(None),
             thread_id: "thread-fixture".to_owned(),
+            thread_provider: StdMutex::new("fixture".to_owned()),
             tree: AsyncMutex::new(tree),
             mode: PermissionMode::DenyAll,
             approval_handler: None,

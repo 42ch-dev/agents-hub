@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::driver_io::{AbortOnDrop, StderrTail, drain_stderr_tail};
+use crate::native::drivers::is_auth_failure_text;
 use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimCoordinator,
@@ -27,7 +29,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -79,14 +81,6 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("unknown model", "unknown_model"),
     ("invalid model", "invalid_model"),
     ("no models available", "no_models_available"),
-    ("no api key", "auth_error"),
-    ("invalid api key", "auth_error"),
-    ("missing api key", "auth_error"),
-    ("not logged in", "auth_error"),
-    ("login required", "auth_error"),
-    ("unauthorized", "auth_error"),
-    ("authentication required", "auth_error"),
-    ("authentication failed", "auth_error"),
     ("forbidden", "forbidden"),
     ("403", "forbidden"),
     ("insufficient_quota", "quota_exceeded"),
@@ -296,35 +290,13 @@ impl Drop for TurnGuard {
     }
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: u64,
-    tail: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
-        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
-            self.tail.clear();
-            self.tail
-                .extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
-            return;
-        }
-        let overflow = self.tail.len() + chunk.len();
-        if overflow > MAX_STDERR_TAIL_BYTES {
-            self.tail.drain(..overflow - MAX_STDERR_TAIL_BYTES);
-        }
-        self.tail.extend_from_slice(chunk);
+fn stderr_summary(tail: &StderrTail) -> Option<String> {
+    if tail.total_bytes() == 0 {
+        return None;
     }
-
-    fn summary(&self) -> Option<String> {
-        if self.bytes == 0 {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(&self.tail);
-        sanitize_stderr_summary(&raw)
-    }
+    let bytes = tail.snapshot();
+    let raw = String::from_utf8_lossy(&bytes);
+    sanitize_stderr_summary(&raw)
 }
 
 fn matches_stderr_needle(lower: &str, needle: &str) -> bool {
@@ -339,6 +311,9 @@ fn matches_stderr_needle(lower: &str, needle: &str) -> bool {
 
 /// Maps raw stderr text to a bounded safe ASCII diagnostic class without echoing host content.
 fn sanitize_stderr_summary(raw: &str) -> Option<String> {
+    if is_auth_failure_text(raw) {
+        return Some("auth_error".to_owned());
+    }
     let lower = raw.to_ascii_lowercase();
     STDERR_DIAGNOSTIC_CLASSES
         .iter()
@@ -356,8 +331,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
     ) {
         return error;
     }
-    if stderr.bytes > 0 {
-        let summary = stderr.summary();
+    if stderr.total_bytes() > 0 {
+        let summary = stderr_summary(stderr);
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
@@ -387,47 +362,13 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         error.message = match summary {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
-                error.message, stderr.bytes
+                error.message,
+                stderr.total_bytes()
             ),
-            None => format!("{} (stderr: {} bytes)", error.message, stderr.bytes),
+            None => format!("{} (stderr: {} bytes)", error.message, stderr.total_bytes()),
         };
     }
     error
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
-    let mut buffer = [0_u8; MAX_STDERR_TAIL_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
-}
-
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
 }
 
 async fn finish_stderr(task: Option<tokio::task::JoinHandle<()>>) {
@@ -802,8 +743,8 @@ impl Driver for OmpStructuredShotDriver {
         args.push(OsString::from("--version"));
         let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
         let (mut tree, stdio) = spawned.into_parts();
-        let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+        let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             stderr,
             Arc::clone(&stderr_state),
         )));
@@ -925,6 +866,8 @@ impl Driver for OmpStructuredShotDriver {
             capabilities: support_levels()
                 .narrowed(&declared_capabilities())
                 .to_capabilities(),
+            runtime: runtime.clone(),
+            registry: registry.clone(),
             program: verified.canonical.clone(),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: binding.transport.args().to_vec(),
@@ -1005,6 +948,8 @@ struct ExecuteBarrier {
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
     capabilities: Capabilities,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
     program: PathBuf,
     args: Vec<String>,
     extra_args: Vec<String>,
@@ -1201,12 +1146,15 @@ impl OmpStructuredShotSession {
                     Refused::from(Refusal::Cancelled).with_stage(FailureStage::PromptDispatch)
                 );
             }
+            self.registry
+                .revalidate(&self.runtime)
+                .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
             self.reclaim.reset();
             let (spawned, stderr) =
                 spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
             let (tree, stdio) = spawned.into_parts();
-            let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+            let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
                 stderr,
                 Arc::clone(&stderr_state),
             )));
@@ -1662,12 +1610,36 @@ exec sleep 60
     }
 
     fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
+        let program = root.join("omp");
+        let registry = RuntimeRegistry::new();
+        let verification_path = if program.is_file() {
+            program.clone()
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        let verified = VerifiedRuntime::verify(
+            "omp-headless".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::Rpc {
+                    protocol: "omp-headless".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &verification_path,
+        )
+        .expect("verify fixture omp");
+        let runtime = registry.issue(verified);
         OmpStructuredShotSession {
             handle: SessionHandle::mint(),
             capabilities: support_levels()
                 .narrowed(&declared_capabilities())
                 .to_capabilities(),
-            program: root.join("omp"),
+            runtime,
+            registry,
+            program,
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: Vec::new(),
             cwd: root.to_path_buf(),
@@ -2420,11 +2392,11 @@ exec sleep 60
 
         let mut tail = StderrTail::default();
         tail.push(&vec![b'x'; MAX_STDERR_TAIL_BYTES + 128]);
-        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
-        assert_eq!(tail.bytes, (MAX_STDERR_TAIL_BYTES + 128) as u64);
+        assert_eq!(tail.snapshot().len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(tail.total_bytes(), (MAX_STDERR_TAIL_BYTES + 128) as u64);
         tail.push(b"rate limit exceeded");
-        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
-        assert_eq!(tail.summary().as_deref(), Some("rate_limited"));
+        assert_eq!(tail.snapshot().len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(stderr_summary(&tail).as_deref(), Some("rate_limited"));
     }
 
     #[test]

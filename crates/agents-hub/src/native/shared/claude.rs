@@ -849,6 +849,8 @@ impl Driver for ClaudeDriver {
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
             profile: options.profile,
+            runtime: runtime.clone(),
+            registry: registry.clone(),
             permission_mode: options.permission_mode,
             approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
@@ -866,6 +868,7 @@ impl Driver for ClaudeDriver {
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -1121,6 +1124,15 @@ fn process_output(
                     usage: state.usage,
                 }))
             } else if matches!(result.subtype, ResultSubtype::ErrorMaxTurns) {
+                if state.is_structured_shot && result.structured_output.is_none() {
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "claude structured output missing after max turns".to_owned(),
+                        source: None,
+                        prompt_dispatched: false,
+                    }
+                    .with_stage(FailureStage::Stream));
+                }
                 Ok(ProcessAction::Done(TurnOutcome {
                     stop: StopReason::MaxTurns,
                     usage: state.usage,
@@ -1464,6 +1476,8 @@ pub struct ClaudeSession {
     client: AsyncMutex<Option<AsyncClient>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
     permission_mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
@@ -1481,6 +1495,7 @@ pub struct ClaudeSession {
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refused>>>,
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
+    cancel_done: Notify,
     close_notify: Arc<Notify>,
     reclaim: Arc<ReclaimCoordinator>,
     #[cfg(all(test, unix))]
@@ -1534,51 +1549,66 @@ impl ClaudeSession {
                 Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
             );
         };
-        let closed = {
-            self.prompt_dispatched.store(true, Ordering::Release);
-            let close_wait = async {
-                loop {
-                    self.close_notify.notified().await;
-                    if self.closed.load(Ordering::Acquire) {
-                        break;
-                    }
+        let closed = match prompt {
+            ClaudePrompt::Text(prompt) => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
                 }
-            };
-            match prompt {
-                ClaudePrompt::Text(prompt) => {
-                    let query = client.query_stream(&prompt);
-                    tokio::pin!(query);
-                    tokio::select! {
-                        biased;
-                        () = close_wait => true,
-                        result = &mut query => {
-                            result
-                                .map_err(|error| {
-                                    sdk_error(error)
-                                        .with_stage(FailureStage::PromptDispatch)
-                                        .with_prompt_dispatched(true)
-                                })?;
-                            false
+                self.prompt_dispatched.store(true, Ordering::Release);
+                let close_wait = async {
+                    loop {
+                        self.close_notify.notified().await;
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
                         }
                     }
+                };
+                let query = client.query_stream(&prompt);
+                tokio::pin!(query);
+                tokio::select! {
+                    biased;
+                    () = close_wait => true,
+                    result = &mut query => {
+                        result
+                            .map_err(|error| {
+                                sdk_error(error)
+                                    .with_stage(FailureStage::PromptDispatch)
+                                    .with_prompt_dispatched(true)
+                            })?;
+                        false
+                    }
                 }
-                ClaudePrompt::Blocks(blocks) => {
-                    let send = async {
-                        let input = claude_input(blocks)?;
-                        client.send(&input).await.map_err(|error| {
-                            sdk_error(error)
-                                .with_stage(FailureStage::PromptDispatch)
-                                .with_prompt_dispatched(true)
-                        })
-                    };
-                    tokio::pin!(send);
-                    tokio::select! {
-                        biased;
-                        () = close_wait => true,
-                        result = &mut send => {
-                            result?;
-                            false
+            }
+            ClaudePrompt::Blocks(blocks) => {
+                let input = claude_input(blocks)?;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                self.prompt_dispatched.store(true, Ordering::Release);
+                let close_wait = async {
+                    loop {
+                        self.close_notify.notified().await;
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
                         }
+                    }
+                };
+                let send = async {
+                    client.send(&input).await.map_err(|error| {
+                        sdk_error(error)
+                            .with_stage(FailureStage::PromptDispatch)
+                            .with_prompt_dispatched(true)
+                    })
+                };
+                tokio::pin!(send);
+                tokio::select! {
+                    biased;
+                    () = close_wait => true,
+                    result = &mut send => {
+                        result?;
+                        false
                     }
                 }
             }
@@ -1684,6 +1714,7 @@ impl Drop for TurnDropGuard<'_> {
         session.active_turn.store(false, Ordering::Release);
         session.cancel_requested.store(false, Ordering::Release);
         session.cancel_notify.notify_one();
+        session.cancel_done.notify_waiters();
         session.close_notify.notify_waiters();
     }
 }
@@ -1693,28 +1724,34 @@ enum ClaudePrompt {
     Blocks(Vec<ContentBlock>),
 }
 
-fn claude_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
-    content
-        .into_iter()
-        .map(|block| match block {
-            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextBlock {
+async fn claude_content_blocks(
+    content: Vec<crate::ContentBlock>,
+) -> Result<Vec<ContentBlock>, Refused> {
+    let mut blocks = Vec::with_capacity(content.len());
+    for block in content {
+        let mapped = match block {
+            crate::ContentBlock::Text { text } => ContentBlock::Text(TextBlock {
                 text,
                 citations: Vec::new(),
-            })),
+            }),
             crate::ContentBlock::ImageBase64 { media_type, data } => {
-                claude_image_block(data, &media_type)
+                claude_image_block(data, &media_type)?
             }
             crate::ContentBlock::ImagePath { path } => {
-                let (media_type, data) = crate::contracts::load_image_block(&path)?;
-                claude_image_block(data, &media_type)
+                let (media_type, data) = crate::contracts::load_image_block_async(&path).await?;
+                claude_image_block(data, &media_type)?
             }
-            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
-                Refusal::Unsupported,
-                "claude input does not accept file references",
-            )
-            .with_stage(FailureStage::PromptDispatch)),
-        })
-        .collect()
+            crate::ContentBlock::FileRef { .. } => {
+                return Err(Refused::new(
+                    Refusal::Unsupported,
+                    "claude input does not accept file references",
+                )
+                .with_stage(FailureStage::PromptDispatch));
+            }
+        };
+        blocks.push(mapped);
+    }
+    Ok(blocks)
 }
 
 fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Refused> {
@@ -1801,6 +1838,7 @@ impl Session for ClaudeSession {
             }
             (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => {
                 let blocks = claude_content_blocks(content)
+                    .await
                     .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
                 (ClaudePrompt::Blocks(blocks), None, None)
             }
@@ -1833,6 +1871,10 @@ impl Session for ClaudeSession {
         };
         if let Some(schema_json) = schema_json.as_deref() {
             // Each StructuredShot round owns its own tree and reclaim proof.
+            if let Err(error) = self.registry.revalidate(&self.runtime) {
+                drop_guard.armed = false;
+                return Err(error.with_default_stage(FailureStage::PromptDispatch));
+            }
             self.reclaim.reset();
             let connected = match spawn_connected(
                 LaunchConfig {
@@ -1932,6 +1974,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 reclaim_result?;
                 Ok(outcome)
@@ -1958,6 +2001,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 if let Err(reclaim) = result {
                     return Err(reclaim
@@ -1982,6 +2026,9 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
+            let notified = self.cancel_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let stored = {
                 let guard = self.cancel_complete.lock().await;
                 guard.as_ref().map(|result| match result {
@@ -2006,7 +2053,7 @@ impl Session for ClaudeSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -2297,6 +2344,8 @@ mod tests {
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2314,6 +2363,7 @@ mod tests {
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -2413,6 +2463,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             profile: SessionProfile::Agentic,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: verified.canonical.clone(),
@@ -2430,6 +2482,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -2461,15 +2514,20 @@ exec sleep 15
             &executable,
         )
         .expect("verified fixture");
+        let executable = verified.canonical.clone();
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime,
+            registry,
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: verified.canonical.clone(),
+            executable,
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
@@ -2484,6 +2542,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -2510,6 +2569,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::Agentic,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2527,6 +2588,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: {
                 let reclaim = ReclaimCoordinator::new();
@@ -2629,15 +2691,20 @@ exec sleep 15
             &executable,
         )
         .expect("verified fixture");
+        let executable = verified.canonical.clone();
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
         let session = Arc::new(ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime,
+            registry,
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: verified.canonical.clone(),
+            executable,
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
@@ -2652,6 +2719,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -2700,6 +2768,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2717,6 +2787,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]
@@ -2741,6 +2812,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2758,6 +2831,7 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
             reclaim: ReclaimCoordinator::new(),
             #[cfg(all(test, unix))]

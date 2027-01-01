@@ -21,11 +21,49 @@ use tokio::process::ChildStdout;
 
 const DEFAULT_STDERR_TAIL_BYTES: usize = 4096;
 
+/// Aborts a spawned task when dropped unless it is disarmed or taken.
+pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    /// Detaches the task without aborting it.
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    /// Takes the handle so the caller can flush or await the task explicitly.
+    pub(crate) fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+
+    /// Takes the handle so the caller can flush or await the task explicitly.
+    pub(crate) fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+
+    /// Borrows the task handle for bounded waiting.
+    pub(crate) fn handle_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
+        self.0.as_mut()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Bounded tail of child stderr bytes that tracks the total byte count.
 #[derive(Debug)]
 pub(crate) struct StderrTail {
     max: usize,
     bytes: VecDeque<u8>,
+    total: u64,
 }
 
 impl Default for StderrTail {
@@ -39,10 +77,12 @@ impl StderrTail {
         Self {
             max,
             bytes: VecDeque::new(),
+            total: 0,
         }
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.total = self.total.saturating_add(chunk.len() as u64);
         self.bytes.extend(chunk.iter().copied());
         while self.bytes.len() > self.max {
             self.bytes.pop_front();
@@ -51,6 +91,10 @@ impl StderrTail {
 
     pub(crate) fn snapshot(&self) -> Vec<u8> {
         self.bytes.iter().copied().collect()
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total
     }
 }
 

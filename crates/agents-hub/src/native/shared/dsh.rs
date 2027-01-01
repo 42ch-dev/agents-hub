@@ -33,8 +33,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::discovery_impl::AbortOnDrop;
-use crate::driver_io::{StderrTail, drain_stderr_tail};
+use crate::driver_io::{AbortOnDrop, StderrTail, drain_stderr_tail};
 use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
@@ -95,24 +94,7 @@ fn prompt_dispatch_stage(error: Refused) -> Refused {
 }
 
 fn is_auth_failure(text: &str) -> bool {
-    let bounded = text
-        .char_indices()
-        .nth(4096)
-        .map_or(text, |(index, _)| &text[..index]);
-    let lower = bounded.to_ascii_lowercase();
-    [
-        "unauthorized",
-        "not logged in",
-        "login required",
-        "invalid api key",
-        "no api key",
-        "missing api key",
-        "authentication required",
-        "authentication failed",
-        "/login",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    crate::native::drivers::is_auth_failure_text(text)
 }
 
 fn sdk_error(error: DshError) -> Refused {
@@ -741,8 +723,8 @@ async fn resolve_model(
 struct Client {
     writer: JsonRpcLineTransport<tokio::io::Empty, ChildStdin>,
     incoming: mpsc::Receiver<Incoming>,
-    reader: JoinHandle<()>,
-    stderr_task: Option<JoinHandle<()>>,
+    _reader: AbortOnDrop,
+    stderr_task: Option<AbortOnDrop>,
     stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
     timeouts: ClientTimeouts,
     next_id: u64,
@@ -759,7 +741,7 @@ impl Client {
     fn new(
         stdout: ChildStdout,
         stdin: ChildStdin,
-        stderr_task: JoinHandle<()>,
+        stderr_task: AbortOnDrop,
         stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
         timeouts: ClientTimeouts,
         session_id: impl Into<String>,
@@ -768,7 +750,7 @@ impl Client {
         reasoning_effort: Option<String>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
-        let reader = tokio::spawn(async move {
+        let reader = AbortOnDrop::new(tokio::spawn(async move {
             let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
             loop {
                 match transport.read_frame().await {
@@ -787,11 +769,11 @@ impl Client {
                     }
                 }
             }
-        });
+        }));
         Self {
             writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
             incoming: rx,
-            reader,
+            _reader: reader,
             stderr_task: Some(stderr_task),
             stderr_tail,
             timeouts,
@@ -806,19 +788,20 @@ impl Client {
     }
 
     async fn stop_stderr(&mut self) {
-        stop_stderr_task(self.stderr_task.take()).await;
+        stop_stderr_task(self.stderr_task.take().and_then(AbortOnDrop::into_inner)).await;
     }
 
     async fn classify_error(&mut self, error: Refused) -> Refused {
         if error.code != Refusal::ProtocolError {
             return error;
         }
-        if let Some(mut task) = self.stderr_task.take()
-            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut task)
+        if let Some(task) = self.stderr_task.take()
+            && let Some(mut handle) = task.into_inner()
+            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut handle)
                 .await
                 .is_err()
         {
-            self.stderr_task = Some(task);
+            self.stderr_task = Some(AbortOnDrop::new(handle));
         }
         let auth_failure = {
             let tail = self
@@ -1030,15 +1013,6 @@ impl Client {
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.reader.abort();
-        if let Some(task) = self.stderr_task.take() {
-            task.abort();
-        }
-    }
-}
-
 fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     match response.outcome {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
@@ -1150,7 +1124,10 @@ async fn spawn_connected(
     })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_tail)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        stderr,
+        Arc::clone(&stderr_tail),
+    )));
     Ok(Connected {
         client: Client::new(
             pipes.stdout,
@@ -1511,6 +1488,7 @@ impl DshDriver {
             cancel_complete: AsyncMutex::new(None),
             pending_steer: AsyncMutex::new(Vec::new()),
             steer_notify: Notify::new(),
+            cancel_done: Notify::new(),
         })
     }
 }
@@ -1647,24 +1625,30 @@ enum TurnStep {
     Event(Result<Option<deepseek_harness_sdk::Notification>, Refused>),
 }
 
-fn dsh_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
-    content
-        .into_iter()
-        .map(|block| match block {
-            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text { text }),
+async fn dsh_content_blocks(
+    content: Vec<crate::ContentBlock>,
+) -> Result<Vec<ContentBlock>, Refused> {
+    let mut blocks = Vec::with_capacity(content.len());
+    for block in content {
+        let mapped = match block {
+            crate::ContentBlock::Text { text } => ContentBlock::Text { text },
             crate::ContentBlock::ImageBase64 { media_type, data } => {
-                Ok(inline_image_block(data, media_type))
+                inline_image_block(data, media_type)
             }
             crate::ContentBlock::ImagePath { path } => {
-                let (media_type, data) = crate::contracts::load_image_block(&path)?;
-                Ok(inline_image_block(data, media_type))
+                let (media_type, data) = crate::contracts::load_image_block_async(&path).await?;
+                inline_image_block(data, media_type)
             }
-            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
-                Refusal::Unsupported,
-                "DSH prompt input does not accept local file references",
-            )),
-        })
-        .collect()
+            crate::ContentBlock::FileRef { .. } => {
+                return Err(Refused::new(
+                    Refusal::Unsupported,
+                    "DSH prompt input does not accept local file references",
+                ));
+            }
+        };
+        blocks.push(mapped);
+    }
+    Ok(blocks)
 }
 
 fn inline_image_block(data: String, mime_type: String) -> ContentBlock {
@@ -1826,6 +1810,7 @@ pub struct DshSession {
     cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     pending_steer: AsyncMutex<Vec<SteerRequest>>,
     steer_notify: Notify,
+    cancel_done: Notify,
 }
 
 struct TurnDropGuard<'a> {
@@ -1843,6 +1828,7 @@ impl Drop for TurnDropGuard<'_> {
         session.closed_tx.send_replace(true);
         session.active_turn.store(false, Ordering::Release);
         session.cancel_requested.store(false, Ordering::Release);
+        session.cancel_done.notify_waiters();
         if let Ok(mut pending) = session.pending_steer.try_lock() {
             for request in pending.drain(..) {
                 let _ = request.reply.send(Err(Refused::new(
@@ -1999,6 +1985,7 @@ impl Session for DshSession {
                 }
             };
         let content_blocks = dsh_content_blocks(content)
+            .await
             .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         self.fail_pending_steers().await;
         let mut client = self.client.lock().await;
@@ -2063,6 +2050,7 @@ impl Session for DshSession {
         }
         self.active_turn.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        self.cancel_done.notify_waiters();
         drop_guard.armed = false;
         turn_result
     }
@@ -2111,6 +2099,9 @@ impl Session for DshSession {
         self.closed_tx.send_replace(true);
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
+            let notified = self.cancel_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let stored = self
                 .cancel_complete
                 .lock()
@@ -2142,7 +2133,7 @@ impl Session for DshSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(dispatched));
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -2791,10 +2782,10 @@ EOF
             .kill_on_drop(true)
             .spawn()
             .expect("client pipes");
-        let stderr_task = tokio::spawn(drain_stderr_tail(
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             client_child.stderr.take().expect("client stderr"),
             Arc::new(std::sync::Mutex::new(StderrTail::default())),
-        ));
+        )));
         let client = Client::new(
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
@@ -2849,6 +2840,7 @@ EOF
             cancel_complete: AsyncMutex::new(None),
             pending_steer: AsyncMutex::new(Vec::new()),
             steer_notify: Notify::new(),
+            cancel_done: Notify::new(),
         };
 
         for _ in 0..2 {
@@ -2915,10 +2907,10 @@ for line in sys.stdin:
             .kill_on_drop(true)
             .spawn()
             .expect("client pipes");
-        let stderr_task = tokio::spawn(drain_stderr_tail(
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             child.stderr.take().expect("client stderr"),
             Arc::new(std::sync::Mutex::new(StderrTail::default())),
-        ));
+        )));
         let client = Client::new(
             child.stdout.take().expect("client stdout"),
             child.stdin.take().expect("client stdin"),
@@ -2966,6 +2958,7 @@ for line in sys.stdin:
             cancel_complete: AsyncMutex::new(None),
             pending_steer: AsyncMutex::new(Vec::new()),
             steer_notify: Notify::new(),
+            cancel_done: Notify::new(),
         };
         let proof = session.close().await.expect("active close reclaims");
         assert!(proof.pgid.is_some());
@@ -3037,7 +3030,7 @@ for line in sys.stdin:
         let client = Client {
             writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
             incoming: rx,
-            reader: tokio::spawn(async {}),
+            _reader: AbortOnDrop::new(tokio::spawn(async {})),
             stderr_task: None,
             stderr_tail: Arc::new(std::sync::Mutex::new(StderrTail::default())),
             timeouts: client_timeouts(Timeouts::default()),
@@ -3257,10 +3250,10 @@ for line in sys.stdin:
             .spawn()
             .expect("client pipes");
         let stderr_state = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-        let stderr_task = tokio::spawn(drain_stderr_tail(
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             child.stderr.take().expect("client stderr"),
             Arc::clone(&stderr_state),
-        ));
+        )));
         let client = Client::new(
             child.stdout.take().expect("client stdout"),
             child.stdin.take().expect("client stdin"),
@@ -3308,6 +3301,7 @@ for line in sys.stdin:
             cancel_complete: AsyncMutex::new(None),
             pending_steer: AsyncMutex::new(Vec::new()),
             steer_notify: Notify::new(),
+            cancel_done: Notify::new(),
         };
         let mut sink = Vec::new();
         {
