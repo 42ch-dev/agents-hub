@@ -1087,14 +1087,37 @@ mod unix {
         }
     }
 
+    /// Fills a fixed stat buffer, retrying interrupted reads and skipping errors
+    /// selected by `skip`.
+    #[cfg(any(target_os = "linux", test))]
+    fn read_stat_buffer(
+        reader: &mut impl std::io::Read,
+        path: &std::path::Path,
+        skip: impl Fn(&std::io::Error) -> bool,
+        buffer: &mut [u8],
+    ) -> Result<Option<usize>, String> {
+        let mut filled = 0;
+        loop {
+            if filled == buffer.len() {
+                return Err(format!("{} exceeds {} bytes", path.display(), buffer.len()));
+            }
+            match reader.read(&mut buffer[filled..]) {
+                Ok(0) => return Ok(Some(filled)),
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if skip(&error) => return Ok(None),
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     mod linux {
-        use std::io::Read as _;
         use std::path::Path;
 
         use super::{
             PidInspection, ProcEntry, ProcHeader, is_absent_proc_error, is_enumeration_skip_error,
-            parse_proc_stat_header, parse_proc_stat_raw, select_tree_headers,
+            parse_proc_stat_header, parse_proc_stat_raw, read_stat_buffer, select_tree_headers,
         };
 
         const PROC_STAT_BUFFER_BYTES: usize = 4096;
@@ -1112,21 +1135,9 @@ mod unix {
                 Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
             };
             let mut buffer = [0_u8; PROC_STAT_BUFFER_BYTES];
-            let mut filled = 0;
-            loop {
-                if filled == buffer.len() {
-                    return Err(format!(
-                        "{} exceeds {PROC_STAT_BUFFER_BYTES} bytes",
-                        path.display()
-                    ));
-                }
-                match file.read(&mut buffer[filled..]) {
-                    Ok(0) => break,
-                    Ok(count) => filled += count,
-                    Err(error) if skip(&error) => return Ok(None),
-                    Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-                }
-            }
+            let Some(filled) = read_stat_buffer(&mut file, path, &skip, &mut buffer)? else {
+                return Ok(None);
+            };
             parse(&buffer[..filled]).map(Some)
         }
 
@@ -1202,8 +1213,8 @@ mod unix {
         use super::{
             GroupState, ObservedSurvivors, PidInspection, Probe, ProcEntry, classify_group,
             is_absent_proc_error, is_enumeration_skip_error, next_clear_wait, parse_proc_stat,
-            parse_proc_stat_header, parse_proc_stat_raw, reap_leader, select_tree_entries,
-            select_tree_headers,
+            parse_proc_stat_header, parse_proc_stat_raw, read_stat_buffer, reap_leader,
+            select_tree_entries, select_tree_headers,
         };
 
         fn live_entry(pid: u32, ppid: u32, comm: &str) -> ProcEntry {
@@ -1394,6 +1405,46 @@ mod unix {
                 parse_proc_stat(55, malformed_pgrp, 4242).is_err(),
                 "unparseable pgrp must fail closed"
             );
+        }
+
+        #[test]
+        fn read_stat_buffer_retries_interrupted_reads() {
+            struct InterruptOnce {
+                remaining: &'static [u8],
+                interrupt: bool,
+            }
+
+            impl std::io::Read for InterruptOnce {
+                fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                    if self.interrupt {
+                        self.interrupt = false;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "interrupted",
+                        ));
+                    }
+                    let count = self.remaining.len().min(buffer.len());
+                    buffer[..count].copy_from_slice(&self.remaining[..count]);
+                    self.remaining = &self.remaining[count..];
+                    Ok(count)
+                }
+            }
+
+            let mut reader = InterruptOnce {
+                remaining: b"42 (proc) S 1 4242\n",
+                interrupt: true,
+            };
+            let mut buffer = [0_u8; 64];
+            let filled = read_stat_buffer(
+                &mut reader,
+                std::path::Path::new("/proc/42/stat"),
+                |_| false,
+                &mut buffer,
+            )
+            .expect("interrupted read retries")
+            .expect("data is not skipped");
+            assert_eq!(&buffer[..filled], b"42 (proc) S 1 4242\n");
+            assert!(!reader.interrupt);
         }
 
         #[test]

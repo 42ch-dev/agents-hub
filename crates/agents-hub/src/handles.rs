@@ -301,8 +301,26 @@ struct TrustedFile {
     file: fs::File,
 }
 
+#[cfg(unix)]
+fn open_trust_candidate(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
 fn trusted_canonical_file(path: &Path, uid: u32) -> Result<TrustedFile, TrustFailureReason> {
     let canonical = fs::canonicalize(path).map_err(|_| TrustFailureReason::Unreadable)?;
+    #[cfg(unix)]
+    let file = open_trust_candidate(&canonical).map_err(|_| TrustFailureReason::Unreadable)?;
+    #[cfg(not(unix))]
     let file = fs::File::open(&canonical).map_err(|_| TrustFailureReason::Unreadable)?;
     let metadata = file
         .metadata()

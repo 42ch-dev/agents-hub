@@ -398,6 +398,35 @@ fn untrusted_file_refusals_retain_concrete_sanitized_trust_reason() {
 }
 
 #[test]
+fn verify_rejects_fifo_without_blocking() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let fifo = directory.path().join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &fifo)
+            .map(|_| ())
+            .map_err(|error| (error.code, trust_reason(&error)));
+        let _ = sender.send(outcome);
+    });
+    let outcome = receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("FIFO verification must not block");
+    assert_eq!(
+        outcome,
+        Err((
+            Refusal::UntrustedFile,
+            Some(TrustFailureReason::NotRegularFile)
+        ))
+    );
+}
+
+#[test]
 fn registry_issue_reuses_identical_runtime_and_issues_new_when_any_field_differs() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
