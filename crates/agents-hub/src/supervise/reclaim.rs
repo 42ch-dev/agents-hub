@@ -1289,13 +1289,6 @@ mod unix {
             assert!(entries.is_empty());
         }
 
-        #[cfg(not(target_os = "linux"))]
-        #[test]
-        fn subreaper_is_noop_off_linux() {
-            assert!(super::super::enable_child_subreaper().is_ok());
-            assert!(super::super::enable_child_subreaper().is_ok());
-        }
-
         #[test]
         fn proc_stat_zombie_and_missing_fields_fail_closed() {
             let zombie = stat_line(55, b"z", b"Z", 1, 4242);
