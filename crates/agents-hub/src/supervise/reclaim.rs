@@ -780,7 +780,7 @@ mod unix {
 
     /// Selects process-group members plus any process whose PPID chain reaches
     /// the leader, then validates state for the selected tree members.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     fn select_tree_entries(
         pgid: u32,
         leader_pid: u32,
