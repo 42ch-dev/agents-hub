@@ -707,6 +707,7 @@ mod unix {
     struct ParsedProc {
         pid: u32,
         ppid: u32,
+        #[cfg(test)]
         pgrp: i64,
         state: Vec<u8>,
         comm: String,
@@ -742,6 +743,7 @@ mod unix {
         Ok(ParsedProc {
             pid: header.pid,
             ppid: header.ppid,
+            #[cfg(test)]
             pgrp: header.pgrp,
             state: parts.state.to_vec(),
             comm: String::from_utf8_lossy(parts.comm).into_owned(),
