@@ -222,7 +222,6 @@ pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
             payload
         }
     };
-    // Reserved fields are kernel-owned and cannot be overwritten by payload keys.
     frame.insert(
         "instructions".to_owned(),
         Value::String(pure.instructions.clone().unwrap_or_default()),

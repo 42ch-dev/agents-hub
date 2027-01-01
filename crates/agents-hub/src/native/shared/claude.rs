@@ -1359,7 +1359,6 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
                 }
             }
             Ok(_) => {}
-            // Connection loss before a terminal result is not confirmation.
             Err(error) => return Err(sdk_error(error)),
         }
     }
@@ -2830,8 +2829,6 @@ exec sleep 15
                 escalated_to_kill: false,
             },
         };
-        // The in-flight turn woke on `closed`, reclaimed its tree, and cached
-        // the real proof.
         session.reclaim.complete(real.clone());
         let proof = session
             .close()
