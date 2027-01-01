@@ -930,6 +930,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bidi_isolate_controls_in_tool_names_and_metadata() {
+        for control in ['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'] {
+            let name = format!("bad{control}name");
+            assert!(
+                !valid_tool_name(&name),
+                "tool name accepted bidi isolate {control:?}"
+            );
+            assert_eq!(
+                sanitize_metadata(format!("bad{control}id")),
+                None,
+                "metadata accepted bidi isolate {control:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_structural_metadata_violations_and_enforces_json_bounds() {
         for id in [
             "",

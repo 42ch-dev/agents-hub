@@ -1045,6 +1045,52 @@ async fn find_runtime_resolves_verified_extra_runtime_and_rejects_invalidated_fi
 
 #[cfg(unix)]
 #[tokio::test]
+async fn find_runtime_prefers_builtin_manifest_entry_over_matching_extra_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("claude");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture script");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        ModelDriver.transport(),
+    )];
+    let entry = Entry::new(
+        "claude".to_owned(),
+        Some("Fixture Extra Claude".to_owned()),
+        Some("claude".to_owned()),
+        vec!["claude".to_owned()],
+        bindings.clone(),
+        None,
+    );
+    let runtime = VerifiedRuntime::verify("claude".to_owned(), bindings, None, &script)
+        .expect("verify fixture runtime");
+    let extra_handle = runtime.handle.as_str().to_owned();
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(ModelDriver) as Arc<dyn Driver>],
+        dir.path(),
+        vec![ExtraRuntime::new(entry, runtime)],
+    );
+    let instance = Instance::new(hub);
+    for query in ["claude", "claude-code"] {
+        let found = AgentsHub::find_runtime(instance.clone(), query.to_owned(), None)
+            .await
+            .expect("find builtin runtime");
+        if let Some(found) = found {
+            assert_ne!(
+                found.handle, extra_handle,
+                "extra runtime shadowed builtin {query}"
+            );
+        }
+    }
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency() {
     use agents_hub_dev::DevAgentsHub;
     use std::os::unix::fs::PermissionsExt;
@@ -1470,6 +1516,127 @@ async fn doctor_returns_sanitized_fix_hints_and_rejects_invalid_entry_filters() 
         .await
         .expect_err("disposed doctor");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_includes_extra_runtimes_and_filters_by_id_alias_or_command() {
+    use agents_hub_nshm::HostAuthStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fixture-doctor-runtime");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture script");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        ModelDriver.transport(),
+    )];
+    let entry = Entry::new(
+        "fixture-doctor-extra".to_owned(),
+        Some("Fixture Doctor".to_owned()),
+        Some("fixture-doctor-runtime".to_owned()),
+        vec!["fixture-doctor-alias".to_owned()],
+        bindings.clone(),
+        None,
+    )
+    .with_homepage(Some("https://example.test/doctor".to_owned()))
+    .with_login_hint(Some("Run fixture login".to_owned()))
+    .with_install_hint(Some("Install fixture".to_owned()));
+    let runtime =
+        VerifiedRuntime::verify("fixture-doctor-extra".to_owned(), bindings, None, &script)
+            .expect("verify fixture runtime");
+    let expected_handle = runtime.handle.as_str().to_owned();
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(ModelDriver) as Arc<dyn Driver>],
+        dir.path(),
+        vec![
+            ExtraRuntime::new(entry, runtime)
+                .with_catalog_source(Some(CatalogSource::OmpRpcAvailableModels)),
+        ],
+    );
+    let instance = Instance::new(hub);
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+
+    let report = AgentsHub::doctor(instance.clone(), None)
+        .await
+        .expect("doctor report");
+    assert_eq!(report.entries.len(), manifest.entries.len() + 1);
+    let extra = report.entries.last().expect("extra doctor entry");
+    assert_eq!(extra.entry, "fixture-doctor-extra");
+    assert_eq!(extra.display_name.as_deref(), Some("Fixture Doctor"));
+    assert_eq!(
+        extra.homepage.as_deref(),
+        Some("https://example.test/doctor")
+    );
+    assert_eq!(extra.login_hint.as_deref(), Some("Run fixture login"));
+    assert_eq!(extra.install_hint.as_deref(), Some("Install fixture"));
+    assert_eq!(extra.status, RuntimeStatus::Verified);
+    assert_eq!(extra.trust_failure_reason, None);
+    let runtime_view = extra.runtime.as_ref().expect("verified runtime view");
+    assert_eq!(runtime_view.entry, "fixture-doctor-extra");
+    assert_eq!(runtime_view.handle, expected_handle);
+    assert!(extra.adaptation.catalog_available);
+    assert_eq!(
+        extra.adaptation.catalog_source,
+        Some(CatalogSource::OmpRpcAvailableModels)
+    );
+    assert_eq!(extra.adaptation.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(extra.adaptation.catalog_reason, None);
+    assert_eq!(extra.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(extra.profile_bindings, extra.adaptation.profile_bindings);
+    assert!(!extra.profile_bindings.is_empty());
+    assert_eq!(extra.host_auth, HostAuthStatus::Unobserved);
+    assert!(extra.probe_profile.is_none());
+
+    for query in [
+        "fixture-doctor-extra",
+        " FIXTURE-DOCTOR-ALIAS ",
+        "fixture-doctor-runtime",
+    ] {
+        let filtered = AgentsHub::doctor(
+            instance.clone(),
+            Some(DoctorOptionsView::default().with_entry(Some(query.to_owned()))),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("filter {query} failed: {error:?}"));
+        assert_eq!(
+            filtered.entries.len(),
+            1,
+            "filter {query} narrowed unexpectedly"
+        );
+        assert_eq!(filtered.entries[0].entry, "fixture-doctor-extra");
+        assert_eq!(
+            filtered.entries[0]
+                .runtime
+                .as_ref()
+                .expect("runtime view")
+                .handle,
+            expected_handle
+        );
+    }
+
+    let builtin = AgentsHub::doctor(
+        instance.clone(),
+        Some(DoctorOptionsView::default().with_entry(Some("claude".to_owned()))),
+    )
+    .await
+    .expect("filtered builtin doctor");
+    assert_eq!(builtin.entries.len(), 1);
+    assert_eq!(builtin.entries[0].entry, "claude");
+
+    for query in ["  ", "missing-entry-name"] {
+        let error = AgentsHub::doctor(
+            instance.clone(),
+            Some(DoctorOptionsView::default().with_entry(Some(query.to_owned()))),
+        )
+        .await
+        .expect_err("invalid doctor filter");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+    AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[cfg(all(unix, feature = "acp"))]

@@ -328,9 +328,31 @@ impl AgentsHub {
             options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
-            let manifest = discover_hub.manifest()?;
-            let report = discover_hub.discover_with_options(options).await?;
-            Ok::<_, Refused>((manifest, report))
+            match (options.login_shell, options.extra_dirs.is_empty()) {
+                (false, true) => {
+                    let manifest = discover_hub.manifest()?;
+                    let env = agents_hub::ProbeEnv::current();
+                    let report =
+                        agents_hub::Discovery::run(&manifest, &env, discover_hub.registry()).await;
+                    Ok::<_, Refused>((manifest, report))
+                }
+                (true, true) => {
+                    let manifest = discover_hub.manifest()?;
+                    let env = agents_hub::ProbeEnv::current();
+                    let report = agents_hub::Discovery::run_with_login_shell(
+                        &manifest,
+                        &env,
+                        discover_hub.registry(),
+                    )
+                    .await;
+                    Ok::<_, Refused>((manifest, report))
+                }
+                _ => {
+                    let report = discover_hub.discover_with_options(options).await?;
+                    let manifest = discover_hub.manifest()?;
+                    Ok::<_, Refused>((manifest, report))
+                }
+            }
         })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
@@ -444,43 +466,8 @@ impl AgentsHub {
             .into_iter()
             .map(RuntimeSummaryView::from)
             .collect();
-        for extra in extra_runtimes {
-            let runtime_handle = extra.handle.as_str().to_owned();
-            let adaptation =
-                agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
-            let profile_bindings: Vec<ProfileBindingView> = adaptation
-                .profile_bindings
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect();
-            let host_auth = aggregate_host_auth(&profile_bindings);
-            let mut adaptation = adaptation_view(&extra.entry, adaptation);
-            let mut catalog_tier = adaptation.catalog_tier;
-            if let Some(source) = extra.catalog_source {
-                adaptation.catalog_available = true;
-                adaptation.catalog_source = Some(source);
-                adaptation.catalog_tier = CatalogTier::Catalog;
-                adaptation.catalog_reason = None;
-                catalog_tier = CatalogTier::Catalog;
-            }
-            views.push(RuntimeSummaryView {
-                entry: extra.entry.id.clone(),
-                display_name: extra.entry.display_name.clone(),
-                homepage: extra.entry.homepage.clone(),
-                login_hint: extra.entry.login_hint.clone(),
-                install_hint: extra.entry.install_hint.clone(),
-                status: RuntimeStatus::Verified,
-                runtime: Some(RuntimeView {
-                    handle: runtime_handle,
-                    entry: extra.entry.id.clone(),
-                }),
-                trust_failure_reason: None,
-                adaptation,
-                profile_bindings,
-                host_auth,
-                catalog_tier,
-            });
+        for extra in &extra_runtimes {
+            views.push(extra_runtime_summary(&hub, extra));
         }
         Ok(views)
     }
@@ -496,13 +483,45 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let hub = this.with(|value| value.hub.clone());
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
         let options = options.map_or_else(agents_hub::DoctorOptions::new, Into::into);
-        let report = nsh_core::element::background(async move { hub.doctor(options).await })
+        let filter = options
+            .entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned);
+        let doctor_hub = hub.clone();
+        let result = nsh_core::element::background(async move { doctor_hub.doctor(options).await })
             .await
-            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
-        Ok(report.into())
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?;
+        match result {
+            Ok(report) => {
+                let mut view: DoctorReportView = report.into();
+                if filter.is_none() {
+                    view.entries.extend(extra_runtimes.iter().map(|extra| {
+                        views::doctor_entry_view_from_summary(extra_runtime_summary(&hub, extra))
+                    }));
+                }
+                Ok(view)
+            }
+            Err(error) if error.code == Refusal::InvalidInput => {
+                if let Some(extra) = filter.as_deref().and_then(|filter| {
+                    extra_runtimes
+                        .iter()
+                        .find(|extra| extra_runtime_matches(extra, filter))
+                }) {
+                    return Ok(DoctorReportView {
+                        entries: vec![views::doctor_entry_view_from_summary(
+                            extra_runtime_summary(&hub, extra),
+                        )],
+                    });
+                }
+                Err(refusal_to_js_error(error))
+            }
+            Err(error) => Err(refusal_to_js_error(error)),
+        }
     }
 
     /// Resolves a canonical entry id or alias to a verified runtime without exposing host details.
@@ -522,6 +541,26 @@ impl AgentsHub {
         let options: agents_hub::DiscoveryOptions =
             options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
         let requested = entry.trim().to_owned();
+        if let Some(extra) = extra_runtimes
+            .iter()
+            .find(|extra| extra_runtime_matches(extra, &requested))
+        {
+            let manifest = hub.manifest().map_err(refusal_to_js_error)?;
+            let builtin = manifest
+                .entries
+                .iter()
+                .any(|candidate| candidate.id.trim().eq_ignore_ascii_case(&requested))
+                || manifest.normalize(&requested).is_some();
+            if !builtin {
+                if hub.registry().revalidate(&extra.handle).is_err() {
+                    return Ok(None);
+                }
+                return Ok(Some(RuntimeView {
+                    handle: extra.handle.as_str().to_owned(),
+                    entry: extra.entry.id.clone(),
+                }));
+            }
+        }
         let lookup_hub = hub.clone();
         let lookup_entry = requested.clone();
         let handle = nsh_core::element::background(async move {
@@ -544,29 +583,7 @@ impl AgentsHub {
                 entry,
             }));
         }
-        let extra = extra_runtimes.into_iter().find(|extra| {
-            extra.entry.id.trim().eq_ignore_ascii_case(&requested)
-                || extra
-                    .entry
-                    .command
-                    .as_deref()
-                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(&requested))
-                || extra
-                    .entry
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.trim().eq_ignore_ascii_case(&requested))
-        });
-        let Some(extra) = extra else {
-            return Ok(None);
-        };
-        if hub.registry().revalidate(&extra.handle).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(RuntimeView {
-            handle: extra.handle.as_str().to_owned(),
-            entry: extra.entry.id.clone(),
-        }))
+        Ok(None)
     }
 
     /// Registers a custom ACP agent and returns its opaque runtime view.
@@ -1067,6 +1084,64 @@ fn aggregate_host_auth(rows: &[ProfileBindingView]) -> HostAuthStatus {
         HostAuthStatus::Unavailable
     } else {
         HostAuthStatus::Unobserved
+    }
+}
+
+fn extra_runtime_matches(extra: &RegisteredExtraRuntime, requested: &str) -> bool {
+    extra.entry.id.trim().eq_ignore_ascii_case(requested)
+        || extra
+            .entry
+            .command
+            .as_deref()
+            .is_some_and(|command| command.trim().eq_ignore_ascii_case(requested))
+        || extra
+            .entry
+            .aliases
+            .iter()
+            .any(|alias| alias.trim().eq_ignore_ascii_case(requested))
+}
+
+fn extra_runtime_summary(
+    hub: &agents_hub::AgentsHub,
+    extra: &RegisteredExtraRuntime,
+) -> RuntimeSummaryView {
+    let adaptation = agents_hub::classify(
+        &extra.entry,
+        &Discovered::Verified(extra.handle.clone()),
+        hub,
+    );
+    let profile_bindings: Vec<ProfileBindingView> = adaptation
+        .profile_bindings
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    let host_auth = aggregate_host_auth(&profile_bindings);
+    let mut adaptation = adaptation_view(&extra.entry, adaptation);
+    let mut catalog_tier = adaptation.catalog_tier;
+    if let Some(source) = extra.catalog_source {
+        adaptation.catalog_available = true;
+        adaptation.catalog_source = Some(source);
+        adaptation.catalog_tier = CatalogTier::Catalog;
+        adaptation.catalog_reason = None;
+        catalog_tier = CatalogTier::Catalog;
+    }
+    RuntimeSummaryView {
+        entry: extra.entry.id.clone(),
+        display_name: extra.entry.display_name.clone(),
+        homepage: extra.entry.homepage.clone(),
+        login_hint: extra.entry.login_hint.clone(),
+        install_hint: extra.entry.install_hint.clone(),
+        status: RuntimeStatus::Verified,
+        runtime: Some(RuntimeView {
+            handle: extra.handle.as_str().to_owned(),
+            entry: extra.entry.id.clone(),
+        }),
+        trust_failure_reason: None,
+        adaptation,
+        profile_bindings,
+        host_auth,
+        catalog_tier,
     }
 }
 
@@ -1607,8 +1682,8 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         }));
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let mut threads = Vec::new();
@@ -1643,8 +1718,8 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         for _ in 0..128 {
             sink.push(TurnFrame::Text {
@@ -1673,8 +1748,8 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         let chunk = "x".repeat(1024 * 1024);
         let mut error = None;
