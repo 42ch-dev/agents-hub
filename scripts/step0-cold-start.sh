@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 0 cold-start baseline harness. Recorded baseline is archived in local harness evidence.
+# Step 0 cold-start baseline harness.
 # Usage: NEXUS_CHECKOUT=../nexus bash scripts/step0-cold-start.sh
 set -euo pipefail
 
@@ -78,7 +78,6 @@ measure() {
     }' "$raw"
 }
 
-# ACP binaries classified as `acp` by Task 1 and present on this host.
 for name in kimi opencode agy; do
   bin="$(command -v "$name" || true)"
   if [[ -z "$bin" ]]; then

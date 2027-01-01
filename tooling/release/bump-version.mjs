@@ -99,14 +99,14 @@ export function replaceLockVersion(contents, packageName, version) {
 /**
  * Rewrite the `version` requirement of every inline dependency on a workspace
  * member. A dependency counts as internal when its `path` resolves to a member
- * directory, or when its name is a member package name. External dependencies
- * carry no `path` and are left alone.
+ * directory. External dependencies carry no `path` and are left alone.
  *
  * shortcut: only single-line inline tables are rewritten; a member dependency
  * spread over several lines is left as is.
+ * upgrade: when a member dependency is written as a multi-line inline table.
  *
  * @param {string} contents A member Cargo.toml.
- * @param {{ dir: string; name: string }} self
+ * @param {string} baseDir The member's directory.
  * @param {{ dir: string; name: string }[]} members
  * @param {string} version
  * @returns {string}
