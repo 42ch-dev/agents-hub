@@ -747,6 +747,31 @@ pub struct DoctorEntryView {
     pub probe_refusal: Option<RefusalCode>,
 }
 
+impl From<RuntimeSummaryView> for DoctorEntryView {
+    fn from(summary: RuntimeSummaryView) -> Self {
+        Self {
+            entry: summary.entry,
+            display_name: summary.display_name,
+            homepage: summary.homepage,
+            login_hint: summary.login_hint,
+            install_hint: summary.install_hint,
+            status: summary.status,
+            runtime: summary.runtime,
+            trust_failure_reason: summary.trust_failure_reason,
+            fix_hint: None,
+            adaptation: summary.adaptation,
+            profile_bindings: summary.profile_bindings,
+            host_auth: summary.host_auth,
+            catalog_tier: summary.catalog_tier,
+            probe_profile: None,
+            probe_latency_ms: None,
+            probe_host_auth: None,
+            probe_failure_stage: None,
+            probe_refusal: None,
+        }
+    }
+}
+
 impl From<CoreDoctorEntry> for DoctorEntryView {
     fn from(entry: CoreDoctorEntry) -> Self {
         let CoreDoctorEntry {

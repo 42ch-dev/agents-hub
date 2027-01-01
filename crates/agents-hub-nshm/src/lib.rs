@@ -444,43 +444,8 @@ impl AgentsHub {
             .into_iter()
             .map(RuntimeSummaryView::from)
             .collect();
-        for extra in extra_runtimes {
-            let runtime_handle = extra.handle.as_str().to_owned();
-            let adaptation =
-                agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
-            let profile_bindings: Vec<ProfileBindingView> = adaptation
-                .profile_bindings
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect();
-            let host_auth = aggregate_host_auth(&profile_bindings);
-            let mut adaptation = adaptation_view(&extra.entry, adaptation);
-            let mut catalog_tier = adaptation.catalog_tier;
-            if let Some(source) = extra.catalog_source {
-                adaptation.catalog_available = true;
-                adaptation.catalog_source = Some(source);
-                adaptation.catalog_tier = CatalogTier::Catalog;
-                adaptation.catalog_reason = None;
-                catalog_tier = CatalogTier::Catalog;
-            }
-            views.push(RuntimeSummaryView {
-                entry: extra.entry.id.clone(),
-                display_name: extra.entry.display_name.clone(),
-                homepage: extra.entry.homepage.clone(),
-                login_hint: extra.entry.login_hint.clone(),
-                install_hint: extra.entry.install_hint.clone(),
-                status: RuntimeStatus::Verified,
-                runtime: Some(RuntimeView {
-                    handle: runtime_handle,
-                    entry: extra.entry.id.clone(),
-                }),
-                trust_failure_reason: None,
-                adaptation,
-                profile_bindings,
-                host_auth,
-                catalog_tier,
-            });
+        for extra in &extra_runtimes {
+            views.push(extra_runtime_summary(&hub, extra));
         }
         Ok(views)
     }
@@ -496,13 +461,45 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let hub = this.with(|value| value.hub.clone());
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
         let options = options.map_or_else(agents_hub::DoctorOptions::new, Into::into);
-        let report = nsh_core::element::background(async move { hub.doctor(options).await })
+        let filter = options
+            .entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned);
+        let doctor_hub = hub.clone();
+        let result = nsh_core::element::background(async move { doctor_hub.doctor(options).await })
             .await
-            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
-        Ok(report.into())
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?;
+        match result {
+            Ok(report) => {
+                let mut view: DoctorReportView = report.into();
+                if filter.is_none() {
+                    view.entries.extend(
+                        extra_runtimes
+                            .iter()
+                            .map(|extra| extra_runtime_summary(&hub, extra).into()),
+                    );
+                }
+                Ok(view)
+            }
+            Err(error) if error.code == Refusal::InvalidInput => {
+                if let Some(extra) = filter.as_deref().and_then(|filter| {
+                    extra_runtimes
+                        .iter()
+                        .find(|extra| extra_runtime_matches(extra, filter))
+                }) {
+                    return Ok(DoctorReportView {
+                        entries: vec![extra_runtime_summary(&hub, extra).into()],
+                    });
+                }
+                Err(refusal_to_js_error(error))
+            }
+            Err(error) => Err(refusal_to_js_error(error)),
+        }
     }
 
     /// Resolves a canonical entry id or alias to a verified runtime without exposing host details.
@@ -1067,6 +1064,64 @@ fn aggregate_host_auth(rows: &[ProfileBindingView]) -> HostAuthStatus {
         HostAuthStatus::Unavailable
     } else {
         HostAuthStatus::Unobserved
+    }
+}
+
+fn extra_runtime_matches(extra: &RegisteredExtraRuntime, requested: &str) -> bool {
+    extra.entry.id.trim().eq_ignore_ascii_case(requested)
+        || extra
+            .entry
+            .command
+            .as_deref()
+            .is_some_and(|command| command.trim().eq_ignore_ascii_case(requested))
+        || extra
+            .entry
+            .aliases
+            .iter()
+            .any(|alias| alias.trim().eq_ignore_ascii_case(requested))
+}
+
+fn extra_runtime_summary(
+    hub: &agents_hub::AgentsHub,
+    extra: &RegisteredExtraRuntime,
+) -> RuntimeSummaryView {
+    let adaptation = agents_hub::classify(
+        &extra.entry,
+        &Discovered::Verified(extra.handle.clone()),
+        hub,
+    );
+    let profile_bindings: Vec<ProfileBindingView> = adaptation
+        .profile_bindings
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    let host_auth = aggregate_host_auth(&profile_bindings);
+    let mut adaptation = adaptation_view(&extra.entry, adaptation);
+    let mut catalog_tier = adaptation.catalog_tier;
+    if let Some(source) = extra.catalog_source {
+        adaptation.catalog_available = true;
+        adaptation.catalog_source = Some(source);
+        adaptation.catalog_tier = CatalogTier::Catalog;
+        adaptation.catalog_reason = None;
+        catalog_tier = CatalogTier::Catalog;
+    }
+    RuntimeSummaryView {
+        entry: extra.entry.id.clone(),
+        display_name: extra.entry.display_name.clone(),
+        homepage: extra.entry.homepage.clone(),
+        login_hint: extra.entry.login_hint.clone(),
+        install_hint: extra.entry.install_hint.clone(),
+        status: RuntimeStatus::Verified,
+        runtime: Some(RuntimeView {
+            handle: extra.handle.as_str().to_owned(),
+            entry: extra.entry.id.clone(),
+        }),
+        trust_failure_reason: None,
+        adaptation,
+        profile_bindings,
+        host_auth,
+        catalog_tier,
     }
 }
 
