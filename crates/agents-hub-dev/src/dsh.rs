@@ -348,25 +348,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn generated_wrapper_uses_approved_private_home_without_attempt_env() {
-        let root = tempfile::tempdir().expect("wrapper root");
-        let real = std::path::Path::new("/opt/agents-hub/bin/dsh");
-        let script = dsh_wrapper_script(real, root.path(), "profile-body", "dump-body");
-        for forbidden in ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"] {
-            assert!(!script.contains(forbidden), "wrapper contains {forbidden}");
-        }
-        let home = shell_quote(&root.path().join("dsh-home").to_string_lossy());
-        assert!(script.contains(&format!("dir={home}")));
-        assert!(script.contains("umask 077"));
-        assert!(script.contains("mkdir -p \"$dir/profiles/sdk\""));
-        assert!(script.contains("chmod 700 \"$dir\" \"$dir/profiles\" \"$dir/profiles/sdk\""));
-        assert!(script.contains("chmod 600 \"$dir/profiles/sdk/cordis.patch.yml\""));
-        assert!(script.contains(
-            "exec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" '/opt/agents-hub/bin/dsh' \"$@\""
-        ));
-    }
-
     #[cfg(unix)]
     #[test]
     fn generated_wrapper_writes_private_profile_and_scrubs_environment() {
