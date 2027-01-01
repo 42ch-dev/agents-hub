@@ -15,6 +15,18 @@ pub enum ReclaimReason {
     Shutdown,
 }
 
+impl ReclaimReason {
+    /// Returns the snake_case wire literal for this reason.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
 /// The abort is an observation the caller hands in; the supervisor never infers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +36,17 @@ pub enum AbortObservation {
     NotRequested,
     /// An abort was requested by the caller.
     Requested,
+}
+
+impl AbortObservation {
+    /// Returns the snake_case wire literal for this observation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Requested => "requested",
+        }
+    }
 }
 
 /// Fact 1: the leader process itself.
@@ -37,6 +60,18 @@ pub enum LeaderExit {
     Exited,
     /// The leader was already gone before reclaim observed it.
     Gone,
+}
+
+impl LeaderExit {
+    /// Returns the snake_case wire literal for this leader observation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotObserved => "not_observed",
+            Self::Exited => "exited",
+            Self::Gone => "gone",
+        }
+    }
 }
 
 /// A live member of the reclaimed process group.
@@ -81,6 +116,19 @@ pub enum TreeExit {
     Unverified,
 }
 
+impl TreeExit {
+    /// Returns the snake_case wire literal for this tree observation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::ZombiesOnly => "zombies_only",
+            Self::Alive { .. } => "alive",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
 /// Fact 4: the cleanup result of the ladder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
@@ -98,6 +146,18 @@ pub enum Cleanup {
     },
     /// Nothing was spawned, so no cleanup was needed.
     NotNeeded,
+}
+
+impl Cleanup {
+    /// Returns the snake_case wire literal for this cleanup observation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Done { .. } => "done",
+            Self::Failed { .. } => "failed",
+            Self::NotNeeded => "not_needed",
+        }
+    }
 }
 
 /// The four separate facts of one reclaim, plus the request identity and group.
@@ -133,6 +193,20 @@ pub enum ReclaimClass {
     DescendantsAlive,
     /// Reclaim could not be proven.
     Unverified,
+}
+
+impl ReclaimClass {
+    /// Returns the snake_case wire literal for this reclaim class.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reclaimed => "reclaimed",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::DescendantsAlive => "descendants_alive",
+            Self::Unverified => "unverified",
+        }
+    }
 }
 
 impl ReclaimProof {
@@ -426,5 +500,68 @@ mod tests {
         );
         let combined = super::aggregate_reclaim_proofs(&[alive]);
         assert_eq!(combined.class(), ReclaimClass::DescendantsAlive);
+    }
+
+    #[test]
+    fn as_str_matches_wire_literals_for_every_variant() {
+        for (reason, expected) in [
+            (ReclaimReason::Cancelled, "cancelled"),
+            (ReclaimReason::Timeout, "timeout"),
+            (ReclaimReason::Shutdown, "shutdown"),
+        ] {
+            assert_eq!(reason.as_str(), expected);
+        }
+        for (abort, expected) in [
+            (AbortObservation::NotRequested, "not_requested"),
+            (AbortObservation::Requested, "requested"),
+        ] {
+            assert_eq!(abort.as_str(), expected);
+        }
+        for (leader, expected) in [
+            (LeaderExit::NotObserved, "not_observed"),
+            (LeaderExit::Exited, "exited"),
+            (LeaderExit::Gone, "gone"),
+        ] {
+            assert_eq!(leader.as_str(), expected);
+        }
+        for (tree, expected) in [
+            (TreeExit::Gone, "gone"),
+            (TreeExit::ZombiesOnly, "zombies_only"),
+            (
+                TreeExit::Alive {
+                    survivors: vec![Survivor::new(1, 0, "fixture")],
+                },
+                "alive",
+            ),
+            (TreeExit::Unverified, "unverified"),
+        ] {
+            assert_eq!(tree.as_str(), expected);
+        }
+        for (cleanup, expected) in [
+            (
+                Cleanup::Done {
+                    escalated_to_kill: true,
+                },
+                "done",
+            ),
+            (
+                Cleanup::Failed {
+                    detail: "fixture".to_owned(),
+                },
+                "failed",
+            ),
+            (Cleanup::NotNeeded, "not_needed"),
+        ] {
+            assert_eq!(cleanup.as_str(), expected);
+        }
+        for (class, expected) in [
+            (ReclaimClass::Reclaimed, "reclaimed"),
+            (ReclaimClass::Cancelled, "cancelled"),
+            (ReclaimClass::Timeout, "timeout"),
+            (ReclaimClass::DescendantsAlive, "descendants_alive"),
+            (ReclaimClass::Unverified, "unverified"),
+        ] {
+            assert_eq!(class.as_str(), expected);
+        }
     }
 }

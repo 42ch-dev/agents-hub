@@ -793,3 +793,66 @@ async fn lookup_resolves_canonical_alias_and_rejects_untrusted_missing_and_unkno
     assert_eq!(report.verified(&manifest, "ke-unknown"), None);
     assert_eq!(classification.verified_runtime("ke-unknown"), None);
 }
+
+#[test]
+fn builtin_manifest_is_cached_and_returns_equal_manifests() {
+    let first = Discovery::builtin_manifest().expect("builtin manifest");
+    let second = Discovery::builtin_manifest().expect("builtin manifest");
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn run_for_entry_reports_only_the_requested_entry() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-entry-one", "exit 0");
+    fixture.executable("ke-entry-two", "exit 0");
+    let manifest = fixture.manifest(&["ke-entry-one", "ke-entry-two"]);
+    let env = fixture.env("/bin/zsh");
+    let report = Discovery::run_for_entry(
+        &manifest,
+        &env,
+        &RuntimeRegistry::new(),
+        "ke-entry-one",
+    )
+    .await;
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.candidates[0].0, "ke-entry-one");
+    assert!(
+        matches!(report.candidates[0].1, Discovered::Verified(_)),
+        "{report:#?}"
+    );
+
+    let unknown =
+        Discovery::run_for_entry(&manifest, &env, &RuntimeRegistry::new(), "ke-unknown").await;
+    assert!(unknown.candidates.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_skips_missing_and_duplicate_path_directories() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-path-tool", "exit 0");
+    let missing = fixture._root.path().join("missing-dir");
+    let mut env = fixture.env("/bin/zsh");
+    env.env = HashMap::from([(
+        "PATH".to_owned(),
+        std::env::join_paths([
+            missing.as_os_str(),
+            fixture.bin.as_os_str(),
+            fixture.bin.as_os_str(),
+            missing.as_os_str(),
+        ])
+        .expect("joined PATH")
+        .to_string_lossy()
+        .into_owned(),
+    )]);
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-path-tool"]),
+        &env,
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert!(
+        matches!(answer(&report, "ke-path-tool"), Discovered::Verified(_)),
+        "{report:#?}"
+    );
+}

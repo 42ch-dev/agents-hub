@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(any(
@@ -120,10 +119,15 @@ pub(crate) fn create_private_temp_dir_in(
     base: &std::path::Path,
     prefix: &str,
 ) -> std::io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("{prefix}-{}-{nonce}", std::process::id()));
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let path = base.join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            hex_suffix(&random)
+        ));
         match crate::catalog::create_private_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -134,4 +138,45 @@ pub(crate) fn create_private_temp_dir_in(
         std::io::ErrorKind::AlreadyExists,
         "private temporary directory could not be created",
     ))
+}
+
+fn hex_suffix(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+
+    let mut suffix = String::with_capacity(32);
+    for byte in bytes {
+        write!(&mut suffix, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    suffix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_private_temp_dir_in;
+
+    #[test]
+    fn private_temp_dir_uses_a_random_hex_suffix_and_unique_paths() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let first = create_private_temp_dir_in(root.path(), "ke-temp").expect("first temp dir");
+        let second = create_private_temp_dir_in(root.path(), "ke-temp").expect("second temp dir");
+        assert_ne!(first, second);
+        let prefix = format!("ke-temp-{}-", std::process::id());
+        for path in [&first, &second] {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("utf-8 temp dir name");
+            let suffix = name
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("unexpected temp dir name {name}"));
+            assert_eq!(suffix.len(), 32, "{name}");
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{name}"
+            );
+            assert!(path.is_dir(), "{name}");
+        }
+    }
 }

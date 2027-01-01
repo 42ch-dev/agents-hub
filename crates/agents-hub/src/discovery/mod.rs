@@ -246,10 +246,23 @@ pub struct Discovery;
 impl Discovery {
     /// Parses the built-in Step 0 candidate inventory as Layer 0 data.
     ///
+    /// The parsed manifest is cached so repeated runs do not re-parse the
+    /// embedded inventory.
+    ///
     /// # Errors
     /// Returns a manifest error if the embedded data violates the foundation schema.
     pub fn builtin_manifest() -> Result<Manifest, crate::manifest::ManifestError> {
-        Manifest::parse(include_str!("../../harnesses.json"))
+        static BUILTIN_MANIFEST: std::sync::LazyLock<Result<Manifest, String>> =
+            std::sync::LazyLock::new(|| {
+                Manifest::parse(include_str!("../../harnesses.json"))
+                    .map_err(|error| error.to_string())
+            });
+        match &*BUILTIN_MANIFEST {
+            Ok(manifest) => Ok(manifest.clone()),
+            // The embedded inventory is fixed at build time; malformed data
+            // re-parses only to surface the original schema error type.
+            Err(_) => Manifest::parse(include_str!("../../harnesses.json")),
+        }
     }
 
     /// Scans the merged caller `PATH` and cross-platform enrichment without spawning a shell.
@@ -259,6 +272,35 @@ impl Discovery {
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
         Self::run_with_extra_dirs(manifest, env, registry, &[]).await
+    }
+
+    /// Discovers one manifest entry by canonical id or alias without probing
+    /// other entries.
+    pub async fn run_for_entry(
+        manifest: &Manifest,
+        env: &ProbeEnv,
+        registry: &RuntimeRegistry,
+        entry_id: &str,
+    ) -> DiscoveryReport {
+        let wanted = entry_id.trim();
+        let matched = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(wanted))
+            .or_else(|| manifest.normalize(wanted));
+        let Some(matched) = matched else {
+            let empty = Manifest::new(manifest.version, Vec::new());
+            return failed_report(
+                &empty,
+                ProbeFailure {
+                    shell: ProbeShell::Sh,
+                    detail: format!("unknown manifest entry {entry_id:?}"),
+                },
+            );
+        };
+        let mut filtered = manifest.clone();
+        filtered.entries.retain(|entry| entry.id == matched.id);
+        Self::run_with_extra_dirs(&filtered, env, registry, &[]).await
     }
 
     /// Runs discovery with explicit options, including optional login-shell probing.
@@ -287,9 +329,24 @@ impl Discovery {
             .into_iter()
             .map(|(_, command)| command)
             .collect();
-        let found = match scan_path(&commands, env, extra_dirs) {
-            Ok(found) => found,
-            Err(failure) => return failed_report(manifest, failure),
+        let scan_env = env.clone();
+        let scan_dirs = extra_dirs.to_vec();
+        let found = match tokio::task::spawn_blocking(move || {
+            scan_path(&commands, &scan_env, &scan_dirs)
+        })
+        .await
+        {
+            Ok(Ok(found)) => found,
+            Ok(Err(failure)) => return failed_report(manifest, failure),
+            Err(error) => {
+                return failed_report(
+                    manifest,
+                    ProbeFailure {
+                        shell: ProbeShell::Sh,
+                        detail: format!("discovery scan task failed: {error}"),
+                    },
+                );
+            }
         };
         let answers = vec![ShellAnswer::Clean(BatchProbe {
             // Pure-Rust discovery reports Sh for DiscoveryReport batch compatibility.
@@ -298,7 +355,7 @@ impl Discovery {
             elapsed: started.elapsed(),
             found,
         })];
-        report_from_answers(manifest, env, registry, answers)
+        report_from_answers(manifest, env, registry, answers).await
     }
 
     /// Runs the explicit opt-in login-shell probe with the user shell under the real `HOME`.
@@ -342,7 +399,7 @@ impl Discovery {
         shell_path.push_str("/usr/bin:/bin");
         probe_env.env.insert("PATH".to_owned(), shell_path);
         let answers = probe::probe(&commands, &probe_env, &Supervisor::new()).await;
-        report_from_answers(manifest, env, registry, answers)
+        report_from_answers(manifest, env, registry, answers).await
     }
 }
 
@@ -439,9 +496,7 @@ fn scan_path(
         });
     }
     let merged = merged_path(env, extra_dirs)?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&merged)
-        .filter(|dir| dir.is_absolute())
-        .collect();
+    let dirs = scan_dirs(&merged);
     #[cfg(windows)]
     let extensions = parse_pathext(&env.env);
     #[cfg(not(windows))]
@@ -466,6 +521,17 @@ fn scan_path(
         }
     }
     Ok(found)
+}
+
+/// Splits a merged `PATH`, keeping only existing absolute directories once in
+/// first-seen order.
+fn scan_dirs(merged: &OsStr) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    std::env::split_paths(merged)
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| seen.insert(dir.clone()))
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 fn valid_command(command: &str) -> bool {
@@ -504,7 +570,35 @@ fn executable_candidate(path: &Path, extensions: &[String]) -> bool {
     }
 }
 
-fn report_from_answers(
+async fn report_from_answers(
+    manifest: &Manifest,
+    env: &ProbeEnv,
+    registry: &RuntimeRegistry,
+    answers: Vec<ShellAnswer>,
+) -> DiscoveryReport {
+    let owned_manifest = manifest.clone();
+    let fallback_manifest = manifest.clone();
+    let owned_env = env.clone();
+    let owned_registry = registry.clone();
+    match tokio::task::spawn_blocking(move || {
+        report_from_answers_blocking(&owned_manifest, &owned_env, &owned_registry, answers)
+    })
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => failed_report(
+            &fallback_manifest,
+            ProbeFailure {
+                shell: ProbeShell::Sh,
+                detail: format!("discovery verification task failed: {error}"),
+            },
+        ),
+    }
+}
+
+/// Blocking verification half of [`report_from_answers`], run off Tokio worker
+/// threads because trust checks touch the filesystem.
+fn report_from_answers_blocking(
     manifest: &Manifest,
     env: &ProbeEnv,
     registry: &RuntimeRegistry,
@@ -546,18 +640,19 @@ fn report_from_answers(
             let paths = &reported[&command];
             let mut untrusted_reason = None;
             let verified = paths.iter().find_map(|path| {
-                let canonical = match probe::trusted_file(path, env.uid) {
-                    Ok((canonical, _)) => canonical,
+                let (canonical, file_id) = match probe::trusted_file(path, env.uid) {
+                    Ok(trusted) => trusted,
                     Err(reason) => {
                         untrusted_reason.get_or_insert(reason);
                         return None;
                     }
                 };
-                VerifiedRuntime::verify(
+                VerifiedRuntime::from_trusted(
                     entry_id.clone(),
                     entry.bindings.clone(),
                     entry.catalog.clone(),
-                    &canonical,
+                    canonical,
+                    file_id,
                 )
                 .ok()
             });
@@ -601,8 +696,8 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    #[test]
-    fn verification_failed_fallback_round_trips_to_concrete_trust_reason() {
+    #[tokio::test]
+    async fn verification_failed_fallback_round_trips_to_concrete_trust_reason() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().expect("temporary directory");
@@ -634,7 +729,7 @@ mod tests {
             Duration::ZERO,
             vec![("ke-discovery-fallback".to_owned(), executable)],
         ))];
-        let report = report_from_answers(&manifest, &env, &RuntimeRegistry::new(), answers);
+        let report = report_from_answers(&manifest, &env, &RuntimeRegistry::new(), answers).await;
         let verdict = &report.candidates[0].1;
         assert_eq!(
             verdict,
@@ -644,6 +739,32 @@ mod tests {
             verdict.trust_failure_reason(),
             Some(TrustFailureReason::IdentityChanged)
         );
+    }
+
+    #[test]
+    fn builtin_manifest_is_cached_and_returns_equal_manifests() {
+        let first = Discovery::builtin_manifest().expect("builtin manifest");
+        let second = Discovery::builtin_manifest().expect("builtin manifest");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn scan_dirs_dedups_in_order_and_skips_missing_or_relative_entries() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir_all(&first).expect("first dir");
+        std::fs::create_dir_all(&second).expect("second dir");
+        let missing = root.path().join("missing");
+        let merged = std::env::join_paths([
+            missing.as_os_str(),
+            first.as_os_str(),
+            first.as_os_str(),
+            OsStr::new("relative/dir"),
+            second.as_os_str(),
+        ])
+        .expect("joined PATH");
+        assert_eq!(scan_dirs(&merged), vec![first, second]);
     }
 
     #[test]

@@ -393,3 +393,79 @@ fn untrusted_file_refusals_retain_concrete_sanitized_trust_reason() {
         Some(TrustFailureReason::IdentityChanged)
     );
 }
+
+#[test]
+fn registry_issue_reuses_identical_runtime_and_issues_new_when_any_field_differs() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let program = shebang_chain(directory.path(), 0o755);
+    let registry = RuntimeRegistry::new();
+    let first = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    let second = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_eq!(first, second);
+    assert_eq!(registry.list(), vec![first.clone()]);
+
+    let other_entry = registry.issue(
+        VerifiedRuntime::verify("other".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_entry, first);
+
+    let other_bindings = registry.issue(
+        VerifiedRuntime::verify(
+            "custom".to_owned(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
+                    args: vec!["--acp".to_owned()],
+                },
+            )],
+            None,
+            &program,
+        )
+        .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_bindings, first);
+    assert_ne!(other_bindings, other_entry);
+
+    let other_catalog = registry.issue(
+        VerifiedRuntime::verify(
+            "custom".to_owned(),
+            bindings(),
+            Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            )),
+            &program,
+        )
+        .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_catalog, first);
+
+    let other_client = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies")
+            .with_launch(Some(ClientInfo::new(
+                "other-client".to_owned(),
+                "0.0.0-fixture".to_owned(),
+            ))),
+    );
+    assert_ne!(other_client, first);
+
+    fs::write(&program, "#!/bin/sh\nexit 3\n").expect("replace program");
+    set_mode(&program, 0o755);
+    let changed_file = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(changed_file, first);
+    assert_ne!(changed_file, other_entry);
+    assert_ne!(changed_file, other_bindings);
+    assert_eq!(registry.list().len(), 6);
+}

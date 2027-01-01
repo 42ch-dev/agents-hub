@@ -164,6 +164,7 @@ mod unix {
         leader_exited: bool,
         tracked: &mut ObservedSurvivors,
         verify_tracked: bool,
+        resolve_comm: bool,
     ) -> GroupState {
         // `/proc` reads and `proc_pidinfo` calls are blocking syscalls; keep them
         // off Tokio worker threads so polling never stalls unrelated tasks.
@@ -173,14 +174,14 @@ mod unix {
             Vec::new()
         };
         let snapshot = match tokio::task::spawn_blocking(move || {
-            let entries = enumerate_group(pgid, leader_pid)?;
+            let entries = enumerate_group(pgid, leader_pid, resolve_comm)?;
             let mut direct = BTreeMap::new();
             if verify_tracked {
                 for pid in known_pids {
                     if entries.iter().any(|entry| entry.pid == pid) {
                         continue;
                     }
-                    direct.insert(pid, inspect_pid(pid));
+                    direct.insert(pid, inspect_pid(pid, resolve_comm));
                 }
             }
             Ok(GroupSnapshot { entries, direct })
@@ -332,6 +333,14 @@ mod unix {
         }
     }
 
+    /// Backoff intervals between group-clear observations.
+    const CLEAR_BACKOFF_MS: [u64; 5] = [1, 2, 5, 10, 25];
+
+    fn next_clear_wait(step: usize, poll: Duration, remaining: Duration) -> Duration {
+        let interval = Duration::from_millis(CLEAR_BACKOFF_MS[step.min(CLEAR_BACKOFF_MS.len() - 1)]);
+        interval.min(poll).min(remaining)
+    }
+
     async fn wait_clear(
         pgid: u32,
         leader_pid: u32,
@@ -340,12 +349,16 @@ mod unix {
         tracked: &mut ObservedSurvivors,
     ) -> bool {
         let start = Instant::now();
+        let mut step = 0usize;
         loop {
+            // Intermediate polls skip `proc_pidpath` on macOS; final observation
+            // resolves full command paths for survivor reporting.
             let state = observe_group(
                 pgid,
                 leader_pid,
                 leader_exited_now(leader_pid),
                 tracked,
+                false,
                 false,
             )
             .await;
@@ -356,28 +369,13 @@ mod unix {
             if elapsed >= grace {
                 return false;
             }
-            tokio::time::sleep(poll.min(grace - elapsed)).await;
+            tokio::time::sleep(next_clear_wait(step, poll, grace - elapsed)).await;
+            step += 1;
         }
     }
 
-    async fn reap_leader(
-        child: &mut tokio::process::Child,
-        grace: Duration,
-        poll: Duration,
-    ) -> bool {
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) => {
-                    if start.elapsed() >= grace {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            }
-            tokio::time::sleep(poll).await;
-        }
+    async fn reap_leader(child: &mut tokio::process::Child, grace: Duration) -> bool {
+        matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
     }
 
     fn unresolved_signal_error(
@@ -420,7 +418,8 @@ mod unix {
             // An observation failure leaves the leader owned and unreaped; do not
             // use a failed observation as evidence that the group is already clear.
             let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
-            let initial = observe_group(id.pgid, id.pid, leader_exited, &mut tracked, false).await;
+            let initial =
+                observe_group(id.pgid, id.pid, leader_exited, &mut tracked, false, false).await;
 
             if matches!(initial, GroupState::Gone | GroupState::ZombiesOnly)
                 && (leader_exited || !leader_was_owned)
@@ -428,7 +427,7 @@ mod unix {
                 let mut reap_failed = false;
                 let leader_exit = match leader.as_deref_mut() {
                     Some(child) => {
-                        if reap_leader(child, request.budget.kill_grace, poll).await {
+                        if reap_leader(child, request.budget.kill_grace).await {
                             *leader_reaped = true;
                             LeaderExit::Exited
                         } else {
@@ -494,7 +493,7 @@ mod unix {
         } else if group_clear {
             match leader {
                 Some(child) => {
-                    if reap_leader(child, request.budget.kill_grace, poll).await {
+                    if reap_leader(child, request.budget.kill_grace).await {
                         *leader_reaped = true;
                         LeaderExit::Exited
                     } else {
@@ -511,7 +510,7 @@ mod unix {
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
         let final_state =
-            observe_group(id.pgid, id.pid, leader_exited_evidence, &mut tracked, true).await;
+            observe_group(id.pgid, id.pid, leader_exited_evidence, &mut tracked, true, true).await;
         let mut tree_exit = match &final_state {
             GroupState::Gone => TreeExit::Gone,
             GroupState::ZombiesOnly => TreeExit::ZombiesOnly,
@@ -568,36 +567,136 @@ mod unix {
     }
 
     #[cfg(target_os = "macos")]
-    fn enumerate_group(pgid: u32, leader_pid: u32) -> Result<Vec<ProcEntry>, String> {
+    fn enumerate_group(
+        pgid: u32,
+        leader_pid: u32,
+        resolve_comm: bool,
+    ) -> Result<Vec<ProcEntry>, String> {
         let _ = leader_pid;
-        macos::enumerate_group(pgid)
+        macos::enumerate_group(pgid, resolve_comm)
     }
 
     #[cfg(target_os = "linux")]
-    fn enumerate_group(pgid: u32, leader_pid: u32) -> Result<Vec<ProcEntry>, String> {
+    fn enumerate_group(
+        pgid: u32,
+        leader_pid: u32,
+        resolve_comm: bool,
+    ) -> Result<Vec<ProcEntry>, String> {
+        let _ = resolve_comm;
         linux::enumerate_group(pgid, leader_pid)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn enumerate_group(pgid: u32, leader_pid: u32) -> Result<Vec<ProcEntry>, String> {
-        let _ = (pgid, leader_pid);
+    fn enumerate_group(
+        pgid: u32,
+        leader_pid: u32,
+        resolve_comm: bool,
+    ) -> Result<Vec<ProcEntry>, String> {
+        let _ = (pgid, leader_pid, resolve_comm);
         Err("native process-group enumeration is unsupported on this platform".to_string())
     }
 
     #[cfg(target_os = "macos")]
-    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
-        macos::inspect_pid(pid)
+    fn inspect_pid(pid: u32, resolve_comm: bool) -> Result<PidInspection, String> {
+        macos::inspect_pid(pid, resolve_comm)
     }
 
     #[cfg(target_os = "linux")]
-    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
+    fn inspect_pid(pid: u32, resolve_comm: bool) -> Result<PidInspection, String> {
+        let _ = resolve_comm;
         linux::inspect_pid(pid)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
-        let _ = pid;
+    fn inspect_pid(pid: u32, resolve_comm: bool) -> Result<PidInspection, String> {
+        let _ = (pid, resolve_comm);
         Err("native process inspection is unsupported on this platform".to_string())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn is_absent_proc_error(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    }
+
+    /// `/proc` entries that may disappear or be hidden while scanning are
+    /// skipped; tracked survivors are still inspected fail-closed elsewhere.
+    #[cfg(any(target_os = "linux", test))]
+    fn is_enumeration_skip_error(error: &std::io::Error) -> bool {
+        is_absent_proc_error(error)
+            || error.kind() == std::io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error())
+    }
+
+    /// Minimal `/proc/<pid>/stat` membership fields; no `comm`/`state` allocation.
+    #[cfg(any(target_os = "linux", test))]
+    #[derive(Clone, Copy, Debug)]
+    struct ProcHeader {
+        pid: u32,
+        ppid: u32,
+        pgrp: i64,
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    struct ProcStatParts<'a> {
+        comm: &'a [u8],
+        state: &'a [u8],
+        ppid: &'a [u8],
+        pgrp: &'a [u8],
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn split_proc_stat<'a>(pid: u32, stat: &'a [u8]) -> Result<ProcStatParts<'a>, String> {
+        let Some(open) = stat.iter().position(|&byte| byte == b'(') else {
+            return Err(format!("malformed stat for pid {pid}: missing '('"));
+        };
+        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
+            return Err(format!("malformed stat for pid {pid}: missing ')'"));
+        };
+        if close < open {
+            return Err(format!("malformed stat for pid {pid}: missing ')'"));
+        }
+        let comm = &stat[open + 1..close];
+        let rest = &stat[close + 1..];
+        let mut fields = rest
+            .split(|byte: &u8| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let (Some(state), Some(ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!(
+                "malformed stat for pid {pid}: missing state/ppid/pgrp"
+            ));
+        };
+        Ok(ProcStatParts {
+            comm,
+            state,
+            ppid,
+            pgrp,
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn parse_proc_pid_fields(
+        pid: u32,
+        ppid: &[u8],
+        pgrp: &[u8],
+    ) -> Result<ProcHeader, String> {
+        // A task dying during enumeration reports pgrp -1; it cannot belong to a live target group.
+        let pgrp = std::str::from_utf8(pgrp)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid pgrp"))?;
+        let ppid = std::str::from_utf8(ppid)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid ppid"))?;
+        Ok(ProcHeader { pid, ppid, pgrp })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn parse_proc_stat_header(pid: u32, stat: &[u8]) -> Result<ProcHeader, String> {
+        let parts = split_proc_stat(pid, stat)?;
+        parse_proc_pid_fields(pid, parts.ppid, parts.pgrp)
     }
 
     /// Raw `/proc/<pid>/stat` fields needed to decide tree membership. `comm`
@@ -638,41 +737,14 @@ mod unix {
 
     #[cfg(any(target_os = "linux", test))]
     fn parse_proc_stat_raw(pid: u32, stat: &[u8]) -> Result<ParsedProc, String> {
-        let Some(open) = stat.iter().position(|&byte| byte == b'(') else {
-            return Err(format!("malformed stat for pid {pid}: missing '('"));
-        };
-        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
-            return Err(format!("malformed stat for pid {pid}: missing ')'"));
-        };
-        if close < open {
-            return Err(format!("malformed stat for pid {pid}: missing ')'"));
-        }
-        let comm = &stat[open + 1..close];
-        let rest = &stat[close + 1..];
-        let mut fields = rest
-            .split(|byte: &u8| byte.is_ascii_whitespace())
-            .filter(|field| !field.is_empty());
-        let (Some(state), Some(ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(format!(
-                "malformed stat for pid {pid}: missing state/ppid/pgrp"
-            ));
-        };
-        // A task dying during enumeration reports pgrp -1; it cannot belong to a live target group.
-        let pgrp = std::str::from_utf8(pgrp)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid pgrp"))?;
-        let ppid = std::str::from_utf8(ppid)
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid ppid"))?;
+        let parts = split_proc_stat(pid, stat)?;
+        let header = parse_proc_pid_fields(pid, parts.ppid, parts.pgrp)?;
         Ok(ParsedProc {
-            pid,
-            ppid,
-            pgrp,
-            state: state.to_vec(),
-            comm: String::from_utf8_lossy(comm).into_owned(),
+            pid: header.pid,
+            ppid: header.ppid,
+            pgrp: header.pgrp,
+            state: parts.state.to_vec(),
+            comm: String::from_utf8_lossy(parts.comm).into_owned(),
         })
     }
 
@@ -727,6 +799,30 @@ mod unix {
             entries.push(proc_entry.into_entry()?);
         }
         Ok(entries)
+    }
+
+    /// Selects matching headers first so full stat parsing and `comm`/`state`
+    /// allocation happen only for candidates.
+    #[cfg(any(target_os = "linux", test))]
+    fn select_tree_headers(
+        pgid: u32,
+        leader_pid: u32,
+        headers: &[ProcHeader],
+    ) -> Vec<ProcHeader> {
+        let parents: std::collections::BTreeMap<u32, u32> = headers
+            .iter()
+            .map(|header| (header.pid, header.ppid))
+            .collect();
+        let target_pgrp = i64::from(pgid);
+        headers
+            .iter()
+            .copied()
+            .filter(|header| {
+                header.pgrp == target_pgrp
+                    || header.pid == leader_pid
+                    || descends_from_leader(header.pid, leader_pid, &parents)
+            })
+            .collect()
     }
 
     #[cfg(target_os = "macos")]
@@ -906,7 +1002,20 @@ mod unix {
             Ok(Some(info))
         }
 
-        fn proc_entry(pid: u32, info: &ProcBsdInfo) -> Result<ProcEntry, String> {
+        fn comm_from_info(info: &ProcBsdInfo) -> String {
+            let comm = c_string(&info.pbi_comm);
+            if comm.is_empty() {
+                c_string(&info.pbi_name)
+            } else {
+                comm
+            }
+        }
+
+        fn proc_entry(
+            pid: u32,
+            info: &ProcBsdInfo,
+            resolve_comm: bool,
+        ) -> Result<ProcEntry, String> {
             let zombie = match info.pbi_status {
                 PBI_STATUS_ZOMBIE => true,
                 PBI_STATUS_MIN..=PBI_STATUS_MAX => false,
@@ -914,14 +1023,11 @@ mod unix {
                     return Err(format!("unknown process state {other} for pid {pid}"));
                 }
             };
-            let comm = pid_path(pid).unwrap_or_else(|| {
-                let comm = c_string(&info.pbi_comm);
-                if comm.is_empty() {
-                    c_string(&info.pbi_name)
-                } else {
-                    comm
-                }
-            });
+            let comm = if resolve_comm {
+                pid_path(pid).unwrap_or_else(|| comm_from_info(info))
+            } else {
+                comm_from_info(info)
+            };
             Ok(ProcEntry {
                 zombie,
                 pid,
@@ -930,7 +1036,7 @@ mod unix {
             })
         }
 
-        fn inspect(pid: u32, pgid: u32) -> Result<Option<ProcEntry>, String> {
+        fn inspect(pid: u32, pgid: u32, resolve_comm: bool) -> Result<Option<ProcEntry>, String> {
             let Some(info) = read_bsd_info(pid)? else {
                 // The pid was listed in the group but is no longer inspectable;
                 // macOS reports zombies as ESRCH, so this member is non-live.
@@ -944,17 +1050,20 @@ mod unix {
             if info.pbi_pid != pid || info.pbi_pgid != pgid {
                 return Ok(None);
             }
-            Ok(Some(proc_entry(pid, &info)?))
+            Ok(Some(proc_entry(pid, &info, resolve_comm)?))
         }
 
-        pub(super) fn inspect_pid(pid: u32) -> Result<super::PidInspection, String> {
+        pub(super) fn inspect_pid(
+            pid: u32,
+            resolve_comm: bool,
+        ) -> Result<super::PidInspection, String> {
             let Some(info) = read_bsd_info(pid)? else {
                 return Ok(super::PidInspection::Absent);
             };
             if info.pbi_pid != pid {
                 return Ok(super::PidInspection::Absent);
             }
-            let entry = proc_entry(pid, &info)?;
+            let entry = proc_entry(pid, &info, resolve_comm)?;
             if entry.zombie {
                 Ok(super::PidInspection::Zombie)
             } else {
@@ -962,10 +1071,13 @@ mod unix {
             }
         }
 
-        pub(super) fn enumerate_group(pgid: u32) -> Result<Vec<ProcEntry>, String> {
+        pub(super) fn enumerate_group(
+            pgid: u32,
+            resolve_comm: bool,
+        ) -> Result<Vec<ProcEntry>, String> {
             let mut entries = Vec::new();
             for pid in list_pids(pgid)? {
-                if let Some(entry) = inspect(pid, pgid)? {
+                if let Some(entry) = inspect(pid, pgid, resolve_comm)? {
                     entries.push(entry);
                 }
             }
@@ -975,7 +1087,47 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     mod linux {
-        use super::{PidInspection, ProcEntry, parse_proc_stat_raw, select_tree_entries};
+        use std::io::Read as _;
+        use std::path::Path;
+
+        use super::{
+            PidInspection, ProcEntry, ProcHeader, is_absent_proc_error,
+            is_enumeration_skip_error, parse_proc_stat_header, parse_proc_stat_raw,
+            select_tree_headers,
+        };
+
+        const PROC_STAT_BUFFER_BYTES: usize = 4096;
+
+        /// Reads `/proc/<pid>/stat` into a fixed stack buffer without heap
+        /// allocation, skipping errors selected by `skip`.
+        fn read_proc_stat<T>(
+            path: &Path,
+            skip: impl Fn(&std::io::Error) -> bool,
+            parse: impl FnOnce(&[u8]) -> Result<T, String>,
+        ) -> Result<Option<T>, String> {
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if skip(&error) => return Ok(None),
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            };
+            let mut buffer = [0_u8; PROC_STAT_BUFFER_BYTES];
+            let mut filled = 0;
+            loop {
+                if filled == buffer.len() {
+                    return Err(format!(
+                        "{} exceeds {PROC_STAT_BUFFER_BYTES} bytes",
+                        path.display()
+                    ));
+                }
+                match file.read(&mut buffer[filled..]) {
+                    Ok(0) => break,
+                    Ok(count) => filled += count,
+                    Err(error) if skip(&error) => return Ok(None),
+                    Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+                }
+            }
+            parse(&buffer[..filled]).map(Some)
+        }
 
         pub(super) fn enumerate_group(
             pgid: u32,
@@ -983,7 +1135,7 @@ mod unix {
         ) -> Result<Vec<ProcEntry>, String> {
             let proc_dir = std::fs::read_dir("/proc")
                 .map_err(|error| format!("cannot read /proc: {error}"))?;
-            let mut parsed = Vec::new();
+            let mut headers: Vec<ProcHeader> = Vec::new();
             for dir_entry in proc_dir {
                 let dir_entry =
                     dir_entry.map_err(|error| format!("cannot read /proc entry: {error}"))?;
@@ -999,37 +1151,45 @@ mod unix {
                     continue;
                 };
                 let stat_path = dir_entry.path().join("stat");
-                let stat = match std::fs::read(&stat_path) {
-                    Ok(stat) => stat,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            || error.raw_os_error()
-                                == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(format!("cannot read {}: {error}", stat_path.display()));
-                    }
+                let Some(header) = read_proc_stat(
+                    &stat_path,
+                    is_enumeration_skip_error,
+                    |stat| parse_proc_stat_header(pid, stat),
+                )?
+                else {
+                    continue;
                 };
-                parsed.push(parse_proc_stat_raw(pid, &stat)?);
+                headers.push(header);
             }
-            select_tree_entries(pgid, leader_pid, parsed)
+            let selected = select_tree_headers(pgid, leader_pid, &headers);
+            let mut entries = Vec::with_capacity(selected.len());
+            for header in selected {
+                let stat_path = Path::new("/proc").join(header.pid.to_string()).join("stat");
+                let Some(parsed) = read_proc_stat(
+                    &stat_path,
+                    is_enumeration_skip_error,
+                    |stat| parse_proc_stat_raw(header.pid, stat),
+                )?
+                else {
+                    continue;
+                };
+                entries.push(parsed.into_entry()?);
+            }
+            Ok(entries)
         }
 
         pub(super) fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
             let stat_path = format!("/proc/{pid}/stat");
-            let stat = match std::fs::read(&stat_path) {
-                Ok(stat) => stat,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
-                {
-                    return Ok(PidInspection::Absent);
-                }
-                Err(error) => return Err(format!("cannot read {stat_path}: {error}")),
+            // Tracked survivors fail closed: only an absent pid is not an error.
+            let Some(parsed) = read_proc_stat(
+                Path::new(&stat_path),
+                is_absent_proc_error,
+                |stat| parse_proc_stat_raw(pid, stat),
+            )?
+            else {
+                return Ok(PidInspection::Absent);
             };
-            let entry = parse_proc_stat_raw(pid, &stat)?.into_entry()?;
+            let entry = parsed.into_entry()?;
             if entry.zombie {
                 Ok(PidInspection::Zombie)
             } else {
@@ -1041,10 +1201,13 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use std::collections::BTreeMap;
+        use std::time::Duration;
 
         use super::{
             GroupState, ObservedSurvivors, PidInspection, Probe, ProcEntry, classify_group,
-            parse_proc_stat, parse_proc_stat_raw, select_tree_entries,
+            is_absent_proc_error, is_enumeration_skip_error, next_clear_wait, parse_proc_stat,
+            parse_proc_stat_header, parse_proc_stat_raw, reap_leader, select_tree_entries,
+            select_tree_headers,
         };
 
         fn live_entry(pid: u32, ppid: u32, comm: &str) -> ProcEntry {
@@ -1305,6 +1468,122 @@ mod unix {
             let malformed = b"55 (no-close S 1 4242\n";
             let error = parse_proc_stat(55, malformed, 4242).expect_err("missing ')' must fail");
             assert!(error.contains("missing ')'"), "{error}");
+        }
+
+        #[test]
+        fn proc_stat_header_exposes_membership_and_rejects_malformed_inputs() {
+            let line = stat_line(1234, b"bad)name", b"R", 77, 4242);
+            let header = parse_proc_stat_header(1234, &line).expect("valid header");
+            assert_eq!(header.pid, 1234);
+            assert_eq!(header.ppid, 77);
+            assert_eq!(header.pgrp, 4242);
+
+            for malformed in [
+                b"1234 bad) S 1 4242\n".as_slice(),
+                b"1234 (bad S 1 4242\n".as_slice(),
+                b"1234 (bad) S 1 nope 0 0\n".as_slice(),
+                b"1234 (bad) S x 4242 0 0\n".as_slice(),
+            ] {
+                assert!(
+                    parse_proc_stat_header(1234, malformed).is_err(),
+                    "{}",
+                    String::from_utf8_lossy(malformed)
+                );
+            }
+        }
+
+        #[test]
+        fn enumeration_skips_permission_denied_but_inspection_stays_fail_closed() {
+            let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            let eacces =
+                std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+            let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+            let esrch = std::io::Error::from_raw_os_error(rustix::io::Errno::SRCH.raw_os_error());
+            let other = std::io::Error::from(std::io::ErrorKind::InvalidData);
+            for error in [&denied, &eacces, &missing, &esrch] {
+                assert!(is_enumeration_skip_error(error), "{error}");
+            }
+            assert!(!is_enumeration_skip_error(&other));
+            for error in [&denied, &eacces] {
+                assert!(
+                    !is_absent_proc_error(error),
+                    "inspection must fail closed: {error}"
+                );
+            }
+            assert!(is_absent_proc_error(&missing));
+            assert!(is_absent_proc_error(&esrch));
+        }
+
+        #[test]
+        fn wait_clear_backoff_follows_schedule_clamped_by_poll_and_grace() {
+            let poll = Duration::from_millis(25);
+            let remaining = Duration::from_secs(1);
+            let schedule: Vec<Duration> = (0..7)
+                .map(|step| next_clear_wait(step, poll, remaining))
+                .collect();
+            assert_eq!(
+                schedule,
+                vec![
+                    Duration::from_millis(1),
+                    Duration::from_millis(2),
+                    Duration::from_millis(5),
+                    Duration::from_millis(10),
+                    Duration::from_millis(25),
+                    Duration::from_millis(25),
+                    Duration::from_millis(25),
+                ]
+            );
+            assert_eq!(
+                next_clear_wait(4, Duration::from_millis(10), remaining),
+                Duration::from_millis(10)
+            );
+            assert_eq!(
+                next_clear_wait(4, Duration::from_secs(1), Duration::from_millis(3)),
+                Duration::from_millis(3)
+            );
+            assert_eq!(
+                next_clear_wait(0, Duration::from_secs(1), Duration::ZERO),
+                Duration::ZERO
+            );
+        }
+
+        #[tokio::test]
+        async fn reap_leader_is_event_driven_for_immediate_exit_and_timeout() {
+            let mut exited = tokio::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exit 0")
+                .spawn()
+                .expect("spawn exiting leader");
+            assert!(reap_leader(&mut exited, Duration::from_secs(2)).await);
+
+            let mut running = tokio::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec /bin/sleep 30")
+                .spawn()
+                .expect("spawn running leader");
+            assert!(!reap_leader(&mut running, Duration::from_millis(20)).await);
+            let _ = running.kill().await;
+            let _ = running.wait().await;
+        }
+
+        #[test]
+        fn select_tree_headers_matches_tree_selection() {
+            let lines = [
+                (100u32, stat_line(100, b"leader", b"S", 1, 100)),
+                (101, stat_line(101, b"child", b"S", 100, 555)),
+                (102, stat_line(102, b"grandchild", b"S", 101, 666)),
+                (900, stat_line(900, b"unrelated", b"S", 1, 7)),
+            ];
+            let headers: Vec<_> = lines
+                .iter()
+                .map(|(pid, line)| parse_proc_stat_header(*pid, line).expect("header"))
+                .collect();
+            let mut pids: Vec<u32> = select_tree_headers(100, 100, &headers)
+                .into_iter()
+                .map(|header| header.pid)
+                .collect();
+            pids.sort_unstable();
+            assert_eq!(pids, vec![100, 101, 102]);
         }
     }
 }

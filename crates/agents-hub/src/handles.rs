@@ -874,7 +874,53 @@ impl VerifiedRuntime {
         catalog: Option<CatalogBinding>,
         path: &Path,
     ) -> Result<Self, Refused> {
-        validate_routes(&entry_id, &bindings, catalog.as_ref()).map_err(|error| Refused {
+        let (bindings, catalog) = Self::prepare_verified_bindings(&entry_id, bindings, catalog)?;
+        let uid = current_uid();
+        let (canonical, file_id) = trusted_file_chain(path, uid).map_err(untrusted_refusal)?;
+        Ok(Self::seal(
+            entry_id, bindings, catalog, canonical, file_id,
+        ))
+    }
+
+    /// Seals runtime metadata from evidence already checked by `trusted_file_chain`.
+    pub(crate) fn from_trusted(
+        entry_id: String,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+        canonical: PathBuf,
+        file_id: FileId,
+    ) -> Result<Self, Refused> {
+        let (bindings, catalog) = Self::prepare_verified_bindings(&entry_id, bindings, catalog)?;
+        Ok(Self::seal(
+            entry_id, bindings, catalog, canonical, file_id,
+        ))
+    }
+
+    fn seal(
+        entry_id: String,
+        bindings: Vec<VerifiedBinding>,
+        catalog: Option<VerifiedCatalogBinding>,
+        canonical: PathBuf,
+        file_id: FileId,
+    ) -> Self {
+        Self {
+            handle: RuntimeHandle::mint(),
+            entry_id,
+            canonical,
+            file_id,
+            client_info: None,
+            bindings,
+            catalog,
+        }
+    }
+
+    /// Validates routes and converts manifest bindings into verified bindings.
+    fn prepare_verified_bindings(
+        entry_id: &str,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+    ) -> Result<(Vec<VerifiedBinding>, Option<VerifiedCatalogBinding>), Refused> {
+        validate_routes(entry_id, &bindings, catalog.as_ref()).map_err(|error| Refused {
             code: Refusal::InvalidInput,
             message: error.to_string(),
             source: None,
@@ -903,17 +949,7 @@ impl VerifiedRuntime {
                 })
             })
             .transpose()?;
-        let uid = current_uid();
-        let (canonical, file_id) = trusted_file_chain(path, uid).map_err(untrusted_refusal)?;
-        Ok(Self {
-            handle: RuntimeHandle::mint(),
-            entry_id,
-            canonical,
-            file_id,
-            client_info: None,
-            bindings,
-            catalog,
-        })
+        Ok((bindings, catalog))
     }
 
     /// Returns the first verified binding owning `profile`.
@@ -997,11 +1033,24 @@ impl RuntimeRegistry {
     }
 
     /// Registers a verified runtime under its issued handle.
+    ///
+    /// An identical already-registered runtime reuses its existing handle so
+    /// long-lived registries do not grow on repeated discovery.
     pub fn issue(&self, runtime: VerifiedRuntime) -> RuntimeHandle {
+        let mut state = self.0.lock().expect("runtime registry lock poisoned");
+        for existing in state.runtimes.values() {
+            if existing.entry_id == runtime.entry_id
+                && existing.canonical == runtime.canonical
+                && existing.file_id == runtime.file_id
+                && existing.client_info == runtime.client_info
+                && existing.bindings == runtime.bindings
+                && existing.catalog == runtime.catalog
+            {
+                return existing.handle.clone();
+            }
+        }
         let handle = runtime.handle.clone();
-        self.0
-            .lock()
-            .expect("runtime registry lock poisoned")
+        state
             .runtimes
             .insert(handle.as_str().to_owned(), Arc::new(runtime));
         handle
@@ -1153,6 +1202,100 @@ mod tests {
                 .code,
             super::Refusal::UnknownRuntime
         );
+    }
+
+    #[test]
+    fn registry_issue_reuses_identical_runtime_and_issues_new_when_any_field_differs() {
+        use std::path::PathBuf;
+
+        use super::{
+            CatalogBinding, CatalogSource, ClientInfo, FileId, RuntimeRegistry, Transport,
+            VerifiedRuntime,
+        };
+
+        let bindings = || fixture_bindings();
+        let base = || {
+            VerifiedRuntime::from_trusted(
+                "fixture".to_owned(),
+                bindings(),
+                None,
+                PathBuf::from("/fixture/bin"),
+                FileId {
+                    dev: 1,
+                    ino: 2,
+                    size: 3,
+                    mtime_secs: 4,
+                    mtime_nanos: 5,
+                },
+            )
+            .expect("valid fixture runtime")
+        };
+        let registry = RuntimeRegistry::new();
+        let first = registry.issue(base());
+        let second = registry.issue(base());
+        assert_eq!(first, second);
+        assert_eq!(registry.list(), vec![first.clone()]);
+        assert!(std::ptr::eq(
+            &*registry.resolve(&first).expect("first handle"),
+            &*registry.resolve(&second).expect("second handle"),
+        ));
+
+        let mut cases = Vec::new();
+        let mut runtime = base();
+        runtime.entry_id = "other".to_owned();
+        cases.push(runtime);
+        let mut runtime = base();
+        runtime.canonical = PathBuf::from("/fixture/other");
+        cases.push(runtime);
+        let mut runtime = base();
+        runtime.file_id = FileId {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_secs: 4,
+            mtime_nanos: 6,
+        };
+        cases.push(runtime);
+        let mut runtime = base();
+        runtime.bindings[0].transport = Transport::Acp {
+            args: vec!["--acp".to_owned()],
+        };
+        cases.push(runtime);
+        let catalog_binding = CatalogBinding::new(
+            "agentic".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        );
+        let mut runtime = base();
+        runtime.catalog = VerifiedRuntime::from_trusted(
+            "fixture".to_owned(),
+            bindings(),
+            Some(catalog_binding),
+            PathBuf::from("/fixture/bin"),
+            runtime.file_id,
+        )
+        .expect("valid catalog runtime")
+        .catalog;
+        cases.push(runtime);
+        let launched = || {
+            base().with_launch(Some(ClientInfo::new(
+                "fixture-client".to_owned(),
+                "0.0.0-fixture".to_owned(),
+            )))
+        };
+        cases.push(launched());
+        let mut distinct = Vec::new();
+        for runtime in cases {
+            let handle = registry.issue(runtime);
+            assert_ne!(handle, first);
+            assert!(!distinct.contains(&handle));
+            distinct.push(handle);
+        }
+        let launched_handle = registry.issue(launched());
+        assert!(distinct.contains(&launched_handle));
+        assert_eq!(registry.list().len(), 1 + distinct.len());
+
+        registry.invalidate(&first);
+        assert_ne!(registry.issue(base()), first);
     }
 
     #[test]
