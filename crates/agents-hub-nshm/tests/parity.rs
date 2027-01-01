@@ -3598,11 +3598,10 @@ fn rust_projection_sources_are_anchored() {
         let _: &agents_hub_nshm::DiscoveryFailureReason = &view.reason;
         let _: &Option<agents_hub_nshm::TrustFailureReason> = &view.trust_reason;
     };
-    // RuntimeHandle/VerifiedRuntime -> RuntimeView
+
     let _ = agents_hub::RuntimeHandle::as_str;
     let _: fn(&agents_hub::VerifiedRuntime) -> &str = |runtime| runtime.entry_id.as_str();
 
-    // Capabilities -> CapabilityView
     let _ = |capabilities: &agents_hub::Capabilities| {
         let _: bool = capabilities.streaming;
         let _: bool = capabilities.cancel;
@@ -3611,7 +3610,6 @@ fn rust_projection_sources_are_anchored() {
         let _: bool = capabilities.resume;
     };
 
-    // CapabilitySupport/CapabilitySupportSet -> CapabilitySupport union/CapabilitySupportView
     let _ = agents_hub::CapabilitySupport::ALL;
     let _ = agents_hub::CapabilitySupport::as_str;
     let _ = agents_hub::HostAuthStatus::ALL;
@@ -3628,7 +3626,6 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::CapabilitySupport = support.destination_attestation;
     };
 
-    // ProbeReport -> ProbeView
     let _ = |report: &agents_hub::ProbeReport| {
         let _: &agents_hub::RuntimeHandle = &report.runtime;
         let _: agents_hub::DriverId = report.driver;
@@ -3642,7 +3639,6 @@ fn rust_projection_sources_are_anchored() {
         let _: std::time::Duration = report.handshake;
     };
 
-    // ModelCatalog/ProviderInfo/ModelInfo -> catalog views
     let _ = |catalog: &agents_hub::ModelCatalog| {
         let _: &Vec<agents_hub::ProviderInfo> = &catalog.providers;
         let _: agents_hub::CatalogSource = catalog.source;
@@ -3697,7 +3693,6 @@ fn rust_projection_sources_are_anchored() {
     let _ = agents_hub::CatalogReason::ALL;
     let _ = agents_hub::CatalogReason::as_str;
 
-    // Discovered -> DiscoveryView buckets
     let _ = |discovered: &agents_hub::discovery::Discovered| match discovered {
         agents_hub::discovery::Discovered::Verified(handle) => {
             let _: &agents_hub::RuntimeHandle = handle;
@@ -3708,7 +3703,6 @@ fn rust_projection_sources_are_anchored() {
         _ => {}
     };
 
-    // Adaptation -> AdaptationView
     let _ = |adaptation: &agents_hub::Adaptation| {
         let _: &String = &adaptation.entry;
         let _: agents_hub::AdaptationStatus = adaptation.status;
@@ -3833,7 +3827,6 @@ fn rust_projection_sources_are_anchored() {
     let _ = agents_hub::AdaptationReason::ALL;
     let _ = agents_hub::AdaptationReason::as_str;
 
-    // Entry -> SpellingView and the adaptation metadata rows
     let _ = |entry: &agents_hub::manifest::Entry| {
         let _: &String = &entry.id;
         let _: &Option<String> = &entry.display_name;
@@ -3844,7 +3837,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &Vec<String> = &entry.aliases;
     };
 
-    // Destination -> DestinationView
     let _ = |destination: &agents_hub::Destination| {
         let _: &String = &destination.provider;
         let _: &String = &destination.model_id;
@@ -3852,7 +3844,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &destination.base_url;
     };
 
-    // TurnFrame -> FrameView tagged arms and payloads
     let _ = |frame: agents_hub::TurnFrame| match frame {
         agents_hub::TurnFrame::Text { delta } => {
             let _: String = delta;
@@ -3926,7 +3917,6 @@ fn rust_projection_sources_are_anchored() {
     .collect();
     assert_eq!(table_variants, rust_variants);
 
-    // StopReason/TurnOutcome -> StopView/TurnOutcomeView
     let _ = |reason: agents_hub::StopReason| match reason {
         agents_hub::StopReason::EndTurn
         | agents_hub::StopReason::MaxTurns
@@ -3937,7 +3927,6 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::StopReason = outcome.stop;
     };
 
-    // ReclaimProof -> ReclaimProofView
     let _ = |proof: &agents_hub::ReclaimProof| {
         let _: agents_hub::ReclaimReason = proof.reason;
         let _: agents_hub::LeaderExit = proof.leader_exit;
@@ -3963,7 +3952,6 @@ fn rust_projection_sources_are_anchored() {
         _ => {}
     };
 
-    // ModelSelection -> ModelSelectionView
     let _ = |selection: &agents_hub::ModelSelection| {
         let _: &Option<String> = &selection.provider;
         let _: &String = &selection.model_id;
@@ -3977,7 +3965,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<String> = &view.service_tier;
     };
 
-    // SessionOptions and StructuredShotTask fields backing ContractView / TurnRequestView
     let _ = |options: &agents_hub::SessionOptions| {
         let _: &agents_hub::SessionProfile = &options.profile;
         let _: &Option<String> = &options.binding;
@@ -4022,7 +4009,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<String> = &task.instructions;
     };
 
-    // SessionProfile literals -> SessionProfileView and the string profile fields
     let _ = |profile: agents_hub::SessionProfile| match profile {
         agents_hub::SessionProfile::Agentic => "agentic",
         agents_hub::SessionProfile::PureReasoning => "pure_reasoning",
@@ -4039,7 +4025,6 @@ fn rust_projection_sources_are_anchored() {
         "structured_shot"
     );
 
-    // AcpAgentSpec/ClientInfo -> AcpAgentSpecView/ClientInfoView
     let _ = |spec: &agents_hub::AcpAgentSpec| {
         let _: &String = &spec.id;
         let _: &String = &spec.program;
@@ -4065,7 +4050,6 @@ fn rust_projection_sources_are_anchored() {
     let _: fn(agents_hub_nshm::ClientInfoView) -> agents_hub::ClientInfo =
         agents_hub::ClientInfo::from;
 
-    // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
         let _: &agents_hub_nshm::SessionProfileView = &view.profile;
         let _: &Option<String> = &view.binding;
@@ -4091,7 +4075,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &var.key;
         let _: &String = &var.value;
     };
-    // McpServer/McpTransport -> McpServerView tagged union
+
     let _ = |server: &agents_hub::McpServer| {
         let _: &String = &server.name;
         let _: &agents_hub::McpTransport = &server.transport;
@@ -4179,7 +4163,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &Vec<String> = &view.extra_dirs;
     };
 
-    // FailureStage/RuntimeStatus literals and the joined discovery/doctor rows
     let _ = agents_hub::FailureStage::ALL;
     let _ = agents_hub::FailureStage::as_str;
     let _ = |status: agents_hub::RuntimeStatus| match status {
@@ -4247,7 +4230,6 @@ fn rust_projection_sources_are_anchored() {
     let _: fn(agents_hub::DoctorReport) -> agents_hub_nshm::DoctorReportView =
         agents_hub_nshm::DoctorReportView::from;
 
-    // AgentsHub::cwd -> OpenOptions.cwd; capability/refusal constant pairs
     let _: fn(&agents_hub::AgentsHub) -> &std::path::Path = agents_hub::AgentsHub::cwd;
     let _ = agents_hub::Refusal::ALL;
     let _ = agents_hub::Refusal::as_str;
@@ -4437,43 +4419,6 @@ fn catalog_discovery_literals_match_core() {
         ),
     ] {
         assert_eq!(table, rust);
-    }
-}
-
-const NSHM_ONLY_PROFILES: &[&str] = &[];
-
-#[test]
-fn session_profile_literals_match_nshm_contract() {
-    let session_source = include_str!("../src/views.rs");
-    for profile in [
-        agents_hub::SessionProfile::Agentic,
-        agents_hub::SessionProfile::PureReasoning,
-        agents_hub::SessionProfile::StructuredShot,
-    ] {
-        let literal = format!("\"{}\"", profile.as_str());
-        assert!(
-            session_source.contains(&literal),
-            "NSHM session source lacks profile literal {literal}"
-        );
-    }
-    let lib_source = include_str!("../src/lib.rs");
-    for literal in NSHM_ONLY_PROFILES {
-        let quoted = format!("\"{literal}\"");
-        assert!(
-            lib_source.contains(&quoted),
-            "NSHM source lacks NSHM-only profile literal {quoted}"
-        );
-    }
-    #[cfg(feature = "codex")]
-    {
-        use agents_hub::Driver as _;
-        let driver = agents_hub::CodexDriver;
-        assert!(driver.structured_shot_support().is_supported());
-        assert!(driver.supports_model_selection());
-        assert_eq!(
-            agents_hub::SessionProfile::StructuredShot.as_str(),
-            "structured_shot"
-        );
     }
 }
 

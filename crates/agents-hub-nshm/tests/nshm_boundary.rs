@@ -5994,106 +5994,33 @@ mod reclaim_and_abort_boundary {
             .await;
     }
 
-    #[tokio::test]
-    async fn reused_session_early_mid_turn_abort_reports_not_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.before_dispatch_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("early abort must settle")
-        .expect_err("early aborted turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(false));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task dropped");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    #[derive(Clone, Copy)]
+    enum ReusedAbortTiming {
+        BeforeDispatch,
+        BeforeReset,
+        BeforeDispatchThenTurnEntered,
+        TurnEntered,
+        BeforeResetThenReleaseReset,
     }
 
-    #[tokio::test]
-    async fn reused_session_abort_while_blocked_before_dispatch_reset_reports_not_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-
-        state.gate_before_reset.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.before_reset_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("pre-dispatch abort must settle")
-        .expect_err("blocked-before-reset reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(false));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task dropped");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    struct ReusedAbortCase {
+        name: &'static str,
+        timing: ReusedAbortTiming,
+        gate_dispatch: bool,
+        burst_dispatch: bool,
+        hang: bool,
+        cancel_settles_turn: bool,
+        cancel_settles_with_ok: bool,
+        cancel_refused_dispatched: bool,
+        cancel_invalid_input: bool,
+        cancel_refused_not_dispatched: bool,
+        gate_before_reset: bool,
+        before_reset_settles_error: bool,
+        expected_dispatched: bool,
+        expect_session_prompt_dispatched: bool,
     }
 
-    #[tokio::test]
-    async fn reused_session_post_dispatch_abort_reports_dispatched() {
+    async fn run_reused_abort_case(case: &ReusedAbortCase) {
         let (instance, runtime, _directory, state) = reclaim_hub().await;
         let session = Instance::new(
             AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
@@ -6109,424 +6036,210 @@ mod reclaim_and_abort_boundary {
         )
         .await
         .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.before_dispatch_entered.notified().await;
-            abort_state.release_dispatch.notify_one();
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("reused post-dispatch abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task dropped");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_burst_reset_dispatch_abort_reports_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
+        assert!(
+            state.prompt_dispatched.load(Ordering::SeqCst),
+            "{}",
+            case.name
         );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
         state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
+        if matches!(
+            case.timing,
+            ReusedAbortTiming::BeforeDispatchThenTurnEntered | ReusedAbortTiming::TurnEntered
+        ) {
+            state.turn_entered.notified().await;
+        }
 
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.burst_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
-        state.cancel_settles_turn.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("burst abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task settled");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_hung_turn_cancel_timeout_error_reports_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.burst_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
+        state
+            .gate_dispatch
+            .store(case.gate_dispatch, Ordering::SeqCst);
+        state
+            .burst_dispatch
+            .store(case.burst_dispatch, Ordering::SeqCst);
+        state.hang.store(case.hang, Ordering::SeqCst);
+        state
+            .cancel_settles_turn
+            .store(case.cancel_settles_turn, Ordering::SeqCst);
+        state
+            .cancel_settles_with_ok
+            .store(case.cancel_settles_with_ok, Ordering::SeqCst);
         state
             .cancel_refused_dispatched
-            .store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("hung abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task aborted");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_abort_pre_reset_settled_error_reports_not_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-
-        state.gate_before_reset.store(true, Ordering::SeqCst);
+            .store(case.cancel_refused_dispatched, Ordering::SeqCst);
         state
-            .before_reset_settles_error
-            .store(true, Ordering::SeqCst);
-        state.cancel_settles_turn.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.before_reset_entered.notified().await;
-            abort_signal.abort();
-            abort_state.release_reset.notify_one();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("settled pre-reset error must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(false));
-        assert!(
-            state.prompt_dispatched.load(Ordering::SeqCst),
-            "settled driver error must override stale previous-turn dispatch state"
-        );
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task settled");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_abort_cancel_error_ignores_stale_session_dispatch() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-
-        state.gate_before_reset.store(true, Ordering::SeqCst);
-        state
-            .before_reset_settles_error
-            .store(true, Ordering::SeqCst);
+            .cancel_invalid_input
+            .store(case.cancel_invalid_input, Ordering::SeqCst);
         state
             .cancel_refused_not_dispatched
-            .store(true, Ordering::SeqCst);
+            .store(case.cancel_refused_not_dispatched, Ordering::SeqCst);
+        state
+            .gate_before_reset
+            .store(case.gate_before_reset, Ordering::SeqCst);
+        state
+            .before_reset_settles_error
+            .store(case.before_reset_settles_error, Ordering::SeqCst);
+
         let signal = AbortSignal::default();
         let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
         let abort_state = state.clone();
         let abort_signal = signal.clone();
+        let timing = case.timing;
         let aborter = tokio::spawn(async move {
-            abort_state.before_reset_entered.notified().await;
-            abort_signal.abort();
-            abort_state.release_reset.notify_one();
+            match timing {
+                ReusedAbortTiming::BeforeDispatch => {
+                    abort_state.before_dispatch_entered.notified().await;
+                    abort_signal.abort();
+                }
+                ReusedAbortTiming::BeforeReset => {
+                    abort_state.before_reset_entered.notified().await;
+                    abort_signal.abort();
+                }
+                ReusedAbortTiming::BeforeDispatchThenTurnEntered => {
+                    abort_state.before_dispatch_entered.notified().await;
+                    abort_state.release_dispatch.notify_one();
+                    abort_state.turn_entered.notified().await;
+                    abort_signal.abort();
+                }
+                ReusedAbortTiming::TurnEntered => {
+                    abort_state.turn_entered.notified().await;
+                    abort_signal.abort();
+                }
+                ReusedAbortTiming::BeforeResetThenReleaseReset => {
+                    abort_state.before_reset_entered.notified().await;
+                    abort_signal.abort();
+                    abort_state.release_reset.notify_one();
+                }
+            }
         });
         let error = tokio::time::timeout(
             Duration::from_secs(2),
             Session::turn(session.clone(), request, None, None),
         )
         .await
-        .expect("hung pre-reset abort must settle")
+        .unwrap_or_else(|_| panic!("{}: aborted turn must settle", case.name))
         .expect_err("aborted reused turn must refuse");
         aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(false));
-        assert!(
-            state.prompt_dispatched.load(Ordering::SeqCst),
-            "stale previous-turn session state must not override cancel-error evidence"
+        assert_eq!(error.code(), Some("CANCELLED"), "{}", case.name);
+        assert_eq!(
+            prompt_dispatched(&error),
+            Some(case.expected_dispatched),
+            "{}",
+            case.name
         );
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task aborted");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_duplicate_cancel_abort_invalid_input_reports_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.burst_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
-        state.cancel_invalid_input.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("duplicate-cancel abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background turn task aborted");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_hung_turn_cancel_ok_timeout_abort_reports_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
-        state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.burst_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("hung cancel-ok abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
-            .await
-            .expect("background task aborted on cancel-ok timeout");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
-        AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn reused_session_burst_reset_dispatch_ok_settlement_reports_dispatched() {
-        let (instance, runtime, _directory, state) = reclaim_hub().await;
-        let session = Instance::new(
-            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
-                .await
-                .expect("open session"),
-        );
-        state.release_turn.notify_one();
-        Session::turn(
-            session.clone(),
-            TurnRequestView::new("first".to_owned()),
-            None,
-            None,
-        )
-        .await
-        .expect("first turn succeeds");
-        state.turn_dropped.notified().await;
-        state.turn_entered.notified().await;
-
-        state.gate_dispatch.store(true, Ordering::SeqCst);
-        state.burst_dispatch.store(true, Ordering::SeqCst);
-        state.hang.store(true, Ordering::SeqCst);
-        state.cancel_settles_turn.store(true, Ordering::SeqCst);
-        state.cancel_settles_with_ok.store(true, Ordering::SeqCst);
-        let signal = AbortSignal::default();
-        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
-        let abort_state = state.clone();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            abort_state.turn_entered.notified().await;
-            abort_signal.abort();
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            Session::turn(session.clone(), request, None, None),
-        )
-        .await
-        .expect("burst abort must settle")
-        .expect_err("aborted reused turn must refuse");
-        aborter.await.expect("aborter");
-        assert_eq!(error.code(), Some("CANCELLED"));
-        assert_eq!(prompt_dispatched(&error), Some(true));
-        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        if case.expect_session_prompt_dispatched {
+            assert!(
+                state.prompt_dispatched.load(Ordering::SeqCst),
+                "{}",
+                case.name
+            );
+        }
+        assert_eq!(state.turns.load(Ordering::SeqCst), 2, "{}", case.name);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1, "{}", case.name);
         tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
             .await
             .expect("background turn task settled");
-        assert!(!state.turn_active.load(Ordering::SeqCst));
+        assert!(!state.turn_active.load(Ordering::SeqCst), "{}", case.name);
         AgentsHub::close(instance).await.expect("close hub");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1, "{}", case.name);
+    }
+
+    #[tokio::test]
+    async fn reused_session_abort_evidence_reports_dispatch_state() {
+        use ReusedAbortTiming::*;
+        let base = |name, timing, expected_dispatched| ReusedAbortCase {
+            name,
+            timing,
+            gate_dispatch: false,
+            burst_dispatch: false,
+            hang: false,
+            cancel_settles_turn: false,
+            cancel_settles_with_ok: false,
+            cancel_refused_dispatched: false,
+            cancel_invalid_input: false,
+            cancel_refused_not_dispatched: false,
+            gate_before_reset: false,
+            before_reset_settles_error: false,
+            expected_dispatched,
+            expect_session_prompt_dispatched: false,
+        };
+        let cases = [
+            ReusedAbortCase {
+                gate_dispatch: true,
+                ..base("early_mid_turn_abort", BeforeDispatch, false)
+            },
+            ReusedAbortCase {
+                gate_before_reset: true,
+                ..base(
+                    "abort_while_blocked_before_dispatch_reset",
+                    BeforeReset,
+                    false,
+                )
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                hang: true,
+                ..base("post_dispatch_abort", BeforeDispatchThenTurnEntered, true)
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                burst_dispatch: true,
+                hang: true,
+                cancel_settles_turn: true,
+                ..base("burst_reset_dispatch_abort", TurnEntered, true)
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                burst_dispatch: true,
+                hang: true,
+                cancel_refused_dispatched: true,
+                ..base("hung_turn_cancel_timeout_error", TurnEntered, true)
+            },
+            ReusedAbortCase {
+                gate_before_reset: true,
+                before_reset_settles_error: true,
+                cancel_settles_turn: true,
+                expect_session_prompt_dispatched: true,
+                ..base(
+                    "abort_pre_reset_settled_error",
+                    BeforeResetThenReleaseReset,
+                    false,
+                )
+            },
+            ReusedAbortCase {
+                gate_before_reset: true,
+                before_reset_settles_error: true,
+                cancel_refused_not_dispatched: true,
+                expect_session_prompt_dispatched: true,
+                ..base(
+                    "abort_cancel_error_ignores_stale_session_dispatch",
+                    BeforeResetThenReleaseReset,
+                    false,
+                )
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                burst_dispatch: true,
+                hang: true,
+                cancel_invalid_input: true,
+                ..base("duplicate_cancel_abort_invalid_input", TurnEntered, true)
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                burst_dispatch: true,
+                hang: true,
+                ..base("hung_turn_cancel_ok_timeout_abort", TurnEntered, true)
+            },
+            ReusedAbortCase {
+                gate_dispatch: true,
+                burst_dispatch: true,
+                hang: true,
+                cancel_settles_turn: true,
+                cancel_settles_with_ok: true,
+                ..base("burst_reset_dispatch_ok_settlement", TurnEntered, true)
+            },
+        ];
+        for case in &cases {
+            run_reused_abort_case(case).await;
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
