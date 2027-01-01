@@ -868,101 +868,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn chat_completion_streams_deterministic_chunks_and_redacts_capture() {
-        let server = LoopbackServer::bind().await.expect("bind loopback server");
-        assert!(server.base_url().starts_with("http://127.0.0.1:"));
-        let mut stream = TcpStream::connect(("127.0.0.1", server.port()))
-            .await
-            .expect("connect to loopback server");
-        let body = json!({
-            "model": "loopback-model",
-            "messages": [{"role": "user", "content": "probe"}],
-            "stream": true
-        })
-        .to_string();
-        let request = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-placeholder\r\nx-api-key: secret-placeholder\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .expect("write loopback request");
-        let mut response = Vec::new();
-        timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
-            .await
-            .expect("response deadline")
-            .expect("read loopback response");
-        let response = String::from_utf8(response).expect("response is UTF-8");
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert_eq!(response.matches("data: ").count(), 3);
-        assert!(response.contains("\"content\":\"loopback\""));
-        assert!(response.ends_with("data: [DONE]\n\n"));
-        let requests = server.requests();
-        assert_eq!(requests.get().len(), 1);
-        assert_eq!(requests.get()[0].method, "POST");
-        assert_eq!(requests.get()[0].path, "/v1/chat/completions");
-        assert_eq!(requests.get()[0].headers["authorization"], "[redacted]");
-        assert_eq!(requests.get()[0].headers["x-api-key"], "[redacted]");
-        assert_eq!(
-            requests.get()[0].body,
-            Some(json!({
-                "model": "loopback-model",
-                "messages": [{"role": "user", "content": "probe"}],
-                "stream": true
-            }))
-        );
-        assert!(!response.contains("secret-placeholder"));
-        server.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn shutdown_stops_accepting_and_releases_the_listener() {
         let server = LoopbackServer::bind().await.expect("bind loopback server");
         let port = server.port();
         server.shutdown().await;
         let connect = TcpStream::connect(("127.0.0.1", port)).await;
         assert!(connect.is_err(), "loopback listener survived shutdown");
-    }
-
-    #[tokio::test]
-    async fn models_endpoint_and_unknown_path_are_bounded() {
-        let server = LoopbackServer::bind().await.expect("bind loopback server");
-        let mut stream = TcpStream::connect(("127.0.0.1", server.port()))
-            .await
-            .expect("connect to loopback server");
-        stream
-            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write models request");
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("read models response");
-        let response = String::from_utf8(response).expect("response is UTF-8");
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.contains("\"id\":\"loopback-model\""));
-
-        let mut stream = TcpStream::connect(("127.0.0.1", server.port()))
-            .await
-            .expect("connect to loopback server");
-        stream
-            .write_all(b"GET /not-found HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write unknown request");
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("read unknown response");
-        assert!(
-            String::from_utf8(response)
-                .expect("UTF-8 response")
-                .starts_with("HTTP/1.1 404")
-        );
-        assert_eq!(server.requests().get().len(), 2);
-        server.shutdown().await;
     }
 }

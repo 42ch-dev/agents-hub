@@ -155,6 +155,17 @@ async fn models_returns_deterministic_catalog() {
 }
 
 #[tokio::test]
+async fn unknown_path_returns_not_found() {
+    let server = LoopbackServer::bind().await.unwrap();
+    let response = send(server.port(), "GET", "/not-found", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 404);
+    assert_eq!(server.requests().get()[0].path, "/not-found");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn chat_stream_and_non_stream_payloads_are_valid() {
     let server = LoopbackServer::bind().await.unwrap();
     let streamed = send(
