@@ -157,4 +157,10 @@ fn doctor_json_stays_free_of_brand_payloads() {
     ] {
         assert!(!text.contains(needle), "doctor JSON leaked {needle}");
     }
+    // Hot-path budget: +5% over the 107,190-byte baseline without brand payloads.
+    assert!(
+        text.len() <= 112_550,
+        "unexpected doctor JSON growth: {}",
+        text.len()
+    );
 }
