@@ -13,6 +13,7 @@ use agents_hub::{
     TurnFrame, TurnRequest,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::Server;
 use super::rpc::{
@@ -138,6 +139,7 @@ pub struct SessionEntry {
     pub(crate) profile: SessionProfile,
     pub(crate) busy: AtomicBool,
     frames: Mutex<FrameStreams>,
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Approval handler that brokers decisions over `session/approval_request`.
@@ -300,14 +302,13 @@ impl Server {
         if let Some(cwd) = cwd {
             options = options.with_cwd(PathBuf::from(cwd));
         }
-        let model_effort = model
-            .as_ref()
-            .and_then(|selection| selection.reasoning_effort.clone());
         if let Some(model) = model {
             options = options.with_model(Some(model));
         }
-        if let Some(effort) = effort.map(str::to_owned).or(model_effort) {
-            options = options.with_reasoning_effort(Some(effort));
+        // `model.reasoning_effort` stays in `ModelSelection`; only the top-level
+        // `effort` parameter sets the session option.
+        if let Some(effort) = effort {
+            options = options.with_reasoning_effort(Some(effort.to_owned()));
         }
         if let Some(ms) = timeout_ms {
             options = options.with_timeout(Some(Duration::from_millis(ms)));
@@ -320,6 +321,11 @@ impl Server {
             ));
             options = options.with_approval_handler(Some(handler));
         }
+        let slot = self
+            .session_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::InvalidParams("too many active sessions"))?;
         let session: Arc<dyn Session> = Arc::from(self.hub.open_session(&runtime, options).await?);
         let capabilities = session.capabilities();
         let entry = Arc::new(SessionEntry {
@@ -327,6 +333,7 @@ impl Server {
             profile,
             busy: AtomicBool::new(false),
             frames: Mutex::new(FrameStreams::new()),
+            _slot: slot,
         });
         self.sessions
             .lock()

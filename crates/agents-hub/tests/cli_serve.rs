@@ -1474,6 +1474,57 @@ process.stdin.on("data", (chunk) => {{
     path.to_str().expect("utf8 script path").to_owned()
 }
 
+fn write_effort_acp_script(dir: &tempfile::TempDir, name: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = r#"#!/usr/bin/env node
+"use strict";
+let buffer = "";
+function configOptions() {
+  return [
+    {
+      id: "model", name: "Model", category: "model", type: "select",
+      currentValue: "mock-model",
+      options: [{ value: "mock-model", name: "Mock Model" }],
+    },
+    {
+      id: "thought_level", name: "Thought level", type: "select",
+      currentValue: "low",
+      options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }],
+    },
+  ];
+}
+function send(message) { process.stdout.write(JSON.stringify(message) + "\n"); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+function handle(message) {
+  if (message.id !== undefined && message.method === undefined) return;
+  const { id, method } = message;
+  if (method === undefined) return;
+  if (method === "initialize") { reply(id, { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); return; }
+  if (method === "session/new") { reply(id, { sessionId: "effort-session", configOptions: configOptions() }); return; }
+  if (method === "session/set_config_option") { reply(id, { configOptions: configOptions() }); return; }
+  if (method === "session/prompt") { reply(id, { stopReason: "end_turn" }); return; }
+  if (method === "session/cancel") return;
+  if (id !== undefined) reply(id, {});
+}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    try { handle(JSON.parse(line)); } catch {}
+  }
+});
+"#;
+    let path = dir.path().join(name);
+    std::fs::write(&path, script).expect("write effort acp script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_str().expect("utf8 script path").to_owned()
+}
+
 fn register_temp_acp(serve: &mut Serve, id: &str, program: &str) -> String {
     let response = serve.call(
         "hub/registerAcpAgent",
@@ -1601,4 +1652,210 @@ fn serve_redacts_malicious_pem_payload_promptly() {
     assert_eq!(text, "-----BEGIN \n".repeat(80_000));
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
+}
+
+fn run_bin_with_stdin(args: &[&str], input: Option<&str>) -> std::process::Output {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(bin());
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command.spawn().expect("spawn agents-hub");
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for agents-hub")
+}
+
+#[test]
+fn serve_session_open_accepts_model_reasoning_effort_and_top_level_effort() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_effort_acp_script(&dir, "effort-acp");
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "mock-effort", &script);
+    let mut opens = Vec::new();
+    for extra in [
+        json!({"model": {"modelId": "mock-model", "reasoningEffort": "high"}}),
+        json!({"effort": "high"}),
+    ] {
+        let mut params = json!({"runtime": runtime});
+        if let (Some(object), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        opens.push(serve.call("session/open", params));
+    }
+    for open in &opens {
+        if let Some(session_id) = open["result"]["sessionId"].as_str() {
+            let close = serve.call("session/close", json!({"session": session_id}));
+            assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+        }
+    }
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    for open in &opens {
+        assert!(
+            open["result"]["sessionId"].is_string(),
+            "session/open failed: {open}"
+        );
+    }
+    let _ = dir;
+}
+
+#[test]
+fn serve_rejects_oversized_stdin_line_and_keeps_serving() {
+    let mut serve = Serve::spawn(&[]);
+    let pad = "A".repeat(4 * 1024 * 1024 + 32);
+    serve.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "hub/closeAll",
+        "params": {"pad": pad},
+    }));
+    let follow_id = serve.start_call("hub/closeAll", json!({}));
+    let first = serve.next_message(Duration::from_secs(30));
+    let second = serve.next_message(Duration::from_secs(30));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let messages = [first, second];
+    let rejected = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&Value::Null) && message.get("error").is_some())
+        .unwrap_or_else(|| panic!("oversized line was not rejected: {messages:?}"));
+    let code = error_code(rejected);
+    assert!(
+        code == -32700 || code == -32600,
+        "unexpected oversized rejection code {code}: {rejected}"
+    );
+    let follow = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&follow_id))
+        .unwrap_or_else(|| panic!("daemon stopped serving: {messages:?}"));
+    assert!(follow.get("result").is_some(), "follow-up failed: {follow}");
+}
+
+#[test]
+fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
+    let mut serve = Serve::spawn(&[]);
+    let hang_runtime = serve.register_mock("mock-concurrency-hang", Some("hang"));
+    let approval_runtime = serve.register_mock("mock-concurrency-approval", Some("permission"));
+    let ok_runtime = serve.register_mock("mock-concurrency-ok", Some("ok"));
+
+    let mut hang_sessions = Vec::new();
+    for _ in 0..7 {
+        hang_sessions.push(serve.open_mock_session(&hang_runtime, json!({})));
+    }
+    let approval_session = serve.open_mock_session(
+        &approval_runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
+    );
+
+    for session in &hang_sessions {
+        serve.start_call("session/turn", json!({"session": session, "prompt": "wait"}));
+    }
+    let approval_turn = serve.start_call(
+        "session/turn",
+        json!({"session": approval_session, "prompt": "Use the tool"}),
+    );
+    let approval = serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+
+    // All eight in-flight slots are occupied: a ninth request is refused.
+    let ninth = serve.call("session/open", json!({"runtime": ok_runtime}));
+
+    // Approval responses route synchronously outside the dispatch bound.
+    let approval_id = approval["id"].clone();
+    serve.respond(&approval_id, json!("deny_once"));
+    let finished = serve.wait_response(&approval_turn, Duration::from_secs(10));
+    let reopened = serve.call("session/open", json!({"runtime": ok_runtime}));
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(15));
+    assert!(status.success(), "stderr: {stderr}");
+    assert_eq!(error_code(&ninth), -32602, "ninth: {ninth}");
+    assert_eq!(
+        ninth["error"]["message"], "too many concurrent requests",
+        "{ninth}"
+    );
+    assert!(
+        finished.get("result").is_some() || finished.get("error").is_some(),
+        "approval turn: {finished}"
+    );
+    assert!(reopened.get("result").is_some(), "reopened: {reopened}");
+}
+
+#[test]
+fn serve_bounds_active_sessions() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-session-bound", Some("ok"));
+    let mut sessions = Vec::new();
+    for _ in 0..16 {
+        sessions.push(serve.open_mock_session(&runtime, json!({})));
+    }
+    let refused = serve.call("session/open", json!({"runtime": runtime}));
+    let close = serve.call("session/close", json!({"session": sessions[0]}));
+    let reopened = serve.call("session/open", json!({"runtime": runtime}));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(30));
+    assert!(status.success(), "stderr: {stderr}");
+    assert_eq!(error_code(&refused), -32602, "refused: {refused}");
+    assert_eq!(
+        refused["error"]["message"], "too many active sessions",
+        "{refused}"
+    );
+    assert_eq!(
+        close["result"]["reclaim"]["class"], "reclaimed",
+        "close: {close}"
+    );
+    assert!(reopened.get("result").is_some(), "reopened: {reopened}");
+}
+
+#[test]
+fn serve_profile_binding_view_emits_supports_persist_session() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-persist-session", Some("ok"));
+    let inspect = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    assert!(
+        inspect["result"]["supportsPersistSession"].is_boolean(),
+        "inspect: {inspect}"
+    );
+}
+
+#[test]
+fn run_approval_fails_closed_on_oversized_stdin_line() {
+    let fixture = mock_acp();
+    let base = [
+        "run",
+        "--acp",
+        &fixture,
+        "--acp-arg",
+        "permission",
+        "--permission",
+        "interactive",
+        "Use the tool",
+    ];
+    let oversized = format!("y{}\n", " ".repeat(1024));
+    let output = run_bin_with_stdin(&base, Some(&oversized));
+    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "stderr: {stderr_text}");
+    assert!(stdout_text.contains("denied"), "stdout: {stdout_text}");
+    assert!(!stdout_text.contains("approved"), "stdout: {stdout_text}");
 }

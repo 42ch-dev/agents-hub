@@ -4,7 +4,7 @@ mod rpc;
 mod session;
 mod views;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use agents_hub::{
 };
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::error::CliError;
@@ -27,9 +27,24 @@ use rpc::{
 use session::SessionEntry;
 use views::{adaptation_view, model_catalog_view, probe_view, profile_binding_view, reclaim_view};
 
+/// Maximum bytes accepted for one NDJSON request line.
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of RPC requests dispatched concurrently.
+const MAX_IN_FLIGHT_RPCS: usize = 8;
+/// Maximum number of sessions that may be open at once.
+const MAX_ACTIVE_SESSIONS: usize = 16;
+/// Maximum number of interned runtime handles retained for lookup.
+const MAX_INTERNED_RUNTIMES: usize = 256;
+
+enum IncomingLine {
+    Line(Vec<u8>),
+    Oversized,
+}
+
 struct RuntimeMap {
     by_id: HashMap<String, RuntimeHandle>,
     by_handle: HashMap<RuntimeHandle, String>,
+    order: VecDeque<String>,
 }
 
 /// Shared daemon state for one `agents-hub serve` process.
@@ -39,6 +54,8 @@ pub struct Server {
     pub(crate) sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
     pub(crate) approvals: Arc<ApprovalChannel>,
     pub(crate) out: Out,
+    rpc_slots: Arc<Semaphore>,
+    session_slots: Arc<Semaphore>,
     next_runtime: AtomicU64,
     next_session: AtomicU64,
 }
@@ -53,10 +70,13 @@ impl Server {
             runtimes: Mutex::new(RuntimeMap {
                 by_id: HashMap::new(),
                 by_handle: HashMap::new(),
+                order: VecDeque::new(),
             }),
             sessions: Mutex::new(HashMap::new()),
             approvals,
             out,
+            rpc_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS)),
+            session_slots: Arc::new(Semaphore::new(MAX_ACTIVE_SESSIONS)),
             next_runtime: AtomicU64::new(0),
             next_session: AtomicU64::new(0),
         })
@@ -83,6 +103,21 @@ impl Server {
         );
         runtimes.by_handle.insert(handle.clone(), id.clone());
         runtimes.by_id.insert(id.clone(), handle);
+        runtimes.order.push_back(id.clone());
+        // Evict the oldest handle once the lookup table exceeds its bound.
+        while runtimes.order.len() > MAX_INTERNED_RUNTIMES {
+            let Some(oldest) = runtimes.order.pop_front() else {
+                break;
+            };
+            if let Some(old_handle) = runtimes.by_id.remove(&oldest)
+                && runtimes
+                    .by_handle
+                    .get(&old_handle)
+                    .is_some_and(|mapped| mapped == &oldest)
+            {
+                runtimes.by_handle.remove(&old_handle);
+            }
+        }
         id
     }
 
@@ -326,18 +361,47 @@ impl Server {
 /// Runs the NDJSON JSON-RPC 2.0 daemon until stdin EOF or a shutdown signal.
 pub async fn run() -> Result<(), CliError> {
     let server = Server::new();
-    let (lines_tx, mut lines_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (lines_tx, mut lines_rx) = mpsc::channel::<IncomingLine>(64);
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
         let mut buf = Vec::new();
+        let mut oversized = false;
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if lines_tx.send(std::mem::take(&mut buf)).await.is_err() {
-                        break;
+            let available = match reader.fill_buf().await {
+                Ok([]) => {
+                    if !oversized && !buf.is_empty() {
+                        let _ = lines_tx
+                            .send(IncomingLine::Line(std::mem::take(&mut buf)))
+                            .await;
                     }
+                    break;
+                }
+                Err(_) => break,
+                Ok(available) => available,
+            };
+            let (consumed, ended) = match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (available.len(), false),
+            };
+            if !oversized {
+                if buf.len() + consumed > MAX_LINE_BYTES {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..consumed]);
+                }
+            }
+            reader.consume(consumed);
+            if ended {
+                let line = if oversized {
+                    IncomingLine::Oversized
+                } else {
+                    IncomingLine::Line(std::mem::take(&mut buf))
+                };
+                oversized = false;
+                buf.clear();
+                if lines_tx.send(line).await.is_err() {
+                    break;
                 }
             }
         }
@@ -352,20 +416,22 @@ pub async fn run() -> Result<(), CliError> {
             biased;
             () = &mut shutdown => break,
             incoming = lines_rx.recv() => {
-                let Some(line) = incoming else { break };
-                match std::str::from_utf8(&line) {
-                    Ok(line) => {
-                        let line = line.trim();
-                        if !line.is_empty() {
-                            handle_line(&server, line, &mut tasks);
+                let Some(incoming) = incoming else { break };
+                match incoming {
+                    IncomingLine::Oversized => {
+                        respond(&mut tasks, &server, Value::Null, Err(RpcError::InvalidRequest));
+                    }
+                    IncomingLine::Line(line) => match std::str::from_utf8(&line) {
+                        Ok(line) => {
+                            let line = line.trim();
+                            if !line.is_empty() {
+                                handle_line(&server, line, &mut tasks);
+                            }
                         }
-                    }
-                    Err(_) => {
-                        let server = Arc::clone(&server);
-                        tasks.spawn(async move {
-                            let _ = server.out.send_response(Value::Null, Err(RpcError::Parse)).await;
-                        });
-                    }
+                        Err(_) => {
+                            respond(&mut tasks, &server, Value::Null, Err(RpcError::Parse));
+                        }
+                    },
                 }
             }
             _ = reap.tick() => {}
@@ -425,9 +491,22 @@ fn handle_line(server: &Arc<Server>, line: &str, tasks: &mut JoinSet<()>) {
         respond(tasks, server, Value::Null, Err(RpcError::InvalidRequest));
         return;
     }
+    let permit = match server.rpc_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            respond(
+                tasks,
+                server,
+                id,
+                Err(RpcError::InvalidParams("too many concurrent requests")),
+            );
+            return;
+        }
+    };
     let method = method.to_owned();
     let server = Arc::clone(server);
     tasks.spawn(async move {
+        let _permit = permit;
         let result = server.dispatch(&method, params).await;
         let _ = server.out.send_response(id, result).await;
     });
