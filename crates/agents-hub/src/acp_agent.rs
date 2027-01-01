@@ -54,7 +54,8 @@ impl ClientInfo {
 pub struct AcpAgentSpec {
     /// Entry identifier; unique within one hub.
     pub id: String,
-    /// Bare executable name resolved on the login `PATH`.
+    /// Bare executable name resolved on the caller `PATH`, or a trusted absolute program path.
+    /// See docs/quickstart-rust.md.
     pub program: String,
     /// Argument vector passed to the agent process.
     pub argv: Vec<String>,
@@ -323,7 +324,9 @@ pub(crate) fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), Refused>
 /// # Errors
 ///
 /// Returns `INVALID_INPUT` when the name, program, arguments, environment keys
-/// or URL violate the MCP server limits; errors name the server, never a value.
+/// or URL violate the MCP server limits, or `UNTRUSTED_FILE` when the program
+/// is not a trusted executable; errors name the server, never a value.
+/// See docs/quickstart-rust.md.
 pub fn validate_mcp_server(server: &McpServer) -> Result<(), Refused> {
     if !valid_id(&server.name) {
         return Err(invalid_value(
