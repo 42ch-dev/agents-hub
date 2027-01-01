@@ -27,8 +27,6 @@ const PATH_PREFIXES: [&str; 7] = [
     "/var/tmp",
 ];
 
-// JSON object keys and numeric scalars are redacted by the same text pass as strings.
-
 const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
 const SECRET_PREFIXES: [&str; 12] = [

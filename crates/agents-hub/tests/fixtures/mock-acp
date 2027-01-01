@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, permission-stuck, hang, leak, split-leak, split-leak-long, ignore-cancel, slow-init, or never-init mode.
+// Minimal ACP stdio test double: ok (default), error, permission, permission-stuck, hang, leak, split-leak, split-leak-long, ignore-cancel, slow-init, or never-init mode.
 const mode = process.argv[2] || "ok";
 const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
 const keyCanaryPath = ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/");
