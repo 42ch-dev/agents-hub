@@ -462,7 +462,6 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitFor("id:runtime-omp", { timeout: 30_000 });
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
 
-  // Default All filter shows omp primary Agentic without secondary sidebar badges; Inspector keeps profile badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
   expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
@@ -476,7 +475,6 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   );
   expect(app.enabled("id:policy-allowAll")).toBe(true);
 
-  // Switch Inspector filter to Pure Reasoning: binding switches to omp_rpc, host catalog stays readable, allowAll stays driven by Console profile (agentic).
   await app.press("id:profile-filter-pure_reasoning");
   await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 15_000 });
   expect(app.texts()).toContain("Ready to chat · 3 of 3 capabilities");
@@ -494,7 +492,6 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // Probe captures the probed profile (pure_reasoning) and keeps it even after profileFilter changes.
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
   expect(app.accessibility("id:probe-profile")?.name).toBe("profile: pure_reasoning");
@@ -510,7 +507,6 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // Structured Schema Shot filter on omp uses the isolated omp_structured_shot binding.
   await app.press("id:profile-filter-structured_shot");
   await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
   expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
@@ -524,12 +520,10 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   }
   expect(app.shows("id:cap-reason-deadline")).toBe(false);
 
-  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=structured_shot.
   await app.press("id:profile-pure_reasoning");
   await app.waitUntil(() => !app.enabled("id:policy-allowAll"), { timeout: 5_000 });
   expect(app.enabled("id:policy-allowAll")).toBe(false);
 
-  // Switching to loopback mode locks omp to pure_reasoning (agentic disabled).
   await app.press("id:mode-loopback");
   await app.waitUntil(() => !app.enabled("id:profile-agentic"), { timeout: 5_000 });
   expect(app.enabled("id:profile-agentic")).toBe(false);
@@ -655,8 +649,6 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   expect(app.shows("id:consent-provider")).toBe(false);
   expect(app.shows("id:consent-baseUrl")).toBe(false);
 
-  // Loopback mode keeps provider/modelId locked to the local preset even with Customize on;
-  // api/baseUrl stay gated on customizable && customize().
   await app.press("id:catalog-customize");
   expect(app.shows("id:consent-provider")).toBe(false);
   expect(app.shows("id:consent-modelId")).toBe(false);
@@ -1610,7 +1602,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.mode()).toBe("real");
   expect(store.selected()?.entry).toBe("omp");
 
-  // Real mode leaves the catalog default unset until an explicit selection.
   store.profile.set("structured_shot");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
@@ -1618,7 +1609,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(contracts[0]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
   await store.closeSession();
 
-  // Real mode structured_shot passes an explicitly selected catalog { provider, modelId }.
   store.selectCatalogDestination({
     provider: "stepfun-cn",
     modelId: "step-5",
@@ -1633,7 +1623,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Provider-less catalog entry omits empty provider string.
   store.selectCatalogDestination({
     provider: "",
     modelId: "providerless-model",
@@ -1648,7 +1637,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Real mode pure_reasoning keeps the host catalog destination without loopback override.
   store.selectCatalogDestination({
     provider: "stepfun-cn",
     modelId: "step-5",
@@ -1672,7 +1660,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to read-only codex structured_shot still forwards its real provider openai.
   store.selectRuntime(CODEX_RUNTIME, "real");
   await settle();
   expect(store.catalog()).toEqual(codexCatalog);
@@ -1692,7 +1679,6 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to loopback stays strictly isolated on pure_reasoning with loopback defaults.
   store.chooseMode("loopback");
   await settle();
   expect(store.selected()?.entry).toBe("omp");
@@ -1846,7 +1832,6 @@ test("Real mode forwards structured_shot model exactly when the selected binding
     await store.closeSession();
   }
 
-  // The profile-level model gate stays independent of supportsModelSelection.
   store.selectRuntime(claudeRuntime, "real");
   await settle();
   store.profile.set("pure_reasoning");
@@ -2123,7 +2108,6 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.texts()).toContain("Structured Schema Shot");
   expect(app.texts()).toContain("Pure Reasoning");
 
-  // All: one row per host under its primary profile, without secondary sidebar badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(false);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
@@ -2134,7 +2118,6 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
-  // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
   await app.press("id:profile-filter-pure_reasoning");
   await app.waitUntil(() => !app.shows("id:runtime-codex"), { timeout: 5_000 });
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
@@ -2145,7 +2128,6 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:bucket-attention")).toBe(false);
   expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
 
-  // Structured Schema Shot: codex and omp, no secondary badge inside a specific Profile tab.
   await app.press("id:profile-filter-structured_shot");
   await app.waitUntil(
     () => app.shows("id:runtime-codex") && app.shows("id:runtime-omp"),
@@ -2159,7 +2141,6 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:runtime-opencode")).toBe(false);
 
-  // Agentic: omp + codex + opencode, not-installed stays collapsed, attention stays conditional.
   await app.press("id:profile-filter-agentic");
   await app.waitUntil(
     () => app.shows("id:runtime-opencode") && app.shows("id:runtime-omp"),
@@ -2174,7 +2155,6 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   await app.press("id:bucket-notInstalled-toggle");
   await app.waitFor("id:bucket-row-notInstalled-kimi");
 
-  // All restores single rows without secondary badges.
   await app.press("id:profile-filter-all");
   await app.waitUntil(
     () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
@@ -2194,7 +2174,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   await app.waitFor("id:runtime-codex", { timeout: 30_000 });
   await app.waitFor("id:cap-reason-streaming");
 
-  // Agentic: 5 core capabilities only; codex PureReasoning protocol_unsupported never leaks.
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(false);
@@ -2209,7 +2188,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // Structured Schema Shot: streaming + cancel + outputSchema, no deadline capability row.
   await app.press("id:profile-filter-structured_shot");
   await app.waitFor("id:cap-reason-outputSchema");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
@@ -2223,7 +2201,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // PureReasoning: only for omp (DTO supportedProfiles).
   await app.press("id:profile-filter-pure_reasoning");
   await app.press("id:runtime-omp");
   await app.waitFor("id:cap-reason-zeroToolSeal");
@@ -2620,7 +2597,6 @@ test("mounted 381-model catalog renders provider counts, search and selection", 
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   expect(app.shows("id:catalog-destination-info")).toBe(true);
-  // Real-mode codex binding supports model selection, so provider/modelId stay editable without Customize.
   expect(app.shows("id:consent-provider")).toBe(true);
   expect(app.shows("id:consent-modelId")).toBe(true);
   expect(app.shows("id:consent-api")).toBe(false);
@@ -3534,7 +3510,6 @@ test("codex structured_shot Inspector and ProbeResult consume real StructuredSho
     "Ready to chat · 3 of 5 capabilities",
   );
 
-  // Switch Inspector filter to structured_shot: rows come from DTO, and no deadline capability row exists.
   await app.press("id:profile-filter-structured_shot");
   await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
   expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
@@ -3547,7 +3522,6 @@ test("codex structured_shot Inspector and ProbeResult consume real StructuredSho
     "Ready to chat · 2 of 3 capabilities",
   );
 
-  // Probe captures structured_shot profile & structuredShotSupport; stays pinned after profileFilter changes.
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
   expect(app.accessibility("id:probe-profile")?.name).toBe("profile: structured_shot");
@@ -3572,7 +3546,6 @@ test("partial-driver multi-binding host groups under ready profile and shows neu
   await app.waitFor("id:runtime-partial-host", { timeout: 30_000 });
   await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 15_000 });
 
-  // Sidebar groups strictly under supportedProfiles (["pure_reasoning"]).
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
   expect(app.shows("id:profile-group-agentic")).toBe(false);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
@@ -3587,7 +3560,6 @@ test("partial-driver multi-binding host groups under ready profile and shows neu
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
   expect(app.texts()).toContain("Host read-only catalog · source: cli_recipe");
 
-  // Switch Inspector filter to agentic: host stays selected via binding row, neutral unadapted, no red error card.
   await app.press("id:profile-filter-agentic");
   await app.waitFor("id:cap-reason-permissionPolicy", { timeout: 15_000 });
   expect(app.shows("id:capability-refusal")).toBe(false);
@@ -3638,7 +3610,6 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
   expect(store.catalogRefusal()).toBe(null);
   expect(store.catalogLoading()).toBe(false);
 
-  // Console profile is agentic (permissionPolicy: true), Inspector filter is pure_reasoning (permissionPolicy: false).
   expect(store.profile()).toBe("agentic");
   expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
   store.setProfileFilter("pure_reasoning");
@@ -3647,7 +3618,6 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
   store.policyChoice.set("allowAll");
   expect(store.policyChoice()).toBe("allowAll");
 
-  // Changing Console profile to pure_reasoning clears allowAll independently of profileFilter.
   store.setProfileFilter("agentic");
   expect(store.capabilities()?.permissionPolicy).toBe(true);
   store.setProfile("pure_reasoning");
@@ -3839,7 +3809,6 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
         };
       },
     });
-  // Default permission policy is denyAll; multi-binding defaults to first runnable ("acp").
   expect(store.policyChoice()).toBe("denyAll");
   expect(store.availableBindings().length).toBe(2);
   expect(store.selectedBinding()).toBe("acp");
@@ -3858,7 +3827,6 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   expect(store.outcome()?.usage).toEqual({ inputTokens: 120, outputTokens: 45 });
   await store.closeSession();
 
-  // Unset model omits model override; explicit binding override passes through.
   store.selectCatalogDestination({ provider: "", modelId: "", api: "", baseUrl: "" });
   store.setBinding("agentic");
   await store.openSession();
@@ -3870,7 +3838,6 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   });
   await store.closeSession();
 
-  // Single-binding driver with supportsModelSelection: false omits binding and model.
   store.selectRuntime(opencodeRuntime, "real");
   await settle();
   expect(store.availableBindings().length).toBe(1);
@@ -3884,7 +3851,6 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   });
   await store.closeSession();
 
-  // supportsModelSelection: true with supportsModelProvider: false omits provider.
   store.selectRuntime(claudeRuntime, "real");
   await settle();
   store.selectCatalogDestination({ provider: "anthropic", modelId: "claude-test", api: "", baseUrl: "" });
@@ -3943,7 +3909,6 @@ test("Inspector binding metadata follows the Console binding selector", async ()
   expect(app.shows("id:inspector-flag-reasoning-effort")).toBe(true);
   expect(app.shows("id:inspector-flag-service-tier")).toBe(true);
   expect(app.accessibility("id:inspector-active-host-auth")?.name).toBe("host auth: ready");
-  // Switching the Inspector profile filter must not reuse a Console binding id from another profile.
   await app.press("id:profile-filter-pure_reasoning");
   await app.waitUntil(
     () =>
@@ -4579,7 +4544,6 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
     );
     expect(app.texts()).toContain("Host Pool (host-pool)");
     expect(app.texts()).toContain("Real Pool (real-pool)");
-    // harnessId ("codex") is never surfaced as a synthetic provider row.
     expect(app.shows("id:catalog-provider-codex")).toBe(false);
     expect(app.accessibility("id:catalog-provider-count")?.name).toBe("2");
     expect(app.accessibility("id:catalog-default-destination")?.name).toBe(
