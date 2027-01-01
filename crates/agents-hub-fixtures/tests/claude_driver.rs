@@ -578,7 +578,6 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .code,
         Refusal::Unsupported
     );
-    // The refusal did not disturb the supervised session.
     let structured_shot = session
         .turn(
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(

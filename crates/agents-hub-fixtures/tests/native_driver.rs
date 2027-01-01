@@ -4192,7 +4192,6 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     let driver = DshDriver::new();
     assert!(driver.supports_model_selection());
 
-    // Default (no options.model) uses --dump-config result and inherits the caller env unchanged.
     let default_dir = root.path().join("default");
     fs::create_dir_all(&default_dir).expect("default dir");
     fs::write(default_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -4225,7 +4224,6 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close default session");
 
-    // Explicit provider+model skips --dump-config and inherits the caller env unchanged.
     let explicit_dir = root.path().join("explicit");
     fs::create_dir_all(&explicit_dir).expect("explicit dir");
     fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
