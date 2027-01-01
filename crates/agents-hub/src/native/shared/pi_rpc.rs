@@ -5,7 +5,7 @@
 //! environment, bounded handshake, `agent_settled` turn completion, `abort`
 //! cancellation, and stdin-EOF shutdown followed by process-tree reclaim.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 use crate::catalog::cli::parse_available_models;
 use crate::catalog::{CatalogCwd, safe_catalog_model_id, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
+use crate::driver_io::{AbortOnDrop, StderrTail, drain_stderr_tail, read_line_limited};
+use crate::native::drivers::is_auth_failure_text;
 use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimCoordinator,
+    ReclaimProof, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+    ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource,
@@ -36,7 +38,6 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use crate::acp_agent::validate_resume;
 
@@ -54,36 +55,12 @@ const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const ORDERLY_EOF_BUDGET: Duration = Duration::from_secs(1);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 
 fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
     let bytes = tail.snapshot();
-    let text = String::from_utf8_lossy(&bytes);
-    let bounded = text
-        .char_indices()
-        .nth(4096)
-        .map_or(text.as_ref(), |(index, _)| &text[..index]);
-    let lower = bounded.to_ascii_lowercase();
-    [
-        "unauthorized",
-        "not logged in",
-        "login required",
-        "please login",
-        "please log in",
-        "invalid api key",
-        "no api key",
-        "missing api key",
-        "authentication required",
-        "authentication failed",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    is_auth_failure_text(&String::from_utf8_lossy(&bytes))
 }
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -108,19 +85,7 @@ fn is_host_auth_error(frame: &Map<String, Value>) -> bool {
                 .as_str()
                 .or_else(|| value.get("message").and_then(Value::as_str))
         })
-        .any(|text| {
-            let lower = text.to_ascii_lowercase();
-            [
-                "no api key found for the selected model",
-                "no api key",
-                "/login",
-                "not logged in",
-                "login required",
-                "authentication required",
-            ]
-            .iter()
-            .any(|marker| lower.contains(marker))
-        })
+        .any(is_auth_failure_text)
 }
 
 fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
@@ -420,13 +385,15 @@ fn new_session(
         prompt_dispatched: AtomicBool::new(false),
         cancel_complete: AsyncMutex::new(None),
         pending_abort: AsyncMutex::new(Vec::new()),
+        retired: AsyncMutex::new(HashSet::new()),
         turning: AsyncMutex::new(()),
         close_notify: Notify::new(),
+        cancel_done: Notify::new(),
         next_id: AtomicU64::new(0),
         stdin: AsyncMutex::new(Some(stdin)),
         process: AsyncMutex::new(Some(process)),
         pending_steer: AsyncMutex::new(HashMap::new()),
-        close_shared: Arc::new(CloseShared::new()),
+        close_shared: ReclaimCoordinator::new(),
     }
 }
 
@@ -804,9 +771,9 @@ enum FrameEvent {
 struct Process {
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
-    reader: JoinHandle<()>,
+    reader: AbortOnDrop,
     stderr: Arc<StdMutex<StderrTail>>,
-    stderr_task: Option<JoinHandle<()>>,
+    stderr_task: Option<AbortOnDrop>,
     stdout_eof: Arc<AtomicBool>,
 }
 
@@ -835,12 +802,14 @@ impl Process {
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
-        if let Some(task) = self.stderr_task.as_mut()
-            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut *task)
+        let drained = match self.stderr_task.as_mut().and_then(|task| task.handle_mut()) {
+            Some(handle) => tokio::time::timeout(STDERR_CLASSIFY_BUDGET, handle)
                 .await
-                .is_ok()
-        {
-            self.stderr_task = None;
+                .is_ok(),
+            None => false,
+        };
+        if drained && let Some(mut task) = self.stderr_task.take() {
+            task.disarm();
         }
         let auth_failure = {
             let tail = self
@@ -855,15 +824,6 @@ impl Process {
                 .with_observed_codes(&error);
         }
         error
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        self.reader.abort();
-        if let Some(task) = self.stderr_task.take() {
-            task.abort();
-        }
     }
 }
 
@@ -944,10 +904,17 @@ async fn spawn_process(
     };
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(StdMutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_state)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        stderr,
+        Arc::clone(&stderr_state),
+    )));
     let (sender, frames) = mpsc::channel(64);
     let stdout_eof = Arc::new(AtomicBool::new(false));
-    let reader = tokio::spawn(read_frames(stdio.stdout, sender, Arc::clone(&stdout_eof)));
+    let reader = AbortOnDrop::new(tokio::spawn(read_frames(
+        stdio.stdout,
+        sender,
+        Arc::clone(&stdout_eof),
+    )));
     Ok((
         stdio.stdin,
         Process {
@@ -1025,6 +992,7 @@ async fn next_frame(
 async fn request(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
+    retired: &AsyncMutex<HashSet<String>>,
     id: &str,
     command: &str,
     extra: Map<String, Value>,
@@ -1053,6 +1021,14 @@ async fn request(
                 continue;
             }
             if frame.get("id").and_then(Value::as_str) != Some(id) {
+                let stale_id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+                let stale_reply = matches!(
+                    frame.get("command").and_then(Value::as_str),
+                    Some("abort" | "steer")
+                );
+                if stale_reply && retired.lock().await.remove(stale_id) {
+                    continue;
+                }
                 return Err(protocol_error("pi RPC response id does not match"));
             }
             if frame.get("command").and_then(Value::as_str) != Some(command) {
@@ -1077,6 +1053,7 @@ async fn send_prompt(
     process: &mut Process,
     pending_abort: &AsyncMutex<Vec<String>>,
     pending_steer: &AsyncMutex<HashMap<String, oneshot::Sender<Result<(), Refused>>>>,
+    retired: &AsyncMutex<HashSet<String>>,
     id: &str,
     message: &str,
     sink: &mut dyn FrameSink,
@@ -1140,17 +1117,17 @@ async fn send_prompt(
                         }
                     }
                     Some("abort") => {
+                        let abort_id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
                         let mut pending = pending_abort.lock().await;
-                        let Some(position) = frame
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .and_then(|id| pending.iter().position(|expected| expected == id))
-                        else {
+                        if let Some(position) =
+                            pending.iter().position(|expected| expected == abort_id)
+                        {
+                            pending.remove(position);
+                            if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                                return Err(protocol_error("pi RPC abort was not successful"));
+                            }
+                        } else if !retired.lock().await.remove(abort_id) {
                             return Err(protocol_error("pi RPC abort response id does not match"));
-                        };
-                        pending.remove(position);
-                        if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                            return Err(protocol_error("pi RPC abort was not successful"));
                         }
                     }
                     Some("steer") => {
@@ -1164,6 +1141,8 @@ async fn send_prompt(
                         };
                         if let Some(waiter) = pending_steer.lock().await.remove(steer_id) {
                             let _ = waiter.send(result);
+                        } else if !retired.lock().await.remove(steer_id) {
+                            // Unknown steer replies without a pending waiter are ignored.
                         }
                     }
                     _ => return Err(protocol_error("pi RPC returned an unexpected response")),
@@ -1374,16 +1353,18 @@ async fn reclaim_process(
     reason: ReclaimReason,
     abort: AbortObservation,
 ) -> ReclaimProof {
-    process.reader.abort();
+    if let Some(handle) = process.reader.take() {
+        handle.abort();
+    }
     if let Some(task) = process.stderr_task.take() {
-        task.abort();
+        drop(task);
     }
     match process.tree.take() {
         Some(tree) => {
             tree.reclaim(ReclaimRequest {
                 reason,
                 abort,
-                budget: RECLAIM_BUDGET,
+                budget: ReclaimCoordinator::default_budget(),
             })
             .await
         }
@@ -1403,68 +1384,6 @@ fn cancel_protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message).with_stage(FailureStage::Cancel)
 }
 
-#[derive(Default)]
-struct CloseState {
-    proof: Option<ReclaimProof>,
-    inflight: bool,
-}
-
-/// Single in-flight reclaim owner shared across cancelled/retried closes.
-struct CloseShared {
-    state: StdMutex<CloseState>,
-    notify: Notify,
-}
-
-impl CloseShared {
-    fn new() -> Self {
-        Self {
-            state: StdMutex::new(CloseState::default()),
-            notify: Notify::new(),
-        }
-    }
-
-    fn proof(&self) -> Option<ReclaimProof> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .proof
-            .clone()
-    }
-
-    fn claim(&self) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.proof.is_some() || state.inflight {
-            return false;
-        }
-        state.inflight = true;
-        true
-    }
-
-    fn complete(&self, proof: ReclaimProof) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.proof = Some(proof);
-        state.inflight = false;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> ReclaimProof {
-        loop {
-            let notified = self.notify.notified();
-            if let Some(proof) = self.proof() {
-                return proof;
-            }
-            notified.await;
-        }
-    }
-}
-
 /// A live supervised Pi/PiG JSONL RPC session.
 #[non_exhaustive]
 pub struct PiRpcSession {
@@ -1479,13 +1398,15 @@ pub struct PiRpcSession {
     prompt_dispatched: AtomicBool,
     cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     pending_abort: AsyncMutex<Vec<String>>,
+    retired: AsyncMutex<HashSet<String>>,
     turning: AsyncMutex<()>,
     close_notify: Notify,
+    cancel_done: Notify,
     next_id: AtomicU64,
     stdin: AsyncMutex<Option<ChildStdin>>,
     process: AsyncMutex<Option<Process>>,
     pending_steer: AsyncMutex<HashMap<String, oneshot::Sender<Result<(), Refused>>>>,
-    close_shared: Arc<CloseShared>,
+    close_shared: Arc<ReclaimCoordinator>,
 }
 
 struct TurnDropGuard<'a> {
@@ -1503,12 +1424,25 @@ impl Drop for TurnDropGuard<'_> {
         session.active.store(false, Ordering::Release);
         session.cancel_requested.store(false, Ordering::Release);
         session.close_notify.notify_waiters();
+        session.cancel_done.notify_waiters();
+        if let Ok(mut retired) = session.retired.try_lock()
+            && let Ok(mut pending) = session.pending_abort.try_lock()
+        {
+            retired.extend(pending.drain(..));
+        }
         if let Ok(mut waiters) = session.pending_steer.try_lock() {
-            for (_, waiter) in waiters.drain() {
+            let mut ids = Vec::new();
+            for (id, waiter) in waiters.drain() {
+                ids.push(id);
                 let _ = waiter.send(Err(Refused::new(
                     Refusal::HandleClosed,
                     "pi RPC turn was dropped before completion",
                 )));
+            }
+            if !ids.is_empty()
+                && let Ok(mut retired) = session.retired.try_lock()
+            {
+                retired.extend(ids);
             }
         }
     }
@@ -1520,8 +1454,8 @@ impl PiRpcSession {
         format!("{prefix}-{next}")
     }
 
-    fn validate_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
-        ensure_reclaimed(&proof)?;
+    fn validate_close_proof(&self, proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
+        self.close_shared.ensure_reclaimed()?;
         Ok(proof)
     }
 
@@ -1542,6 +1476,7 @@ impl PiRpcSession {
         let data = request(
             &self.stdin,
             process,
+            &self.retired,
             &id,
             "get_state",
             Map::new(),
@@ -1601,6 +1536,7 @@ impl PiRpcSession {
         let data = request(
             &self.stdin,
             process,
+            &self.retired,
             &id,
             "get_state",
             Map::new(),
@@ -1632,6 +1568,7 @@ impl PiRpcSession {
         let data = request(
             &self.stdin,
             process,
+            &self.retired,
             &id,
             "get_available_models",
             Map::new(),
@@ -1700,6 +1637,7 @@ impl PiRpcSession {
             request(
                 &self.stdin,
                 process,
+                &self.retired,
                 &id,
                 "set_model",
                 extra,
@@ -1749,6 +1687,7 @@ impl PiRpcSession {
         request(
             &self.stdin,
             process,
+            &self.retired,
             &id,
             "set_thinking_level",
             extra,
@@ -1789,6 +1728,7 @@ impl PiRpcSession {
         let data = request(
             &self.stdin,
             process,
+            &self.retired,
             &id,
             "switch_session",
             extra,
@@ -1802,18 +1742,32 @@ impl PiRpcSession {
                     .with_stage(FailureStage::Cancel),
             );
         }
+        if let Ok(mut slot) = self.session_id.lock() {
+            *slot = Some(session_path.to_owned());
+        }
         Ok(())
     }
 
+    async fn retire_pending_requests(&self) {
+        let aborts: Vec<String> = self.pending_abort.lock().await.drain(..).collect();
+        if !aborts.is_empty() {
+            self.retired.lock().await.extend(aborts);
+        }
+    }
+
     async fn fail_pending_steers(&self) {
-        let waiters: Vec<_> = self
-            .pending_steer
-            .lock()
-            .await
-            .drain()
-            .map(|(_, waiter)| waiter)
-            .collect();
-        for waiter in waiters {
+        let pending: Vec<(String, oneshot::Sender<Result<(), Refused>>)> =
+            self.pending_steer.lock().await.drain().collect();
+        if pending.is_empty() {
+            return;
+        }
+        {
+            let mut retired = self.retired.lock().await;
+            for (id, _) in &pending {
+                retired.insert(id.clone());
+            }
+        }
+        for (_, waiter) in pending {
             let _ = waiter.send(Err(Refused::new(
                 Refusal::InvalidInput,
                 "pi RPC turn ended before steer settled",
@@ -1839,6 +1793,7 @@ impl PiRpcSession {
                 process,
                 &self.pending_abort,
                 &self.pending_steer,
+                &self.retired,
                 &id,
                 &prompt,
                 sink,
@@ -1869,6 +1824,7 @@ impl PiRpcSession {
                     .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
+            self.cancel_done.notify_waiters();
             return;
         };
         let reason = if closed {
@@ -1876,8 +1832,9 @@ impl PiRpcSession {
         } else {
             reclaim_reason_for(error)
         };
-        let proof = reclaim_process(process, reason, abort).await;
-        self.close_shared.complete(proof.clone());
+        self.close_shared
+            .claim(async move { reclaim_process(process, reason, abort).await });
+        let proof = self.close_shared.wait().await;
         self.closed.store(true, Ordering::Release);
         let reclaim = ensure_reclaimed(&proof);
         let cancel_result = match reclaim {
@@ -1891,6 +1848,7 @@ impl PiRpcSession {
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        self.cancel_done.notify_waiters();
     }
 }
 
@@ -2009,6 +1967,7 @@ impl Session for PiRpcSession {
             armed: true,
         };
         let result = self.run_turn(prompt, sink).await;
+        self.retire_pending_requests().await;
         self.fail_pending_steers().await;
         let error = match result {
             Ok(outcome) => {
@@ -2027,6 +1986,7 @@ impl Session for PiRpcSession {
                 *self.cancel_complete.lock().await = cancel_result;
                 self.active.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 return Ok(outcome);
             }
@@ -2074,7 +2034,10 @@ impl Session for PiRpcSession {
                 "pi RPC turn ended before steer settled",
             )),
             Err(_) => {
-                self.pending_steer.lock().await.remove(&id);
+                let removed = self.pending_steer.lock().await.remove(&id).is_some();
+                if removed {
+                    self.retired.lock().await.insert(id.clone());
+                }
                 Err(Refused::from(Refusal::Timeout))
             }
         };
@@ -2107,6 +2070,9 @@ impl Session for PiRpcSession {
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
+            let notified = self.cancel_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(result) = self.cancel_complete.lock().await.take() {
                 return result;
             }
@@ -2128,13 +2094,13 @@ impl Session for PiRpcSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(dispatched));
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_shared.proof() {
-            return Self::validate_close_proof(proof);
+            return self.validate_close_proof(proof);
         }
         self.closed.store(true, Ordering::Release);
         self.close_notify.notify_one();
@@ -2151,7 +2117,7 @@ impl Session for PiRpcSession {
             .await
             .ok();
         if let Some(proof) = self.close_shared.proof() {
-            return Self::validate_close_proof(proof);
+            return self.validate_close_proof(proof);
         }
         let mut process_guard =
             match tokio::time::timeout(CLOSE_LOCK_BUDGET, self.process.lock()).await {
@@ -2160,42 +2126,35 @@ impl Session for PiRpcSession {
                     return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
                 }
             };
-        if let Some(proof) = self.close_shared.proof() {
-            return Self::validate_close_proof(proof);
-        }
-        if !self.close_shared.claim() {
-            drop(process_guard);
-            let proof = self.close_shared.wait().await;
-            return Self::validate_close_proof(proof);
-        }
-        let process = process_guard.take();
-        drop(process_guard);
-        // No await points between claim and spawn: cancelling close cannot orphan ownership.
-        let shared = Arc::clone(&self.close_shared);
-        tokio::spawn(async move {
-            let proof = match process {
-                Some(mut process) => {
-                    let _ = tokio::time::timeout(ORDERLY_EOF_BUDGET, async {
-                        while let Some(event) = process.frames.recv().await {
-                            if !matches!(event, FrameEvent::Frame(_)) {
-                                break;
+        if !self.close_shared.claimed() {
+            let process = process_guard.take();
+            // No await points between ownership take and claim: cancelling close
+            // cannot orphan the tree or lose the detached reclaim.
+            self.close_shared.claim(async move {
+                match process {
+                    Some(mut process) => {
+                        let _ = tokio::time::timeout(ORDERLY_EOF_BUDGET, async {
+                            while let Some(event) = process.frames.recv().await {
+                                if !matches!(event, FrameEvent::Frame(_)) {
+                                    break;
+                                }
                             }
-                        }
-                    })
-                    .await;
-                    reclaim_process(
-                        process,
-                        ReclaimReason::Shutdown,
-                        AbortObservation::NotRequested,
-                    )
-                    .await
+                        })
+                        .await;
+                        reclaim_process(
+                            process,
+                            ReclaimReason::Shutdown,
+                            AbortObservation::NotRequested,
+                        )
+                        .await
+                    }
+                    None => missing_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
                 }
-                None => missing_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
-            };
-            shared.complete(proof);
-        });
+            });
+        }
+        drop(process_guard);
         let proof = self.close_shared.wait().await;
-        Self::validate_close_proof(proof)
+        self.validate_close_proof(proof)
     }
 }
 
@@ -2603,13 +2562,15 @@ done
             prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             pending_abort: AsyncMutex::new(Vec::new()),
+            retired: AsyncMutex::new(HashSet::new()),
             turning: AsyncMutex::new(()),
             close_notify: Notify::new(),
+            cancel_done: Notify::new(),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(None),
             process: AsyncMutex::new(None),
             pending_steer: AsyncMutex::new(HashMap::new()),
-            close_shared: Arc::new(CloseShared::new()),
+            close_shared: ReclaimCoordinator::new(),
         }
     }
 
@@ -2662,6 +2623,48 @@ done
             "stored cancel outcome lost the dispatched prompt flag"
         );
         let _ = child.kill().await;
+    }
+
+    #[tokio::test]
+    async fn close_returns_cached_proof_completed_before_wait() {
+        let session = test_session();
+        let expected = ReclaimProof::new(
+            Some(5150),
+            ReclaimReason::Shutdown,
+            LeaderExit::Exited,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        );
+        let expected_for_reclaim = expected.clone();
+        assert!(
+            session
+                .close_shared
+                .claim(async move { expected_for_reclaim })
+        );
+        while session.close_shared.proof().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let proof = tokio::time::timeout(Duration::from_secs(1), session.close())
+            .await
+            .expect("cached close must not hang")
+            .expect("cached close proof");
+        assert_eq!(proof, expected);
+
+        let session = test_session();
+        let error = tokio::time::timeout(Duration::from_secs(1), session.close())
+            .await
+            .expect("fast-completion close must not hang")
+            .expect_err("missing process proof is not reclaimable");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(session.reclaim_proof().await.is_some());
+        let retry = session
+            .close()
+            .await
+            .expect_err("cached failed proof stays failed");
+        assert_eq!(retry.code, Refusal::ReclaimUnverified);
     }
 
     #[tokio::test]
@@ -2975,7 +2978,7 @@ done
         let process = Process {
             tree: None,
             frames: receiver,
-            reader: tokio::spawn(async {}),
+            reader: AbortOnDrop::new(tokio::spawn(async {})),
             stderr: Arc::new(StdMutex::new(StderrTail::default())),
             stderr_task: None,
             stdout_eof: Arc::new(AtomicBool::new(true)),
@@ -3104,12 +3107,14 @@ done
         .await;
         let pending_abort = AsyncMutex::new(Vec::new());
         let pending_steer = AsyncMutex::new(HashMap::new());
+        let retired = AsyncMutex::new(HashSet::new());
         let dispatched = AtomicBool::new(false);
         let error = send_prompt(
             &stdin,
             &mut process,
             &pending_abort,
             &pending_steer,
+            &retired,
             "prompt-1",
             "hello",
             &mut NullSink,
@@ -3140,12 +3145,14 @@ done
         .await;
         let pending_abort = AsyncMutex::new(Vec::new());
         let pending_steer = AsyncMutex::new(HashMap::new());
+        let retired = AsyncMutex::new(HashSet::new());
         let dispatched = AtomicBool::new(false);
         let error = send_prompt(
             &stdin,
             &mut process,
             &pending_abort,
             &pending_steer,
+            &retired,
             "prompt-1",
             "hello",
             &mut NullSink,
@@ -3182,11 +3189,13 @@ done
         let pending_steer = AsyncMutex::new(HashMap::from([("steer-1".to_owned(), sender)]));
         let pending_abort = AsyncMutex::new(Vec::new());
         let dispatched = AtomicBool::new(false);
+        let retired = AsyncMutex::new(HashSet::new());
         send_prompt(
             &stdin,
             &mut process,
             &pending_abort,
             &pending_steer,
+            &retired,
             "prompt-1",
             "hello",
             &mut NullSink,
@@ -3202,6 +3211,10 @@ done
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
         assert_eq!(error.protocol_code(), Some(-32088));
+        assert!(
+            retired.lock().await.is_empty(),
+            "delivered steer responses must not retire their ids"
+        );
     }
 
     #[tokio::test]

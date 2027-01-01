@@ -285,7 +285,7 @@ The snippet captures the turn result, always awaits `session.close()`, inspects 
 
 ## Cancel and close sessions
 
-Call `session.cancel().await` to request cooperative cancellation of an active turn. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`). `Cleanup` has `Done`, `Failed`, and `NotNeeded`: a lazy driver that never spawned a process (such as an idle `claude`, `omp-rpc`, or `omp-structured-shot` structured-shot session) reports `NotNeeded`, and its proof classifies as `Reclaimed`.
+Call `session.cancel().await` to request cooperative cancellation of an active turn. Cancelling an idle session or a turn that was already cancelled returns `INVALID_INPUT`. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`). `Cleanup` has `Done`, `Failed`, and `NotNeeded`: a lazy driver that never spawned a process (such as an idle `claude`, `omp-rpc`, or `omp-structured-shot` structured-shot session) reports `NotNeeded`, and its proof classifies as `Reclaimed`.
 
 As a fallback, the kernel's process-tree `Drop` guard sends `killpg(pgid, SIGKILL)` or the platform equivalent if a tree was never reclaimed. That fallback covers early `?` returns and panics, but it does not return a `ReclaimProof`, so do not rely on it as your normal close path.
 

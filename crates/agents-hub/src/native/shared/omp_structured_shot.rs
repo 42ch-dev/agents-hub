@@ -9,15 +9,17 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::driver_io::{AbortOnDrop, StderrTail, drain_stderr_tail};
+use crate::native::drivers::is_auth_failure_text;
 use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
-    TreeStdio, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimCoordinator,
+    ReclaimProof, ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor,
+    TreeExit, TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -27,7 +29,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -68,11 +70,6 @@ const HEADLESS_SEALED_OPTIONS: &[&str] = &[
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES: usize = 4096;
@@ -84,14 +81,6 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("unknown model", "unknown_model"),
     ("invalid model", "invalid_model"),
     ("no models available", "no_models_available"),
-    ("no api key", "auth_error"),
-    ("invalid api key", "auth_error"),
-    ("missing api key", "auth_error"),
-    ("not logged in", "auth_error"),
-    ("login required", "auth_error"),
-    ("unauthorized", "auth_error"),
-    ("authentication required", "auth_error"),
-    ("authentication failed", "auth_error"),
     ("forbidden", "forbidden"),
     ("403", "forbidden"),
     ("insufficient_quota", "quota_exceeded"),
@@ -301,35 +290,13 @@ impl Drop for TurnGuard {
     }
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: u64,
-    tail: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
-        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
-            self.tail.clear();
-            self.tail
-                .extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
-            return;
-        }
-        let overflow = self.tail.len() + chunk.len();
-        if overflow > MAX_STDERR_TAIL_BYTES {
-            self.tail.drain(..overflow - MAX_STDERR_TAIL_BYTES);
-        }
-        self.tail.extend_from_slice(chunk);
+fn stderr_summary(tail: &StderrTail) -> Option<String> {
+    if tail.total_bytes() == 0 {
+        return None;
     }
-
-    fn summary(&self) -> Option<String> {
-        if self.bytes == 0 {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(&self.tail);
-        sanitize_stderr_summary(&raw)
-    }
+    let bytes = tail.snapshot();
+    let raw = String::from_utf8_lossy(&bytes);
+    sanitize_stderr_summary(&raw)
 }
 
 fn matches_stderr_needle(lower: &str, needle: &str) -> bool {
@@ -344,6 +311,9 @@ fn matches_stderr_needle(lower: &str, needle: &str) -> bool {
 
 /// Maps raw stderr text to a bounded safe ASCII diagnostic class without echoing host content.
 fn sanitize_stderr_summary(raw: &str) -> Option<String> {
+    if is_auth_failure_text(raw) {
+        return Some("auth_error".to_owned());
+    }
     let lower = raw.to_ascii_lowercase();
     STDERR_DIAGNOSTIC_CLASSES
         .iter()
@@ -361,8 +331,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
     ) {
         return error;
     }
-    if stderr.bytes > 0 {
-        let summary = stderr.summary();
+    if stderr.total_bytes() > 0 {
+        let summary = stderr_summary(stderr);
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
@@ -392,47 +362,13 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         error.message = match summary {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
-                error.message, stderr.bytes
+                error.message,
+                stderr.total_bytes()
             ),
-            None => format!("{} (stderr: {} bytes)", error.message, stderr.bytes),
+            None => format!("{} (stderr: {} bytes)", error.message, stderr.total_bytes()),
         };
     }
     error
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
-    let mut buffer = [0_u8; MAX_STDERR_TAIL_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
-}
-
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
 }
 
 async fn finish_stderr(task: Option<tokio::task::JoinHandle<()>>) {
@@ -704,94 +640,6 @@ fn outcome_for_exit(
     }
 }
 
-#[derive(Default)]
-struct ReclaimState {
-    proof: Option<ReclaimProof>,
-    inflight: bool,
-}
-
-struct ReclaimShared {
-    state: Mutex<ReclaimState>,
-    notify: Notify,
-    #[cfg(all(test, unix))]
-    barrier: Mutex<Option<Arc<Notify>>>,
-}
-
-impl ReclaimShared {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ReclaimState::default()),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: Mutex::new(None),
-        })
-    }
-
-    #[cfg(all(test, unix))]
-    fn set_barrier(&self, barrier: Arc<Notify>) {
-        *self
-            .barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
-    }
-
-    #[cfg(all(test, unix))]
-    fn barrier(&self) -> Option<Arc<Notify>> {
-        self.barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    #[cfg(all(test, unix))]
-    fn is_inflight(&self) -> bool {
-        self.lock().inflight
-    }
-
-    fn lock(&self) -> MutexGuard<'_, ReclaimState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn proof(&self) -> Option<ReclaimProof> {
-        self.lock().proof.clone()
-    }
-
-    fn reset(&self) {
-        self.lock().proof = None;
-    }
-
-    fn claim(&self) -> bool {
-        let mut state = self.lock();
-        if state.proof.is_some() || state.inflight {
-            return false;
-        }
-        state.inflight = true;
-        true
-    }
-
-    fn complete(&self, proof: ReclaimProof) {
-        let mut state = self.lock();
-        state.proof = Some(proof);
-        state.inflight = false;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> ReclaimProof {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            let _enabled = notified.as_mut().enable();
-            if let Some(proof) = self.proof() {
-                return proof;
-            }
-            notified.await;
-        }
-    }
-}
-
 /// Driver for the isolated `omp --mode json` StructuredShot binding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OmpStructuredShotDriver;
@@ -895,8 +743,8 @@ impl Driver for OmpStructuredShotDriver {
         args.push(OsString::from("--version"));
         let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
         let (mut tree, stdio) = spawned.into_parts();
-        let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+        let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             stderr,
             Arc::clone(&stderr_state),
         )));
@@ -914,7 +762,7 @@ impl Driver for OmpStructuredShotDriver {
             .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Shutdown,
                 abort: AbortObservation::NotRequested,
-                budget: RECLAIM_BUDGET,
+                budget: ReclaimCoordinator::default_budget(),
             })
             .await;
         finish_stderr(stderr_task.into_inner()).await;
@@ -1018,6 +866,8 @@ impl Driver for OmpStructuredShotDriver {
             capabilities: support_levels()
                 .narrowed(&declared_capabilities())
                 .to_capabilities(),
+            runtime: runtime.clone(),
+            registry: registry.clone(),
             program: verified.canonical.clone(),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: binding.transport.args().to_vec(),
@@ -1032,7 +882,9 @@ impl Driver for OmpStructuredShotDriver {
             cancel_notify: Notify::new(),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: Mutex::new(None),
             #[cfg(test)]
             spawn_barrier: None,
             #[cfg(test)]
@@ -1096,6 +948,8 @@ struct ExecuteBarrier {
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
     capabilities: Capabilities,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
     program: PathBuf,
     args: Vec<String>,
     extra_args: Vec<String>,
@@ -1110,7 +964,9 @@ pub struct OmpStructuredShotSession {
     cancel_notify: Notify,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<ProcessTree>>,
-    reclaim: Arc<ReclaimShared>,
+    reclaim: Arc<ReclaimCoordinator>,
+    #[cfg(all(test, unix))]
+    reclaim_barrier: Mutex<Option<Arc<Notify>>>,
     #[cfg(test)]
     spawn_barrier: Option<Arc<SpawnBarrier>>,
     #[cfg(test)]
@@ -1162,45 +1018,66 @@ impl OmpStructuredShotSession {
         if let Some(proof) = self.reclaim.proof() {
             return proof;
         }
-        let tree = {
-            let mut process = self.process.lock().await;
-            if !self.reclaim.claim() {
-                drop(process);
-                return self.reclaim.wait().await;
-            }
-            process.take()
-        };
-        let shared = Arc::clone(&self.reclaim);
         #[cfg(all(test, unix))]
-        let barrier = self.reclaim.barrier();
-        // Reclaim runs in a detached task so cancelling a caller can never
-        // leave the claim inflight without a proof.
-        tokio::spawn(async move {
-            #[cfg(all(test, unix))]
-            if let Some(barrier) = barrier {
-                barrier.notified().await;
+        let barrier = self.reclaim_barrier();
+        // Hold the process lock across take and claim (mirroring
+        // `DshSession::reclaim_tree_and_wait`): `reset` and `claim` only run
+        // under this lock, so no concurrent caller can claim first and let a
+        // synthetic `pgid: None` proof win over a live tree.
+        let started = {
+            let mut process = self.process.lock().await;
+            if self.reclaim.claimed() {
+                false
+            } else {
+                let tree = process.take();
+                // Reclaim runs in a detached task so cancelling a caller can
+                // never leave the claim inflight without a proof.
+                self.reclaim.claim(async move {
+                    #[cfg(all(test, unix))]
+                    if let Some(barrier) = barrier {
+                        barrier.notified().await;
+                    }
+                    match tree {
+                        Some(tree) => {
+                            tree.reclaim(ReclaimRequest {
+                                reason,
+                                abort,
+                                budget: ReclaimCoordinator::default_budget(),
+                            })
+                            .await
+                        }
+                        None => ReclaimProof {
+                            pgid: None,
+                            reason,
+                            leader_exit: LeaderExit::NotObserved,
+                            tree_exit: TreeExit::Gone,
+                            abort,
+                            cleanup: Cleanup::NotNeeded,
+                        },
+                    }
+                })
             }
-            let proof = match tree {
-                Some(tree) => {
-                    tree.reclaim(ReclaimRequest {
-                        reason,
-                        abort,
-                        budget: RECLAIM_BUDGET,
-                    })
-                    .await
-                }
-                None => ReclaimProof {
-                    pgid: None,
-                    reason,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort,
-                    cleanup: Cleanup::NotNeeded,
-                },
-            };
-            shared.complete(proof);
-        });
+        };
+        // A losing claim already has an owner waiting on the shared proof;
+        // waiting here returns that proof without taking a live tree.
+        debug_assert!(started || self.reclaim.claimed());
         self.reclaim.wait().await
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_reclaim_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn reclaim_barrier(&self) -> Option<Arc<Notify>> {
+        self.reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn execute(&self, stdio: TreeStdio, prompt: &str) -> Result<String, Refused> {
@@ -1276,12 +1153,15 @@ impl OmpStructuredShotSession {
                     Refused::from(Refusal::Cancelled).with_stage(FailureStage::PromptDispatch)
                 );
             }
+            self.registry
+                .revalidate(&self.runtime)
+                .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
             self.reclaim.reset();
             let (spawned, stderr) =
                 spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
             let (tree, stdio) = spawned.into_parts();
-            let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+            let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
                 stderr,
                 Arc::clone(&stderr_state),
             )));
@@ -1549,7 +1429,7 @@ exec sleep 60
 
     struct ReclaimCheckingRecorder {
         frames: Recorder,
-        reclaim: Arc<ReclaimShared>,
+        reclaim: Arc<ReclaimCoordinator>,
     }
 
     impl FrameSink for ReclaimCheckingRecorder {
@@ -1737,12 +1617,36 @@ exec sleep 60
     }
 
     fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
+        let program = root.join("omp");
+        let registry = RuntimeRegistry::new();
+        let verification_path = if program.is_file() {
+            program.clone()
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        let verified = VerifiedRuntime::verify(
+            "omp-headless".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::Rpc {
+                    protocol: "omp-headless".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &verification_path,
+        )
+        .expect("verify fixture omp");
+        let runtime = registry.issue(verified);
         OmpStructuredShotSession {
             handle: SessionHandle::mint(),
             capabilities: support_levels()
                 .narrowed(&declared_capabilities())
                 .to_capabilities(),
-            program: root.join("omp"),
+            runtime,
+            registry,
+            program,
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: Vec::new(),
             cwd: root.to_path_buf(),
@@ -1756,7 +1660,9 @@ exec sleep 60
             cancel_notify: Notify::new(),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: Mutex::new(None),
             spawn_barrier: barrier,
             execute_barrier: None,
             reclaim_proof_override: None,
@@ -1982,7 +1888,7 @@ exec sleep 60
         let root = tempfile::tempdir().expect("fixture root");
         let noise = r#"{"type":"noise"}"#;
         let script = format!(
-            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n( i=0; while [ $i -lt 60 ]; do printf '%s\\n' '{noise}'; i=$((i+1)); sleep 0.05; done ) 2>/dev/null &\nexit 0\n"
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n( i=0; while [ $i -lt 200 ]; do printf '%s\\n' '{noise}'; i=$((i+1)); sleep 0.05; done ) 2>/dev/null &\nexit 0\n"
         );
         write_executable(root.path(), &script);
         let session = test_session(root.path(), None);
@@ -1993,8 +1899,9 @@ exec sleep 60
             .expect("turn must end after the bounded leader-exit drain")
             .expect("leader exit yields the structured outcome");
         assert_eq!(outcome.stop, StopReason::EndTurn);
+        // Bounded by the 200ms drain plus the default reclaim budget, not the 10s chatter.
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(6),
             "descendant chatter extended the leader-exit drain: {:?}",
             started.elapsed()
         );
@@ -2492,11 +2399,11 @@ exec sleep 60
 
         let mut tail = StderrTail::default();
         tail.push(&vec![b'x'; MAX_STDERR_TAIL_BYTES + 128]);
-        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
-        assert_eq!(tail.bytes, (MAX_STDERR_TAIL_BYTES + 128) as u64);
+        assert_eq!(tail.snapshot().len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(tail.total_bytes(), (MAX_STDERR_TAIL_BYTES + 128) as u64);
         tail.push(b"rate limit exceeded");
-        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
-        assert_eq!(tail.summary().as_deref(), Some("rate_limited"));
+        assert_eq!(tail.snapshot().len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(stderr_summary(&tail).as_deref(), Some("rate_limited"));
     }
 
     #[test]
@@ -2946,7 +2853,7 @@ exec sleep 60
     async fn cancelled_reclaim_then_close_converges_to_real_proof() {
         let mut hung = hung_turn().await;
         let barrier = Arc::new(Notify::new());
-        hung.session.reclaim.set_barrier(Arc::clone(&barrier));
+        hung.session.set_reclaim_barrier(Arc::clone(&barrier));
         let mut close = Box::pin(hung.session.close());
         std::future::poll_fn(|cx| {
             assert!(
@@ -2957,7 +2864,7 @@ exec sleep 60
         })
         .await;
         drop(close);
-        assert!(hung.session.reclaim.is_inflight());
+        assert!(hung.session.reclaim.claimed());
         assert_eq!(hung.session.reclaim.proof(), None);
         barrier.notify_one();
         let proof = tokio::time::timeout(WAIT_BUDGET, hung.session.close())
@@ -2979,8 +2886,7 @@ exec sleep 60
 
     #[tokio::test]
     async fn reclaim_completion_wakes_all_waiters() {
-        let shared = ReclaimShared::new();
-        assert!(shared.claim());
+        let shared = ReclaimCoordinator::new();
         let expected = ReclaimProof {
             pgid: Some(123),
             reason: ReclaimReason::Cancelled,
@@ -2991,6 +2897,12 @@ exec sleep 60
                 escalated_to_kill: false,
             },
         };
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let proof = expected.clone();
+        assert!(shared.claim(async move {
+            let _ = gate.await;
+            proof
+        }));
         let mut waiters = (0..3).map(|_| Box::pin(shared.wait())).collect::<Vec<_>>();
         std::future::poll_fn(|cx| {
             for waiter in &mut waiters {
@@ -3003,7 +2915,14 @@ exec sleep 60
         })
         .await;
 
-        shared.complete(expected.clone());
+        release.send(()).expect("release claim");
+        for _ in 0..100 {
+            if shared.proof().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(shared.proof(), Some(expected.clone()));
         std::future::poll_fn(|cx| {
             for waiter in &mut waiters {
                 match waiter.as_mut().poll(cx) {

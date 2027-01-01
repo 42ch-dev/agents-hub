@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::{FailureStage, upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimCoordinator, ReclaimProof,
+    ReclaimReason, ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
@@ -67,11 +67,6 @@ const SEALED_OPTIONS: &[&str] = &[
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "claude host authentication is unavailable; log in with claude or configure credentials in claude's own host configuration or the caller environment";
 
 /// Driver for the supervised Claude Code CLI stream protocol.
@@ -507,6 +502,7 @@ async fn spawn_connected(
                 tree,
                 ReclaimReason::Shutdown,
                 AbortObservation::NotRequested,
+                ReclaimCoordinator::default_budget(),
             )
             .await;
             let primary = sdk_error(error).with_default_stage(FailureStage::Initialize);
@@ -542,6 +538,7 @@ async fn spawn_connected(
                 tree,
                 reclaim_reason_for(&primary),
                 reclaim_abort_for(&primary),
+                ReclaimCoordinator::default_budget(),
             )
             .await;
             drop(client);
@@ -702,6 +699,7 @@ impl Driver for ClaudeDriver {
             connected.tree,
             ReclaimReason::Shutdown,
             AbortObservation::NotRequested,
+            ReclaimCoordinator::default_budget(),
         )
         .await;
         drop(connected.client);
@@ -851,6 +849,8 @@ impl Driver for ClaudeDriver {
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
             profile: options.profile,
+            runtime: runtime.clone(),
+            registry: registry.clone(),
             permission_mode: options.permission_mode,
             approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
@@ -868,8 +868,11 @@ impl Driver for ClaudeDriver {
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         }) as Box<dyn Session>)
     }
 }
@@ -1121,6 +1124,15 @@ fn process_output(
                     usage: state.usage,
                 }))
             } else if matches!(result.subtype, ResultSubtype::ErrorMaxTurns) {
+                if state.is_structured_shot && result.structured_output.is_none() {
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "claude structured output missing after max turns".to_owned(),
+                        source: None,
+                        prompt_dispatched: false,
+                    }
+                    .with_stage(FailureStage::Stream));
+                }
                 Ok(ProcessAction::Done(TurnOutcome {
                     stop: StopReason::MaxTurns,
                     usage: state.usage,
@@ -1368,11 +1380,12 @@ async fn reclaim_tree(
     tree: TreeGuard,
     reason: ReclaimReason,
     abort: AbortObservation,
+    budget: ReclaimBudget,
 ) -> ReclaimProof {
     tree.reclaim(ReclaimRequest {
         reason,
         abort,
-        budget: RECLAIM_BUDGET,
+        budget,
     })
     .await
 }
@@ -1389,100 +1402,6 @@ fn reclaim_abort_for(error: &Refused) -> AbortObservation {
     match error.code {
         Refusal::Cancelled | Refusal::Timeout => AbortObservation::Requested,
         _ => AbortObservation::NotRequested,
-    }
-}
-
-struct ReclaimState {
-    proof: Option<ReclaimProof>,
-    started: bool,
-}
-
-/// Shared, cancel-safe reclaim state for one session.
-struct ReclaimShared {
-    state: StdMutex<ReclaimState>,
-    notify: Notify,
-    #[cfg(all(test, unix))]
-    barrier: StdMutex<Option<Arc<Notify>>>,
-}
-
-impl ReclaimShared {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(ReclaimState {
-                proof: None,
-                started: false,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: StdMutex::new(None),
-        })
-    }
-
-    #[cfg(all(test, unix))]
-    fn set_barrier(&self, barrier: Arc<Notify>) {
-        *self
-            .barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
-    }
-
-    #[cfg(all(test, unix))]
-    fn barrier(&self) -> Option<Arc<Notify>> {
-        self.barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    #[cfg(test)]
-    fn with_proof(proof: ReclaimProof) -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(ReclaimState {
-                proof: Some(proof),
-                started: true,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: StdMutex::new(None),
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ReclaimState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn proof(&self) -> Option<ReclaimProof> {
-        self.lock().proof.clone()
-    }
-
-    fn started(&self) -> bool {
-        self.lock().started
-    }
-
-    fn begin(&self) {
-        self.lock().started = true;
-    }
-
-    fn complete(&self, proof: ReclaimProof) {
-        let mut state = self.lock();
-        state.proof = Some(proof);
-        state.started = true;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> ReclaimProof {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            let _enabled = notified.as_mut().enable();
-            if let Some(proof) = self.proof() {
-                return proof;
-            }
-            notified.await;
-        }
     }
 }
 
@@ -1557,6 +1476,8 @@ pub struct ClaudeSession {
     client: AsyncMutex<Option<AsyncClient>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
     permission_mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
@@ -1574,8 +1495,11 @@ pub struct ClaudeSession {
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refused>>>,
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
+    cancel_done: Notify,
     close_notify: Arc<Notify>,
-    reclaim: Arc<ReclaimShared>,
+    reclaim: Arc<ReclaimCoordinator>,
+    #[cfg(all(test, unix))]
+    reclaim_barrier: StdMutex<Option<Arc<Notify>>>,
 }
 
 impl ClaudeSession {
@@ -1585,18 +1509,32 @@ impl ClaudeSession {
     }
 
     fn start_tree_reclaim(&self, tree: TreeGuard, reason: ReclaimReason, abort: AbortObservation) {
-        self.reclaim.begin();
-        let shared = Arc::clone(&self.reclaim);
         #[cfg(all(test, unix))]
-        let barrier = self.reclaim.barrier();
-        tokio::spawn(async move {
+        let barrier = self.reclaim_barrier();
+        let budget = self.reclaim.budget();
+        self.reclaim.claim(async move {
             #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }
-            let proof = reclaim_tree(tree, reason, abort).await;
-            shared.complete(proof);
+            reclaim_tree(tree, reason, abort, budget).await
         });
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_reclaim_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn reclaim_barrier(&self) -> Option<Arc<Notify>> {
+        self.reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn run_turn(
@@ -1611,51 +1549,66 @@ impl ClaudeSession {
                 Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
             );
         };
-        let closed = {
-            self.prompt_dispatched.store(true, Ordering::Release);
-            let close_wait = async {
-                loop {
-                    self.close_notify.notified().await;
-                    if self.closed.load(Ordering::Acquire) {
-                        break;
-                    }
+        let closed = match prompt {
+            ClaudePrompt::Text(prompt) => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
                 }
-            };
-            match prompt {
-                ClaudePrompt::Text(prompt) => {
-                    let query = client.query_stream(&prompt);
-                    tokio::pin!(query);
-                    tokio::select! {
-                        biased;
-                        () = close_wait => true,
-                        result = &mut query => {
-                            result
-                                .map_err(|error| {
-                                    sdk_error(error)
-                                        .with_stage(FailureStage::PromptDispatch)
-                                        .with_prompt_dispatched(true)
-                                })?;
-                            false
+                self.prompt_dispatched.store(true, Ordering::Release);
+                let close_wait = async {
+                    loop {
+                        self.close_notify.notified().await;
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
                         }
                     }
+                };
+                let query = client.query_stream(&prompt);
+                tokio::pin!(query);
+                tokio::select! {
+                    biased;
+                    () = close_wait => true,
+                    result = &mut query => {
+                        result
+                            .map_err(|error| {
+                                sdk_error(error)
+                                    .with_stage(FailureStage::PromptDispatch)
+                                    .with_prompt_dispatched(true)
+                            })?;
+                        false
+                    }
                 }
-                ClaudePrompt::Blocks(blocks) => {
-                    let send = async {
-                        let input = claude_input(blocks)?;
-                        client.send(&input).await.map_err(|error| {
-                            sdk_error(error)
-                                .with_stage(FailureStage::PromptDispatch)
-                                .with_prompt_dispatched(true)
-                        })
-                    };
-                    tokio::pin!(send);
-                    tokio::select! {
-                        biased;
-                        () = close_wait => true,
-                        result = &mut send => {
-                            result?;
-                            false
+            }
+            ClaudePrompt::Blocks(blocks) => {
+                let input = claude_input(blocks)?;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                self.prompt_dispatched.store(true, Ordering::Release);
+                let close_wait = async {
+                    loop {
+                        self.close_notify.notified().await;
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
                         }
+                    }
+                };
+                let send = async {
+                    client.send(&input).await.map_err(|error| {
+                        sdk_error(error)
+                            .with_stage(FailureStage::PromptDispatch)
+                            .with_prompt_dispatched(true)
+                    })
+                };
+                tokio::pin!(send);
+                tokio::select! {
+                    biased;
+                    () = close_wait => true,
+                    result = &mut send => {
+                        result?;
+                        false
                     }
                 }
             }
@@ -1724,17 +1677,23 @@ impl ClaudeSession {
         if let Some(proof) = self.reclaim.proof() {
             return Some(proof);
         }
-        let tree = self.tree.lock().await.take();
-        let proof = match tree {
-            Some(tree) => {
+        let started = {
+            let mut tree_guard = self.tree.lock().await;
+            if self.reclaim.claimed() || self.reclaim.proof().is_some() {
+                true
+            } else if let Some(tree) = tree_guard.take() {
                 self.start_tree_reclaim(tree, reason, abort);
-                Some(self.reclaim.wait().await)
+                true
+            } else {
+                false
             }
-            None if self.reclaim.started() => Some(self.reclaim.wait().await),
-            None => None,
         };
+        if !started {
+            return None;
+        }
+        let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
-        proof
+        Some(proof)
     }
 }
 
@@ -1755,6 +1714,7 @@ impl Drop for TurnDropGuard<'_> {
         session.active_turn.store(false, Ordering::Release);
         session.cancel_requested.store(false, Ordering::Release);
         session.cancel_notify.notify_one();
+        session.cancel_done.notify_waiters();
         session.close_notify.notify_waiters();
     }
 }
@@ -1764,28 +1724,34 @@ enum ClaudePrompt {
     Blocks(Vec<ContentBlock>),
 }
 
-fn claude_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
-    content
-        .into_iter()
-        .map(|block| match block {
-            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextBlock {
+async fn claude_content_blocks(
+    content: Vec<crate::ContentBlock>,
+) -> Result<Vec<ContentBlock>, Refused> {
+    let mut blocks = Vec::with_capacity(content.len());
+    for block in content {
+        let mapped = match block {
+            crate::ContentBlock::Text { text } => ContentBlock::Text(TextBlock {
                 text,
                 citations: Vec::new(),
-            })),
+            }),
             crate::ContentBlock::ImageBase64 { media_type, data } => {
-                claude_image_block(data, &media_type)
+                claude_image_block(data, &media_type)?
             }
             crate::ContentBlock::ImagePath { path } => {
-                let (media_type, data) = crate::contracts::load_image_block(&path)?;
-                claude_image_block(data, &media_type)
+                let (media_type, data) = crate::contracts::load_image_block_async(&path).await?;
+                claude_image_block(data, &media_type)?
             }
-            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
-                Refusal::Unsupported,
-                "claude input does not accept file references",
-            )
-            .with_stage(FailureStage::PromptDispatch)),
-        })
-        .collect()
+            crate::ContentBlock::FileRef { .. } => {
+                return Err(Refused::new(
+                    Refusal::Unsupported,
+                    "claude input does not accept file references",
+                )
+                .with_stage(FailureStage::PromptDispatch));
+            }
+        };
+        blocks.push(mapped);
+    }
+    Ok(blocks)
 }
 
 fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Refused> {
@@ -1872,6 +1838,7 @@ impl Session for ClaudeSession {
             }
             (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => {
                 let blocks = claude_content_blocks(content)
+                    .await
                     .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
                 (ClaudePrompt::Blocks(blocks), None, None)
             }
@@ -1903,6 +1870,22 @@ impl Session for ClaudeSession {
             armed: true,
         };
         if let Some(schema_json) = schema_json.as_deref() {
+            // Each StructuredShot round owns its own tree and reclaim proof.
+            let tree_guard = self.tree.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                drop(tree_guard);
+                drop_guard.armed = false;
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
+            }
+            if let Err(error) = self.registry.revalidate(&self.runtime) {
+                drop(tree_guard);
+                drop_guard.armed = false;
+                return Err(error.with_default_stage(FailureStage::PromptDispatch));
+            }
+            self.reclaim.reset();
+            drop(tree_guard);
             let connected = match spawn_connected(
                 LaunchConfig {
                     executable: &self.executable,
@@ -1936,23 +1919,23 @@ impl Session for ClaudeSession {
             // while holding the tree lock so close cannot return ahead of us.
             let mut tree_guard = self.tree.lock().await;
             if self.closed.load(Ordering::Acquire) {
-                let pending = lock_pending(&self.pending_tree).take();
-                let proof = match pending {
-                    Some(tree) => {
-                        self.start_tree_reclaim(
-                            tree,
-                            ReclaimReason::Cancelled,
-                            AbortObservation::Requested,
-                        );
-                        Some(self.reclaim.wait().await)
-                    }
-                    None if self.reclaim.started() => Some(self.reclaim.wait().await),
-                    None => None,
+                let started = if self.reclaim.claimed() || self.reclaim.proof().is_some() {
+                    true
+                } else if let Some(tree) = lock_pending(&self.pending_tree).take() {
+                    self.start_tree_reclaim(
+                        tree,
+                        ReclaimReason::Cancelled,
+                        AbortObservation::Requested,
+                    );
+                    true
+                } else {
+                    false
                 };
                 drop(client);
                 drop(tree_guard);
                 drop_guard.armed = false;
-                if let Some(proof) = proof {
+                if started {
+                    let proof = self.reclaim.wait().await;
                     ensure_reclaimed(proof)?;
                 }
                 return Err(
@@ -2001,6 +1984,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 reclaim_result?;
                 Ok(outcome)
@@ -2027,6 +2011,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 if let Err(reclaim) = result {
                     return Err(reclaim
@@ -2051,6 +2036,9 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
+            let notified = self.cancel_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let stored = {
                 let guard = self.cancel_complete.lock().await;
                 guard.as_ref().map(|result| match result {
@@ -2075,7 +2063,7 @@ impl Session for ClaudeSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -2085,57 +2073,60 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         self.close_notify.notify_one();
-        if let Some(proof) = self.reclaim.proof() {
-            ensure_reclaimed(&proof)?;
-            return Ok(proof);
-        }
         let turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .ok();
-        if let Some(proof) = self.reclaim.proof() {
+        // A StructuredShot round may reset the coordinator and spawn a new
+        // tree, so its cached proof is only trustworthy once `turning` is ours.
+        let round_in_flight = self.profile == SessionProfile::StructuredShot && turning.is_none();
+        if !round_in_flight && let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        if !self.reclaim.started() {
-            let tree = match self.tree.lock().await.take() {
-                Some(tree) => Some(tree),
-                None if turning.is_some() => lock_pending(&self.pending_tree).take(),
-                None => None,
-            };
-            let abort = if active {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            };
-            let reason = if active {
-                ReclaimReason::Cancelled
-            } else {
-                ReclaimReason::Shutdown
-            };
-            if let Some(tree) = tree {
-                self.start_tree_reclaim(tree, reason, abort);
-            } else if turning.is_some() {
-                // The turning lock was acquired, so no tree was ever spawned
-                // and no turn is in flight: synthesize the never-spawned proof once.
-                self.reclaim.complete(ReclaimProof {
-                    pgid: None,
-                    reason,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort,
-                    cleanup: Cleanup::NotNeeded,
-                });
+        {
+            let mut tree_guard = self.tree.lock().await;
+            if !self.reclaim.claimed() && self.reclaim.proof().is_none() {
+                let tree = match tree_guard.take() {
+                    Some(tree) => Some(tree),
+                    None if turning.is_some() => lock_pending(&self.pending_tree).take(),
+                    None => None,
+                };
+                let abort = if active {
+                    AbortObservation::Requested
+                } else {
+                    AbortObservation::NotRequested
+                };
+                let reason = if active {
+                    ReclaimReason::Cancelled
+                } else {
+                    ReclaimReason::Shutdown
+                };
+                if let Some(tree) = tree {
+                    self.start_tree_reclaim(tree, reason, abort);
+                } else if turning.is_some() {
+                    // The turning lock was acquired, so no tree was ever spawned
+                    // and no turn is in flight: synthesize the never-spawned proof once.
+                    self.reclaim.claim(async move {
+                        ReclaimProof {
+                            pgid: None,
+                            reason,
+                            leader_exit: LeaderExit::NotObserved,
+                            tree_exit: TreeExit::Gone,
+                            abort,
+                            cleanup: Cleanup::NotNeeded,
+                        }
+                    });
+                }
             }
         }
-        let proof = if self.reclaim.started() {
-            self.reclaim.wait().await
-        } else {
+        if !self.reclaim.claimed() || round_in_flight {
             // A turn still holding `turning` may be inside a structured-shot
             // spawn that has not published its tree yet. Returning a synthetic
             // success here would hide a live process; fail honestly and let a
             // repeat close return the proof that turn caches after it wakes.
             return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
-        };
+        }
+        let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
         let _ = self.mcp_config_guard.lock().await.take();
         ensure_reclaimed(proof.clone())?;
@@ -2362,6 +2353,8 @@ mod tests {
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2379,8 +2372,11 @@ mod tests {
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let in_flight = session.turning.lock().await;
         let error = session
@@ -2476,6 +2472,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             profile: SessionProfile::Agentic,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: verified.canonical.clone(),
@@ -2493,8 +2491,11 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         (root, Arc::new(session))
     }
@@ -2522,15 +2523,20 @@ exec sleep 15
             &executable,
         )
         .expect("verified fixture");
+        let executable = verified.canonical.clone();
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime,
+            registry,
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: verified.canonical.clone(),
+            executable,
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
@@ -2545,8 +2551,11 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         (root, Arc::new(session))
     }
@@ -2569,6 +2578,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::Agentic,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2586,8 +2597,15 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::with_proof(invalid),
+            reclaim: {
+                let reclaim = ReclaimCoordinator::new();
+                reclaim.claim(async move { invalid });
+                reclaim
+            },
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let error = session
             .close()
@@ -2682,15 +2700,20 @@ exec sleep 15
             &executable,
         )
         .expect("verified fixture");
+        let executable = verified.canonical.clone();
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
         let session = Arc::new(ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime,
+            registry,
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: verified.canonical.clone(),
+            executable,
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
@@ -2705,8 +2728,11 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         });
         let turn_session = Arc::clone(&session);
         let turn = tokio::spawn(async move {
@@ -2751,6 +2777,8 @@ exec sleep 15
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2768,8 +2796,11 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let proof = session
             .close()
@@ -2783,13 +2814,15 @@ exec sleep 15
     }
 
     #[tokio::test(start_paused = true)]
-    async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
+    async fn structured_shot_close_refuses_cached_proof_while_round_in_flight() {
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
             executable: PathBuf::from("/bin/true"),
@@ -2807,8 +2840,112 @@ exec sleep 15
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
+        };
+        let cached = ReclaimProof {
+            pgid: Some(7),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        let proof = cached.clone();
+        session.reclaim.claim(async move { proof });
+        session.reclaim.wait().await;
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must not return a cached proof while a round holds turning");
+        assert_eq!(error.code, Refusal::Timeout);
+        drop(in_flight);
+        let proof = session.close().await.expect("close after round settles");
+        assert_eq!(proof, cached);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_turn_rechecks_closed_under_tree_lock_before_spawn() {
+        let (root, session) =
+            structured_shot_session("#!/bin/sh\ntouch spawn-marker\nexec sleep 15\n").await;
+        let held_tree = session.tree.lock().await;
+        let turn_session = Arc::clone(&session);
+        let turn = tokio::spawn(async move {
+            let mut sink = RecordingSink;
+            turn_session
+                .turn(
+                    TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                        "hello",
+                        serde_json::json!({"type": "object"}),
+                    )),
+                    &mut sink,
+                )
+                .await
+        });
+        for _ in 0..200 {
+            if session.turning.try_lock().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            session.turning.try_lock().is_err(),
+            "turn must be waiting on the tree lock"
+        );
+        session.closed.store(true, Ordering::Release);
+        drop(held_tree);
+        let error = tokio::time::timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect_err("closed session must not spawn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(
+            !root.path().join("spawn-marker").exists(),
+            "turn must re-check closed before spawning"
+        );
+        assert!(lock_pending(&session.pending_tree).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            effort: None,
+            env: Vec::new(),
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
+            close_notify: Arc::new(Notify::new()),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let in_flight = session.turning.lock().await;
         let error = session
@@ -2829,7 +2966,9 @@ exec sleep 15
                 escalated_to_kill: false,
             },
         };
-        session.reclaim.complete(real.clone());
+        let cached = real.clone();
+        session.reclaim.claim(async move { cached });
+        session.reclaim.wait().await;
         let proof = session
             .close()
             .await
@@ -2842,7 +2981,7 @@ exec sleep 15
     async fn cancelled_close_retry_converges_to_real_proof() {
         let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
         let barrier = Arc::new(Notify::new());
-        session.reclaim.set_barrier(Arc::clone(&barrier));
+        session.set_reclaim_barrier(Arc::clone(&barrier));
         let mut close = Box::pin(session.close());
         std::future::poll_fn(|cx| {
             assert!(
@@ -2853,7 +2992,7 @@ exec sleep 15
         })
         .await;
         drop(close);
-        assert!(session.reclaim.started());
+        assert!(session.reclaim.claimed());
         assert_eq!(session.reclaim.proof(), None);
         barrier.notify_one();
         let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
@@ -2982,8 +3121,15 @@ exec sleep 15
     #[cfg(unix)]
     #[tokio::test]
     async fn structured_shot_dropped_turn_during_publish_closes_session() {
-        let (_root, session) = structured_shot_session(HANDSHAKE_THEN_HANG).await;
-        let _held_tree = session.tree.lock().await;
+        const PUBLISH_HOLD_SCRIPT: &str = r#"#!/bin/sh
+IFS= read -r line
+printf 'ready\n' > ready
+while [ ! -f proceed ]; do sleep 0.005; done
+id=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]+)".*/\1/')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+exec sleep 15
+"#;
+        let (root, session) = structured_shot_session(PUBLISH_HOLD_SCRIPT).await;
         let mut sink = RecordingSink;
         {
             let turn = session.turn(
@@ -2996,10 +3142,26 @@ exec sleep 15
             tokio::pin!(turn);
             tokio::select! {
                 _ = &mut turn => panic!("turn must stay pending until dropped"),
-                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                () = async {
+                    while !root.path().join("ready").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
             }
+            let held_tree = session.tree.lock().await;
+            fs::write(root.path().join("proceed"), b"go").expect("release handshake");
+            for _ in 0..1000 {
+                if lock_pending(&session.pending_tree).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(
+                lock_pending(&session.pending_tree).is_some(),
+                "spawned tree must wait for tree publication"
+            );
+            drop(held_tree);
         }
-        drop(_held_tree);
         assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active_turn.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));

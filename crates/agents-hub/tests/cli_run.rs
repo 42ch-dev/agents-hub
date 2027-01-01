@@ -367,7 +367,12 @@ fn run_sigint_cancel_paths_print_reclaim() {
             assert!(seen.contains("waiting"), "{label} stdout: {seen}");
         }
         assert!(seen.contains("reclaim:"), "{label} stdout: {seen}");
-        assert!(seen.contains("class=reclaimed"), "{label} stdout: {seen}");
+        let expected_class = if mode == "hang" {
+            "class=reclaimed"
+        } else {
+            "class=cancelled"
+        };
+        assert!(seen.contains(expected_class), "{label} stdout: {seen}");
         assert!(
             stderr_text.contains("cancelled"),
             "{label} stderr: {stderr_text}"
@@ -767,7 +772,7 @@ fn run_ctrl_c_during_interactive_approval_with_stdin_open_exits_130() {
     let err = stderr_text.lock().expect("stderr buffer").clone();
     assert_eq!(status.code(), Some(130), "stdout: {out} stderr: {err}");
     assert!(out.contains("reclaim:"), "stdout: {out}");
-    assert!(out.contains("class=reclaimed"), "stdout: {out}");
+    assert!(out.contains("class=cancelled"), "stdout: {out}");
     assert!(err.contains("cancelled"), "stderr: {err}");
 }
 

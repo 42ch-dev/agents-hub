@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use crate::catalog::cli::parse_available_models;
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimCoordinator, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
@@ -28,12 +28,12 @@ use crate::{
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::driver_io::{AbortOnDrop, StderrTail, drain_stderr_tail};
 use crate::native::pure::omp_rpc as pure_omp;
 use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 
@@ -76,11 +76,6 @@ const SEALED_OPTIONS: &[&str] = &[
 ];
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const READY_BUDGET: Duration = Duration::from_secs(60);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_CHUNKS: usize = 64;
@@ -349,9 +344,12 @@ impl OmpRpcDriver {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: binding.transport.args().to_vec(),
             env: crate::supervise::env::spawn_overlay(&options.env),
         }))
@@ -405,70 +403,31 @@ fn write_private_overlay(path: &Path) -> Result<(), Refused> {
     })
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: u64,
-    tail: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
-        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
-            self.tail.clear();
-            self.tail
-                .extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
-            return;
-        }
-        let overflow = self.tail.len() + chunk.len();
-        if overflow > MAX_STDERR_TAIL_BYTES {
-            self.tail.drain(..overflow - MAX_STDERR_TAIL_BYTES);
-        }
-        self.tail.extend_from_slice(chunk);
-    }
-
-    fn safe_code(&self) -> Option<&'static str> {
-        let text = String::from_utf8_lossy(&self.tail);
-        text.split(|c: char| !c.is_ascii_alphanumeric())
-            .find_map(|token| {
-                SAFE_STDERR_CODES
-                    .iter()
-                    .copied()
-                    .find(|code| *code == token)
-            })
-    }
-
-    fn contains_missing_default_model(&self) -> bool {
-        const MARKER: &[u8] = b"No default model selected";
-        self.tail
-            .windows(MARKER.len())
-            .any(|window| window == MARKER)
-    }
-
-    fn is_auth_failure(&self) -> bool {
-        is_auth_failure_text(&String::from_utf8_lossy(&self.tail))
-    }
-}
-
 fn is_auth_failure_text(text: &str) -> bool {
-    let bounded = text
-        .char_indices()
-        .nth(4096)
-        .map_or(text, |(index, _)| &text[..index]);
-    let lower = bounded.to_ascii_lowercase();
-    [
-        "unauthorized",
-        "not logged in",
-        "login required",
-        "/login",
-        "invalid api key",
-        "no api key",
-        "missing api key",
-        "authentication required",
-        "authentication failed",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    crate::native::drivers::is_auth_failure_text(text)
+}
+
+fn stderr_safe_code(stderr: &StderrTail) -> Option<&'static str> {
+    let bytes = stderr.snapshot();
+    let text = String::from_utf8_lossy(&bytes);
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(|token| {
+            SAFE_STDERR_CODES
+                .iter()
+                .copied()
+                .find(|code| *code == token)
+        })
+}
+
+fn stderr_contains_missing_default_model(stderr: &StderrTail) -> bool {
+    const MARKER: &[u8] = b"No default model selected";
+    let bytes = stderr.snapshot();
+    bytes.windows(MARKER.len()).any(|window| window == MARKER)
+}
+
+fn stderr_is_auth_failure(stderr: &StderrTail) -> bool {
+    let bytes = stderr.snapshot();
+    is_auth_failure_text(&String::from_utf8_lossy(&bytes))
 }
 
 fn failed_response_error(frame: &Map<String, Value>, message: &str) -> Refused {
@@ -505,11 +464,11 @@ const MISSING_DEFAULT_MODEL_MESSAGE: &str =
     "omp RPC exited before ready: no default model selected";
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
-    let mapped = if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
+    let mapped = if error.code == Refusal::ProtocolError && stderr_is_auth_failure(stderr) {
         host_auth_unavailable(DriverId::OmpRpc).with_observed_codes(&error)
     } else if pre_ready
         && error.code == Refusal::ProtocolError
-        && stderr.contains_missing_default_model()
+        && stderr_contains_missing_default_model(stderr)
     {
         refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE).with_observed_codes(&error)
     } else {
@@ -522,33 +481,17 @@ fn append_catalog_stderr(mut error: Refused, stderr: &StderrTail) -> Refused {
     if error.code == Refusal::HostAuthUnavailable {
         return error;
     }
-    if stderr.bytes > 0 {
-        error.message = match stderr.safe_code() {
+    if stderr.total_bytes() > 0 {
+        error.message = match stderr_safe_code(stderr) {
             Some(code) => format!(
                 "{} (stderr: {} bytes, code: {code})",
-                error.message, stderr.bytes
+                error.message,
+                stderr.total_bytes()
             ),
-            None => format!("{} (stderr: {} bytes)", error.message, stderr.bytes),
+            None => format!("{} (stderr: {} bytes)", error.message, stderr.total_bytes()),
         };
     }
     error
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
-    use tokio::io::AsyncReadExt;
-
-    let mut buffer = [0_u8; MAX_STDERR_TAIL_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
 }
 
 fn apply_default_destination(mut catalog: ModelCatalog, state: &Value) -> ModelCatalog {
@@ -640,10 +583,13 @@ async fn read_catalog(
         .with_stage(FailureStage::Catalog)
     })?;
     let (tree, stdio) = spawned.into_parts();
-    let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+    let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        stderr,
+        Arc::clone(&stderr_state),
+    )));
     let (sender, frames) = mpsc::channel(64);
-    let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+    let reader = AbortOnDrop::new(tokio::spawn(read_frames(stdio.stdout, sender)));
     let consent = Destination {
         provider: String::new(),
         model_id: String::new(),
@@ -725,7 +671,7 @@ async fn read_catalog(
     match result {
         Ok(catalog) => {
             if let Some(task) = process.stderr_task.take() {
-                task.abort();
+                drop(task);
             }
             let proof = reclaim_process(
                 process,
@@ -1181,8 +1127,8 @@ struct Process {
     stdin: Option<ChildStdin>,
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
-    reader: JoinHandle<()>,
-    stderr_task: Option<JoinHandle<()>>,
+    reader: AbortOnDrop,
+    stderr_task: Option<AbortOnDrop>,
     stderr: Arc<Mutex<StderrTail>>,
     next_id: u64,
     ready: bool,
@@ -1194,10 +1140,6 @@ struct Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.reader.abort();
-        if let Some(task) = self.stderr_task.take() {
-            task.abort();
-        }
         if let Some(run_dir) = self.run_dir.take() {
             let _ = fs::remove_dir_all(run_dir);
         }
@@ -1323,11 +1265,12 @@ impl Process {
                 Some(FrameEvent::Frame(frame)) => frame,
                 Some(FrameEvent::Fatal(code)) => {
                     if code == Refusal::ProtocolError
-                        && self
-                            .stderr
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .is_auth_failure()
+                        && stderr_is_auth_failure(
+                            &self
+                                .stderr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        )
                     {
                         return Err(host_auth_unavailable(DriverId::OmpRpc));
                     }
@@ -1337,12 +1280,12 @@ impl Process {
                     if let Some(code) = self.inbox_failure {
                         return Err(Refused::from(code));
                     }
-                    if self
-                        .stderr
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_auth_failure()
-                    {
+                    if stderr_is_auth_failure(
+                        &self
+                            .stderr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ) {
                         return Err(host_auth_unavailable(DriverId::OmpRpc));
                     }
                     return Err(protocol_error("omp RPC process closed its stdout"));
@@ -1796,13 +1739,15 @@ async fn reclaim_process(
     abort: AbortObservation,
 ) -> ReclaimProof {
     drop(process.stdin.take());
-    process.reader.abort();
+    if let Some(handle) = process.reader.take() {
+        handle.abort();
+    }
     let proof = match process.tree.take() {
         Some(tree) => {
             tree.reclaim(ReclaimRequest {
                 reason,
                 abort,
-                budget: RECLAIM_BUDGET,
+                budget: ReclaimCoordinator::default_budget(),
             })
             .await
         }
@@ -1817,7 +1762,8 @@ async fn reclaim_process(
             },
         },
     };
-    if let Some(mut stderr_task) = process.stderr_task.take()
+    if let Some(task) = process.stderr_task.take()
+        && let Some(mut stderr_task) = task.into_inner()
         && tokio::time::timeout(Duration::from_millis(100), &mut stderr_task)
             .await
             .is_err()
@@ -1879,100 +1825,6 @@ fn turn_reclaim_observation(error: &Refused, closed: bool) -> (ReclaimReason, Ab
     (reclaim_reason_for(error), reclaim_abort_for(error))
 }
 
-struct ReclaimState {
-    proof: Option<ReclaimProof>,
-    started: bool,
-}
-
-/// Shared, cancel-safe reclaim state for one session.
-struct ReclaimShared {
-    state: Mutex<ReclaimState>,
-    notify: Notify,
-    #[cfg(all(test, unix))]
-    barrier: Mutex<Option<Arc<Notify>>>,
-}
-
-impl ReclaimShared {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ReclaimState {
-                proof: None,
-                started: false,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: Mutex::new(None),
-        })
-    }
-
-    #[cfg(all(test, unix))]
-    fn set_barrier(&self, barrier: Arc<Notify>) {
-        *self
-            .barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
-    }
-
-    #[cfg(all(test, unix))]
-    fn barrier(&self) -> Option<Arc<Notify>> {
-        self.barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    #[cfg(test)]
-    fn with_proof(proof: ReclaimProof) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ReclaimState {
-                proof: Some(proof),
-                started: true,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: Mutex::new(None),
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ReclaimState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn proof(&self) -> Option<ReclaimProof> {
-        self.lock().proof.clone()
-    }
-
-    fn started(&self) -> bool {
-        self.lock().started
-    }
-
-    fn begin(&self) {
-        self.lock().started = true;
-    }
-
-    fn complete(&self, proof: ReclaimProof) {
-        let mut state = self.lock();
-        state.proof = Some(proof);
-        state.started = true;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> ReclaimProof {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            let _enabled = notified.as_mut().enable();
-            if let Some(proof) = self.proof() {
-                return proof;
-            }
-            notified.await;
-        }
-    }
-}
-
 fn create_run_dir() -> Result<PathBuf, Refused> {
     crate::driver_io::create_private_temp_dir("omp-run").map_err(|_| {
         refused(
@@ -1997,9 +1849,12 @@ pub struct OmpRpcSession {
     cancel_requested: AtomicBool,
     prompt_dispatched: AtomicBool,
     cancel_notify: Arc<Notify>,
+    cancel_done: Notify,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
-    reclaim: Arc<ReclaimShared>,
+    reclaim: Arc<ReclaimCoordinator>,
+    #[cfg(all(test, unix))]
+    reclaim_barrier: Mutex<Option<Arc<Notify>>>,
     extra_args: Vec<String>,
     env: Vec<(String, OsString)>,
 }
@@ -2019,6 +1874,7 @@ impl Drop for TurnDropGuard<'_> {
         session.active.store(false, Ordering::Release);
         session.cancel_requested.store(false, Ordering::Release);
         session.cancel_notify.notify_one();
+        session.cancel_done.notify_waiters();
     }
 }
 
@@ -2034,17 +1890,14 @@ impl OmpRpcSession {
         reason: ReclaimReason,
         abort: AbortObservation,
     ) {
-        self.reclaim.begin();
-        let shared = Arc::clone(&self.reclaim);
         #[cfg(all(test, unix))]
-        let barrier = self.reclaim.barrier();
-        tokio::spawn(async move {
+        let barrier = self.reclaim_barrier();
+        self.reclaim.claim(async move {
             #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }
-            let proof = reclaim_process(process, reason, abort).await;
-            shared.complete(proof);
+            reclaim_process(process, reason, abort).await
         });
     }
 
@@ -2057,8 +1910,27 @@ impl OmpRpcSession {
         if let Some(proof) = self.reclaim.proof() {
             return proof;
         }
+        if self.reclaim.claimed() {
+            return self.reclaim.wait().await;
+        }
         self.start_process_reclaim(process, reason, abort);
         self.reclaim.wait().await
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_reclaim_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn reclaim_barrier(&self) -> Option<Arc<Notify>> {
+        self.reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
@@ -2145,10 +2017,13 @@ impl OmpRpcSession {
             .with_stage(FailureStage::Spawn)
         })?;
         let (tree, stdio) = spawned.into_parts();
-        let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+        let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+            stderr,
+            Arc::clone(&stderr_state),
+        )));
         let (sender, frames) = mpsc::channel(64);
-        let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+        let reader = AbortOnDrop::new(tokio::spawn(read_frames(stdio.stdout, sender)));
         Ok(Process {
             run_dir: None,
             stdin: Some(stdio.stdin),
@@ -2322,6 +2197,7 @@ impl Session for OmpRpcSession {
                 *self.cancel_complete.lock().await = Some(Ok(()));
                 self.active.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                self.cancel_done.notify_waiters();
                 drop_guard.armed = false;
                 return Ok(outcome);
             }
@@ -2336,6 +2212,7 @@ impl Session for OmpRpcSession {
                     .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
+            self.cancel_done.notify_waiters();
             drop_guard.armed = false;
             return Err(error);
         };
@@ -2362,6 +2239,7 @@ impl Session for OmpRpcSession {
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        self.cancel_done.notify_waiters();
         drop_guard.armed = false;
         Err(with_reclaim_verdict(error, reclaim))
     }
@@ -2381,6 +2259,9 @@ impl Session for OmpRpcSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
+            let notified = self.cancel_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let stored = self
                 .cancel_complete
                 .lock()
@@ -2414,7 +2295,7 @@ impl Session for OmpRpcSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(dispatched));
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -2434,7 +2315,7 @@ impl Session for OmpRpcSession {
             ensure_reclaimed(proof.clone())?;
             return Ok(proof);
         }
-        if !self.reclaim.started() {
+        if !self.reclaim.claimed() {
             let process = self.process.lock().await.take();
             let (reason, abort) = if active {
                 (ReclaimReason::Cancelled, AbortObservation::Requested)
@@ -2444,13 +2325,15 @@ impl Session for OmpRpcSession {
             if let Some(process) = process {
                 self.start_process_reclaim(process, reason, abort);
             } else {
-                self.reclaim.complete(ReclaimProof {
-                    pgid: None,
-                    reason,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort,
-                    cleanup: Cleanup::NotNeeded,
+                self.reclaim.claim(async move {
+                    ReclaimProof {
+                        pgid: None,
+                        reason,
+                        leader_exit: LeaderExit::NotObserved,
+                        tree_exit: TreeExit::Gone,
+                        abort,
+                        cleanup: Cleanup::NotNeeded,
+                    }
                 });
             }
         }
@@ -2464,8 +2347,8 @@ impl Session for OmpRpcSession {
 mod tests {
     use super::{
         AbortObservation, Cleanup, FrameAssembler, LeaderExit, MAX_PENDING_CHUNKS,
-        MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
-        ensure_reclaimed, failed_response_error, with_reclaim_verdict,
+        MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimCoordinator, ReclaimProof, ReclaimReason,
+        TreeExit, decode_base64, ensure_reclaimed, failed_response_error, with_reclaim_verdict,
     };
     use crate::{
         FailureStage, Refusal, Refused, RuntimeRegistry, Session, SessionHandle, TurnRequest,
@@ -2476,7 +2359,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use tokio::sync::{Mutex, Notify};
 
-    fn session_with_proof(proof: ReclaimProof) -> OmpRpcSession {
+    async fn session_with_proof(proof: ReclaimProof) -> OmpRpcSession {
+        let reclaim = ReclaimCoordinator::new();
+        reclaim.claim(async move { proof });
+        reclaim.wait().await;
         OmpRpcSession {
             handle: SessionHandle::mint(),
             capabilities: super::declared_capabilities(),
@@ -2489,9 +2375,12 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: Mutex::new(()),
             process: Mutex::new(None),
-            reclaim: super::ReclaimShared::with_proof(proof),
+            reclaim,
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: Vec::new(),
             env: Vec::new(),
         }
@@ -2585,7 +2474,7 @@ mod tests {
     #[tokio::test]
     async fn close_revalidates_retained_failure_proof_on_every_attempt() {
         let proof = failed_proof();
-        let session = session_with_proof(proof.clone());
+        let session = session_with_proof(proof.clone()).await;
         assert!(session.closed.load(super::Ordering::Acquire));
         for _ in 0..2 {
             let error = session
@@ -2608,8 +2497,8 @@ mod tests {
             abort: AbortObservation::NotRequested,
             cleanup: Cleanup::NotNeeded,
         };
-        let mut session = session_with_proof(proof.clone());
-        session.reclaim = super::ReclaimShared::new();
+        let mut session = session_with_proof(proof.clone()).await;
+        session.reclaim = ReclaimCoordinator::new();
         session.closed.store(false, super::Ordering::Release);
         assert_eq!(session.close().await.expect("first no-spawn close"), proof);
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
@@ -2619,8 +2508,8 @@ mod tests {
 
     #[tokio::test]
     async fn active_close_without_process_synthesizes_cancelled_requested_proof() {
-        let mut session = session_with_proof(failed_proof());
-        session.reclaim = super::ReclaimShared::new();
+        let mut session = session_with_proof(failed_proof()).await;
+        session.reclaim = ReclaimCoordinator::new();
         session.closed.store(false, super::Ordering::Release);
         session.active.store(true, super::Ordering::Release);
         let proof = session.close().await.expect("active no-process close");
@@ -3236,9 +3125,13 @@ mod tests {
             .expect("spawn");
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(std::sync::Mutex::new(super::StderrTail::default()));
-        let stderr_task = tokio::spawn(super::drain_stderr(stderr, Arc::clone(&stderr_state)));
+        let stderr_task = super::AbortOnDrop::new(tokio::spawn(super::drain_stderr_tail(
+            stderr,
+            Arc::clone(&stderr_state),
+        )));
         let (sender, frames) = tokio::sync::mpsc::channel(4);
-        let reader = tokio::spawn(super::read_frames(stdio.stdout, sender));
+        let reader =
+            super::AbortOnDrop::new(tokio::spawn(super::read_frames(stdio.stdout, sender)));
         let process = super::Process {
             run_dir: Some(run_dir),
             stdin: Some(stdio.stdin),
@@ -3264,7 +3157,7 @@ mod tests {
             if stderr_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .bytes
+                .total_bytes()
                 >= 512 * 256
             {
                 break;
@@ -3281,8 +3174,8 @@ mod tests {
         let tail = stderr_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(tail.bytes, 512 * 256);
-        assert_eq!(tail.tail.len(), super::MAX_STDERR_TAIL_BYTES);
+        assert_eq!(tail.total_bytes(), 512 * 256);
+        assert_eq!(tail.snapshot().len(), super::MAX_STDERR_TAIL_BYTES);
     }
 
     #[test]
@@ -3533,14 +3426,17 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: Mutex::new(()),
             process: Mutex::new(Some(process)),
-            reclaim: super::ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: Vec::new(),
             env: Vec::new(),
         };
         let barrier = Arc::new(Notify::new());
-        session.reclaim.set_barrier(Arc::clone(&barrier));
+        session.set_reclaim_barrier(Arc::clone(&barrier));
         let mut close = Box::pin(session.close());
         std::future::poll_fn(|cx| {
             assert!(
@@ -3551,7 +3447,7 @@ mod tests {
         })
         .await;
         drop(close);
-        assert!(session.reclaim.started());
+        assert!(session.reclaim.claimed());
         assert_eq!(session.reclaim.proof(), None);
         barrier.notify_one();
         let proof = tokio::time::timeout(std::time::Duration::from_secs(8), session.close())
@@ -3612,9 +3508,12 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: Mutex::new(()),
             process: Mutex::new(Some(process)),
-            reclaim: super::ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: Vec::new(),
             env: Vec::new(),
         };
@@ -3698,9 +3597,12 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: Mutex::new(()),
             process: Mutex::new(Some(process)),
-            reclaim: super::ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: Vec::new(),
             env: Vec::new(),
         };
@@ -3779,9 +3681,12 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
             turning: Mutex::new(()),
             process: Mutex::new(Some(process)),
-            reclaim: super::ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: std::sync::Mutex::new(None),
             extra_args: Vec::new(),
             env: Vec::new(),
         };
@@ -3829,7 +3734,8 @@ mod tests {
             TreeExit::Gone,
             AbortObservation::NotRequested,
             Cleanup::NotNeeded,
-        ));
+        ))
+        .await;
         let pure = crate::PureReasoning::new(
             crate::Destination::new(
                 "fixture".to_owned(),

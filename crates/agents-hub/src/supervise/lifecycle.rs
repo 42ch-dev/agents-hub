@@ -34,6 +34,18 @@ pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "acp",
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code)
+)]
 struct ReclaimState {
     proof: Option<ReclaimProof>,
     claimed: bool,
@@ -44,14 +56,37 @@ struct ReclaimState {
 /// The first caller to [`claim`](Self::claim) starts the reclaim future in a
 /// detached task so cancelling a caller's future does not cancel reclaim;
 /// every caller waits on the shared proof cache.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(
+        feature = "acp",
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct ReclaimCoordinator {
     state: StdMutex<ReclaimState>,
     notify: Notify,
+    #[cfg_attr(not(feature = "claude"), allow(dead_code))]
     budget: ReclaimBudget,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(
+        feature = "acp",
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code)
+)]
 impl ReclaimCoordinator {
     pub(crate) fn new() -> Arc<Self> {
         Self::with_budget(Self::default_budget())
@@ -72,6 +107,7 @@ impl ReclaimCoordinator {
         ReclaimBudget::default()
     }
 
+    #[cfg_attr(not(feature = "claude"), allow(dead_code))]
     pub(crate) fn budget(&self) -> ReclaimBudget {
         self.budget
     }
@@ -132,6 +168,10 @@ impl ReclaimCoordinator {
     }
 
     /// Clears proof and claim state so a later round can reclaim again.
+    #[cfg_attr(
+        not(any(feature = "claude", feature = "omp-structured-shot")),
+        allow(dead_code)
+    )]
     pub(crate) fn reset(&self) {
         let mut state = self.lock();
         state.proof = None;
@@ -139,6 +179,7 @@ impl ReclaimCoordinator {
     }
 
     /// Classifies the cached proof with the shared reclaim rules.
+    #[cfg_attr(not(feature = "pi-rpc"), allow(dead_code))]
     pub(crate) fn ensure_reclaimed(&self) -> Result<(), Refused> {
         match self.proof() {
             Some(proof) => ensure_reclaimed(&proof),

@@ -24,7 +24,9 @@ use agents_hub::{
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
     SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
+};
 use tempfile::TempDir;
 
 const SECRET_ENV: [(&str, &str); 6] = [
@@ -1057,7 +1059,8 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
         "ignore-cancel fixture must not settle protocol cancel"
     );
     let proof = session.close().await.expect("close ignore-cancel session");
-    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert_eq!(proof.reason, ReclaimReason::Cancelled);
+    assert_eq!(proof.abort, AbortObservation::Requested);
     assert!(matches!(
         proof.leader_exit,
         LeaderExit::Exited | LeaderExit::Gone
@@ -3252,7 +3255,11 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
     let frames = sink.take();
     assert_eq!(frames.len(), 3, "default fixture plan emits three frames");
     assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "f0:xxxxx"));
-    session.cancel().await.expect("cancel idle session");
+    let idle = session
+        .cancel()
+        .await
+        .expect_err("idle cancel must be refused");
+    assert_eq!(idle.code, Refusal::InvalidInput);
     let proof = session.close().await.expect("close and reclaim");
     assert!(matches!(
         proof.class(),
@@ -3372,7 +3379,8 @@ async fn multimodal_prompt_wires_acp_native_blocks_when_image_is_advertised() {
         .expect("open session");
     let image = harness.cwd.join("shot.png");
     fs::write(&image, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
-    let notes = harness.cwd.join("notes.txt");
+    let notes = harness.cwd.join("notes file 笔记.txt");
+    fs::write(&notes, "fixture notes").expect("write notes");
     let mut collector = Collector::default();
     let outcome = session
         .turn(
@@ -3408,9 +3416,15 @@ async fn multimodal_prompt_wires_acp_native_blocks_when_image_is_advertised() {
     assert_eq!(blocks[2]["data"], "iVBORw0KGgpmaXh0dXJl");
     assert_eq!(blocks[2]["mimeType"], "image/png");
     assert_eq!(blocks[3]["type"], "resource_link");
-    assert_eq!(blocks[3]["name"], "notes.txt");
+    assert_eq!(blocks[3]["name"], "notes file 笔记.txt");
     assert_eq!(blocks[3]["mimeType"], "text/plain");
-    assert_eq!(blocks[3]["uri"], format!("file://{}", notes.display()));
+    assert_eq!(
+        blocks[3]["uri"],
+        format!(
+            "file://{}/notes%20file%20%E7%AC%94%E8%AE%B0.txt",
+            harness.cwd.display()
+        )
+    );
     let refused = session
         .steer("redirect".to_owned())
         .await
@@ -3645,6 +3659,103 @@ async fn reasoning_effort_without_model_uses_thought_level_config_option() {
         .err()
         .expect("undeclared thought level config option must refuse");
     assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn idle_and_duplicate_cancel_return_invalid_input() {
+    let harness = Harness::new("echo 1 1").await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open idle cancel session"),
+    );
+    let idle = session
+        .cancel()
+        .await
+        .expect_err("idle cancel must be refused");
+    assert_eq!(idle.code, Refusal::InvalidInput);
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut Collector::default(),
+        )
+        .await
+        .expect("echo turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let between = session
+        .cancel()
+        .await
+        .expect_err("cancel between turns must be refused");
+    assert_eq!(between.code, Refusal::InvalidInput);
+    session.close().await.expect("close echo session");
+    drop(session);
+    drop(harness);
+
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(2))
+        .with_initialize(Duration::from_secs(2))
+        .with_session(Duration::from_secs(2))
+        .with_cancel_wait(Duration::from_millis(300));
+    let harness = Harness::new_with_timeouts("hang-ignore-cancel", timeouts).await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open ignore-cancel session"),
+    );
+    let sink = Collector::default();
+    let turn_task = tokio::spawn({
+        let session = session.clone();
+        let mut sink = sink.clone();
+        async move {
+            let sink_ref: &mut dyn FrameSink = &mut sink;
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "ignore cancel".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    for _ in 0..200 {
+        if !harness.read_prompts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.read_prompts().is_empty(), "prompt was dispatched");
+    let first = session
+        .cancel()
+        .await
+        .expect_err("ignored cancel must time out");
+    let second = session
+        .cancel()
+        .await
+        .expect_err("duplicate cancel during an active turn must be refused");
+    let proof = session.close().await.expect("close after duplicate cancel");
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn task ends after reclaim")
+        .expect("turn task join");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    assert!(joined.is_err(), "reclaimed turn returns a refusal");
+    assert_eq!(first.code, Refusal::Timeout);
+    assert_eq!(second.code, Refusal::InvalidInput);
 }
 
 #[tokio::test]
