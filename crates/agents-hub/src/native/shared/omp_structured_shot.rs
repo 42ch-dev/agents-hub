@@ -2229,16 +2229,6 @@ exec sleep 60
     }
 
     #[tokio::test]
-    async fn malformed_final_yield_does_not_reuse_an_earlier_payload() {
-        let script = protocol_script(
-            r#"cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
-        );
-        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
-        assert_protocol_failure(&result, &frames, "malformed final yield");
-    }
-
-    #[tokio::test]
     async fn explicit_outer_yield_status_controls_passthrough_and_refusal() {
         let cases = [
             (
@@ -2334,16 +2324,28 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
 
     #[tokio::test]
     async fn failed_or_malformed_final_yield_cannot_reuse_earlier_success() {
-        for final_yield in [
-            r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
-            r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+        for (final_yield, failed_message) in [
+            (
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false}"#,
+                None,
+            ),
+            (
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+                Some("omp headless yield tool failed"),
+            ),
+            (
+                r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+                Some("omp headless yield tool failed"),
+            ),
         ] {
             let transcript = format!("{YIELD_LINE}\n{final_yield}\n{AGENT_END_LINE}\n");
             let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
             assert_protocol_failure(&result, &frames, "failed final yield");
             let error = result.expect_err("failed final yield must refuse");
-            assert_eq!(error.message, "omp headless yield tool failed");
-            assert!(error.source.is_none() || error.diagnostic().is_some());
+            if let Some(message) = failed_message {
+                assert_eq!(error.message, message);
+                assert!(error.source.is_none() || error.diagnostic().is_some());
+            }
         }
     }
 
@@ -2852,24 +2854,20 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
-    async fn idle_close_reports_not_requested() {
+    async fn close_reports_abort_observation_for_idle_and_cancelled_sessions() {
         let root = tempfile::tempdir().expect("fixture root");
-        let session = test_session(root.path(), None);
-        let proof = session.close().await.expect("close idle session");
+        let idle = test_session(root.path(), None);
+        let proof = idle.close().await.expect("close idle session");
         assert_eq!(proof.abort, AbortObservation::NotRequested);
         assert_eq!(proof.pgid, None);
         assert_eq!(proof.cleanup, Cleanup::NotNeeded);
         assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
-        assert!(!session.cancel_requested.load(Ordering::Acquire));
-    }
+        assert!(!idle.cancel_requested.load(Ordering::Acquire));
 
-    #[tokio::test]
-    async fn close_after_cancel_reports_requested() {
-        let root = tempfile::tempdir().expect("fixture root");
-        let session = test_session(root.path(), None);
-        session.active.store(true, Ordering::Release);
-        session.cancel().await.expect("cancel session");
-        let proof = session.close().await.expect("close cancelled session");
+        let cancelled = test_session(root.path(), None);
+        cancelled.active.store(true, Ordering::Release);
+        cancelled.cancel().await.expect("cancel session");
+        let proof = cancelled.close().await.expect("close cancelled session");
         assert_eq!(proof.abort, AbortObservation::Requested);
     }
 
@@ -3019,27 +3017,10 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
-    async fn session_prompt_dispatched_tracks_written_prompt() {
-        let root = tempfile::tempdir().expect("fixture root");
-        let script = protocol_script(&format!(
-            "cat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n"
-        ));
-        write_executable(root.path(), &script);
-        let session = test_session(root.path(), None);
-        assert!(!session.prompt_dispatched());
-        let mut recorder = Recorder::default();
-        session
-            .turn(request(None), &mut recorder)
-            .await
-            .expect("structured shot turn");
-        assert!(session.prompt_dispatched());
-        session.close().await.expect("close");
-    }
-
-    #[tokio::test]
     async fn prompt_dispatched_is_false_before_write_and_true_after() {
         let root = tempfile::tempdir().expect("fixture root");
         let session = test_session(root.path(), None);
+        assert!(!session.prompt_dispatched());
         let mut recorder = Recorder::default();
         let preflight = session
             .turn(
@@ -3058,6 +3039,19 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             .expect_err("missing executable fails to spawn");
         assert_eq!(spawn.code, Refusal::SpawnFailed);
         assert!(!spawn.prompt_dispatched);
+        session.close().await.expect("close");
+
+        let script = protocol_script(&format!(
+            "cat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n"
+        ));
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        assert!(!session.prompt_dispatched());
+        session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect("structured shot turn");
+        assert!(session.prompt_dispatched());
         session.close().await.expect("close");
 
         let script = protocol_script("cat >/dev/null\nexit 2\n");

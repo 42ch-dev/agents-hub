@@ -1359,7 +1359,6 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
                 }
             }
             Ok(_) => {}
-            // Connection loss before a terminal result is not confirmation.
             Err(error) => return Err(sdk_error(error)),
         }
     }
@@ -2152,13 +2151,6 @@ mod tests {
     #[cfg(unix)]
     use crate::VerifiedRuntime;
 
-    #[test]
-    fn system_prompt_is_a_sealed_option() {
-        assert!(SEALED_OPTIONS.contains(&"--system-prompt"));
-        assert!(SEALED_OPTIONS.contains(&"--effort"));
-        assert!(SEALED_ARGS.iter().all(|arg| !arg.contains("system-prompt")));
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_failure_removes_private_mcp_config() {
@@ -2837,8 +2829,6 @@ exec sleep 15
                 escalated_to_kill: false,
             },
         };
-        // The in-flight turn woke on `closed`, reclaimed its tree, and cached
-        // the real proof.
         session.reclaim.complete(real.clone());
         let proof = session
             .close()

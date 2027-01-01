@@ -1421,7 +1421,6 @@ async fn write_line(
     if let Some(dispatched) = prompt {
         dispatched.store(true, Ordering::Release);
     }
-    // The line body is written; only newline and flush can still fail.
     let post_write = |error: Refused| error.with_prompt_dispatched(prompt.is_some());
     tokio::select! {
         biased;
