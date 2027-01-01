@@ -13,6 +13,8 @@ pub(crate) mod win32_job;
 
 pub(crate) use lifecycle::classify_reclaim;
 pub(crate) use lifecycle::ensure_reclaimed;
+#[allow(unused_imports)]
+pub(crate) use lifecycle::ReclaimCoordinator;
 pub(crate) use proof::aggregate_reclaim_proofs;
 pub use proof::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,

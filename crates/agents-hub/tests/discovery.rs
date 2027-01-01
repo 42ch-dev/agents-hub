@@ -528,6 +528,30 @@ async fn untrusted_and_non_executable_files_are_rejected() {
 }
 
 #[tokio::test]
+async fn login_shell_probe_rejects_option_like_manifest_commands() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest(&["-ke-option"]);
+    let report = Discovery::run_with_login_shell(
+        &manifest,
+        &fixture.env("/bin/zsh"),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert_eq!(report.answers.len(), 1, "{report:#?}");
+    assert!(
+        matches!(
+            &report.answers[0],
+            ShellAnswer::Failed(failure) if failure.detail.contains("invalid manifest command")
+        ),
+        "{report:#?}"
+    );
+    assert!(matches!(
+        answer(&report, "-ke-option"),
+        Discovered::ProbeFailed(_)
+    ));
+}
+
+#[tokio::test]
 async fn login_shell_probe_uses_only_the_configured_shell_or_sh_fallback() {
     let fixture = Fixture::new();
     let report = Discovery::run_with_login_shell(

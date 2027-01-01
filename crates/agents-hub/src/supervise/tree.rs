@@ -519,12 +519,11 @@ impl ProcessTree {
 
     /// Reclaims the whole process group and returns the separate proof facts.
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
-        let leader_reaped = self.leader_reaped;
         let leader_observation_failed = self.leader_observation_failed;
         let proof = reclaim::run(
             self.id,
             Some(&mut self.leader),
-            leader_reaped,
+            &mut self.leader_reaped,
             leader_observation_failed,
             request,
             &mut self.job,
@@ -578,7 +577,12 @@ impl TreeGuard {
     /// Reclaims the whole process group while the SDK owns the leader handle.
     #[cfg(any(feature = "claude", feature = "codex", test))]
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
-        let proof = reclaim::run(self.id, None, false, false, request, &mut self.job).await;
+        #[cfg(unix)]
+        let mut leader_reaped = unix_leader_reaped(self.id.pid);
+        #[cfg(not(unix))]
+        let mut leader_reaped = false;
+        let proof =
+            reclaim::run(self.id, None, &mut leader_reaped, false, request, &mut self.job).await;
         self.reclaimed = true;
         proof
     }
@@ -1003,14 +1007,7 @@ mod tests {
                 .expect("fixture child stalled")
                 .expect("fixture child wait");
             assert!(status.success(), "fixture child failed: {status}");
-            let proof = guard
-                .reclaim(ReclaimRequest {
-                    reason: ReclaimReason::Shutdown,
-                    abort: AbortObservation::NotRequested,
-                    budget: ReclaimBudget::default(),
-                })
-                .await;
-            assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+            drop(guard);
             (value_path, env_path)
         };
 
@@ -1172,6 +1169,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reclaim_run_marks_leader_reaped_after_successful_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawned = Supervisor::new()
+            .spawn_isolated(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &["-c".into(), ": > ready\nexit 0".into()],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .unwrap();
+        let (mut tree, _stdio) = spawned.into_parts();
+        for _ in 0..400 {
+            if dir.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dir.path().join("ready").exists());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match tree.leader() {
+                LeaderState::Exited(_) => break,
+                LeaderState::Alive => {}
+                other => panic!("unexpected leader state: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "leader did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !tree.leader_reaped,
+            "Unix observation must not reap the leader"
+        );
+        let proof = super::reclaim::run(
+            tree.id,
+            Some(&mut tree.leader),
+            &mut tree.leader_reaped,
+            tree.leader_observation_failed,
+            ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget {
+                    term_grace: Duration::from_millis(15),
+                    kill_grace: Duration::from_millis(100),
+                    poll: Duration::from_millis(2),
+                },
+            },
+            &mut tree.job,
+        )
+        .await;
+        assert!(
+            tree.leader_reaped,
+            "reclaim::run must update the shared leader-reaped state"
+        );
+        assert_eq!(proof.leader_exit, LeaderExit::Exited);
+        tree.reclaimed = true;
+    }
+
+    #[tokio::test]
     async fn observation_failure_does_not_skip_group_reclaim_ladder() {
         use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
@@ -1250,14 +1309,7 @@ mod tests {
             .expect("fixture child stalled")
             .expect("fixture child wait");
         assert!(status.success());
-        let proof = guard
-            .reclaim(ReclaimRequest {
-                reason: ReclaimReason::Shutdown,
-                abort: AbortObservation::NotRequested,
-                budget: ReclaimBudget::default(),
-            })
-            .await;
-        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+        drop(guard);
     }
 }
 

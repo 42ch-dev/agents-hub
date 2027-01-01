@@ -182,10 +182,9 @@ pub struct FileId {
 
 impl FileId {
     #[cfg(unix)]
-    fn observe(path: &Path) -> Option<Self> {
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = fs::metadata(path).ok()?;
         Some(Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -196,8 +195,7 @@ impl FileId {
     }
 
     #[cfg(not(unix))]
-    fn observe(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
         let modified = metadata.modified().ok()?;
         let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
         Some(Self {
@@ -207,6 +205,11 @@ impl FileId {
             mtime_secs: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
             mtime_nanos: duration.subsec_nanos(),
         })
+    }
+
+    #[cfg(test)]
+    fn observe(path: &Path) -> Option<Self> {
+        Self::from_metadata(&fs::metadata(path).ok()?)
     }
 }
 
@@ -291,15 +294,26 @@ pub struct VerifiedRuntime {
     pub catalog: Option<VerifiedCatalogBinding>,
 }
 
-fn trusted_canonical_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), TrustFailureReason> {
-    let metadata = fs::metadata(path).map_err(|_| TrustFailureReason::Unreadable)?;
-    validate_mode(path, &metadata, uid)?;
+struct TrustedFile {
+    canonical: PathBuf,
+    identity: FileId,
+    #[cfg(not(windows))]
+    file: fs::File,
+}
+
+fn trusted_canonical_file(path: &Path, uid: u32) -> Result<TrustedFile, TrustFailureReason> {
     let canonical = fs::canonicalize(path).map_err(|_| TrustFailureReason::Unreadable)?;
-    if !canonical.is_file() {
-        return Err(TrustFailureReason::NotRegularFile);
-    }
-    let identity = FileId::observe(&canonical).ok_or(TrustFailureReason::IdentityUnobservable)?;
-    Ok((canonical, identity))
+    let file = fs::File::open(&canonical).map_err(|_| TrustFailureReason::Unreadable)?;
+    let metadata = file.metadata().map_err(|_| TrustFailureReason::Unreadable)?;
+    validate_mode(&file, &metadata, uid)?;
+    let identity =
+        FileId::from_metadata(&metadata).ok_or(TrustFailureReason::IdentityUnobservable)?;
+    Ok(TrustedFile {
+        canonical,
+        identity,
+        #[cfg(not(windows))]
+        file,
+    })
 }
 
 fn untrusted_refusal(reason: TrustFailureReason) -> Refused {
@@ -320,17 +334,26 @@ pub(crate) fn trusted_file_chain(
     #[cfg(windows)]
     {
         // Windows verifies one canonical file and does not follow shebang lines.
-        trusted_canonical_file(path, uid)
+        let trusted = trusted_canonical_file(path, uid)?;
+        Ok((trusted.canonical, trusted.identity))
     }
     #[cfg(not(windows))]
     {
         let mut current = path.to_path_buf();
         let mut root: Option<(PathBuf, FileId)> = None;
         for depth in 0..4 {
-            let (canonical, identity) = trusted_canonical_file(&current, uid)?;
-            let entry = root.get_or_insert_with(|| (canonical.clone(), identity));
-            let Some(interpreter) = shebang_interpreter(&canonical)? else {
-                return Ok(entry.clone());
+            let mut trusted = trusted_canonical_file(&current, uid)?;
+            let canonical = trusted.canonical;
+            let entry = match &root {
+                Some(entry) => entry.clone(),
+                None => {
+                    let entry = (canonical.clone(), trusted.identity);
+                    root = Some(entry.clone());
+                    entry
+                }
+            };
+            let Some(interpreter) = shebang_interpreter(&mut trusted.file)? else {
+                return Ok(entry);
             };
             if depth == 3 {
                 return Err(TrustFailureReason::ShebangChainTooDeep);
@@ -343,7 +366,7 @@ pub(crate) fn trusted_file_chain(
 
 #[cfg(unix)]
 fn validate_mode(
-    _path: &Path,
+    _file: &fs::File,
     metadata: &fs::Metadata,
     uid: u32,
 ) -> Result<(), TrustFailureReason> {
@@ -362,14 +385,16 @@ fn validate_mode(
 
 #[cfg(windows)]
 fn validate_mode(
-    path: &Path,
+    file: &fs::File,
     metadata: &fs::Metadata,
     _uid: u32,
 ) -> Result<(), TrustFailureReason> {
+    use std::os::windows::io::AsRawHandle as _;
+
     if !metadata.is_file() {
         return Err(TrustFailureReason::NotRegularFile);
     }
-    windows_acl::validate_dacl(path).map_err(|detail| match detail.as_str() {
+    windows_acl::validate_dacl(file.as_raw_handle()).map_err(|detail| match detail.as_str() {
         "untrusted writable dacl" => TrustFailureReason::UntrustedDacl,
         "untrusted file owner" => TrustFailureReason::UntrustedOwner,
         _ => TrustFailureReason::DaclUnreadable,
@@ -378,7 +403,7 @@ fn validate_mode(
 
 #[cfg(not(any(unix, windows)))]
 fn validate_mode(
-    _path: &Path,
+    _file: &fs::File,
     metadata: &fs::Metadata,
     _uid: u32,
 ) -> Result<(), TrustFailureReason> {
@@ -412,10 +437,9 @@ pub(crate) fn current_uid() -> u32 {
 const SHEBANG_LINE_LIMIT: usize = 4096;
 
 #[cfg(not(windows))]
-fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, TrustFailureReason> {
+fn shebang_interpreter(file: &mut fs::File) -> Result<Option<PathBuf>, TrustFailureReason> {
     use std::io::Read as _;
 
-    let mut file = fs::File::open(path).map_err(|_| TrustFailureReason::Unreadable)?;
     let mut prefix = [0_u8; 2];
     let mut filled = 0;
     while filled < prefix.len() {
@@ -468,13 +492,12 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, TrustFailureReaso
 mod windows_acl {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt as _;
-    use std::path::Path;
     use std::ptr;
+    use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -640,6 +663,27 @@ mod windows_acl {
         OwnedSid::copy_from(sid.0)
     }
 
+    struct TrustedSids {
+        current: OwnedSid,
+        system: OwnedSid,
+        admins: OwnedSid,
+        trusted_installer: OwnedSid,
+    }
+
+    fn process_sids() -> Result<&'static TrustedSids, String> {
+        static SIDS: OnceLock<Result<TrustedSids, String>> = OnceLock::new();
+        SIDS.get_or_init(|| {
+            Ok(TrustedSids {
+                current: current_user_sid()?,
+                system: well_known_sid(WinLocalSystemSid)?,
+                admins: well_known_sid(WinBuiltinAdministratorsSid)?,
+                trusted_installer: service_sid(TRUSTED_INSTALLER_SID)?,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
     fn ace_sid_and_mask(ace: *const c_void) -> Result<Option<(PSID, u32)>, String> {
         // SAFETY: GetAce returned a pointer to a complete ACE inside the ACL.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
@@ -690,19 +734,14 @@ mod windows_acl {
         Ok(Some((sid, mask)))
     }
 
-    pub(super) fn validate_dacl(path: &Path) -> Result<(), String> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+    pub(super) fn validate_dacl(handle: HANDLE) -> Result<(), String> {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: wide is NUL-terminated and every out pointer is valid.
+        // SAFETY: handle is an open file handle and every out pointer is valid.
         let result = unsafe {
-            GetNamedSecurityInfoW(
-                wide.as_ptr(),
+            GetSecurityInfo(
+                handle,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner,
@@ -737,11 +776,13 @@ mod windows_acl {
             return Err("missing file owner".to_owned());
         }
         let owner = OwnedSid::copy_from(owner)?;
-        let current = current_user_sid()?;
-        let system = well_known_sid(WinLocalSystemSid)?;
-        let admins = well_known_sid(WinBuiltinAdministratorsSid)?;
-        let trusted_installer = service_sid(TRUSTED_INSTALLER_SID)?;
-        let trusted_owners = [&current, &system, &admins, &trusted_installer];
+        let sids = process_sids()?;
+        let trusted_owners = [
+            &sids.current,
+            &sids.system,
+            &sids.admins,
+            &sids.trusted_installer,
+        ];
         // SAFETY: every SID is a valid owned copy alive for this comparison.
         if !trusted_owners
             .iter()
@@ -762,7 +803,13 @@ mod windows_acl {
         {
             return Err("cannot read file dacl".to_owned());
         }
-        let trusted_sids = [&owner, &current, &system, &admins, &trusted_installer];
+        let trusted_sids = [
+            &owner,
+            &sids.current,
+            &sids.system,
+            &sids.admins,
+            &sids.trusted_installer,
+        ];
         for index in 0..info.AceCount {
             let mut ace: *mut c_void = ptr::null_mut();
             // SAFETY: index is below AceCount and ace receives an ACL entry pointer.
@@ -1152,21 +1199,24 @@ mod tests {
         use super::shebang_interpreter;
 
         let directory = tempfile::tempdir().expect("create fixture directory");
-        let script = |body: &[u8]| {
+        let open = |body: &[u8]| {
             let path = directory.path().join(format!("script-{}", body.len()));
             fs::write(&path, body).expect("write script");
-            path
+            fs::File::open(&path).expect("open script")
         };
+        let mut file = open(b"#!/bin/sh\nexit 0\n");
         assert_eq!(
-            shebang_interpreter(&script(b"#!/bin/sh\nexit 0\n")).expect("plain shebang"),
+            shebang_interpreter(&mut file).expect("plain shebang"),
             Some(std::path::PathBuf::from("/bin/sh"))
         );
+        let mut file = open(b"#!\t/usr/bin/env python\r\n");
         assert_eq!(
-            shebang_interpreter(&script(b"#!\t/usr/bin/env python\r\n")).expect("tab separator"),
+            shebang_interpreter(&mut file).expect("tab separator"),
             Some(std::path::PathBuf::from("/usr/bin/env"))
         );
+        let mut file = open(b"#!/usr/bin/env\r\n");
         assert_eq!(
-            shebang_interpreter(&script(b"#!/usr/bin/env\r\n")).expect("crlf shebang"),
+            shebang_interpreter(&mut file).expect("crlf shebang"),
             Some(std::path::PathBuf::from("/usr/bin/env"))
         );
         for (label, body) in [
@@ -1180,24 +1230,29 @@ mod tests {
             if label == "overlong first line" {
                 let mut long = b"#!".to_vec();
                 long.extend(std::iter::repeat_n(b'a', 4097));
-                assert!(shebang_interpreter(&script(&long)).is_err(), "{label}");
+                let mut file = open(&long);
+                assert!(shebang_interpreter(&mut file).is_err(), "{label}");
                 continue;
             }
+            let mut file = open(body);
             assert!(
-                shebang_interpreter(&script(body)).is_err(),
+                shebang_interpreter(&mut file).is_err(),
                 "{label} must be rejected"
             );
         }
+        let mut file = open(b"#!/bin/sh\n\xff\xfe body\n");
         assert!(
-            shebang_interpreter(&script(b"#!/bin/sh\n\xff\xfe body\n")).is_ok(),
+            shebang_interpreter(&mut file).is_ok(),
             "non-UTF8 body after the first line is ignored"
         );
+        let mut directory_file = fs::File::open(directory.path()).expect("open fixture directory");
         assert!(
-            shebang_interpreter(directory.path()).is_err(),
+            shebang_interpreter(&mut directory_file).is_err(),
             "read error must propagate"
         );
+        let mut file = open(b"ex");
         assert_eq!(
-            shebang_interpreter(&script(b"ex"))
+            shebang_interpreter(&mut file)
                 .expect("short file without shebang")
                 .map(|path| path.to_string_lossy().into_owned()),
             None

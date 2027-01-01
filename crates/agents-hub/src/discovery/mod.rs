@@ -316,15 +316,24 @@ impl Discovery {
         registry: &RuntimeRegistry,
         extra_dirs: &[PathBuf],
     ) -> DiscoveryReport {
-        let path = match merged_path(env, extra_dirs) {
-            Ok(path) => path,
-            Err(failure) => return failed_report(manifest, failure),
-        };
         let commands: Vec<String> = manifest
             .probe_commands()
             .into_iter()
             .map(|(_, command)| command)
             .collect();
+        if let Some(command) = commands.iter().find(|command| !valid_command(command)) {
+            return failed_report(
+                manifest,
+                ProbeFailure {
+                    shell: ProbeShell::Sh,
+                    detail: format!("invalid manifest command {command:?}"),
+                },
+            );
+        }
+        let path = match merged_path(env, extra_dirs) {
+            Ok(path) => path,
+            Err(failure) => return failed_report(manifest, failure),
+        };
         let mut probe_env = env.clone();
         let mut shell_path = path.to_string_lossy().into_owned();
         if !shell_path.is_empty() {
@@ -460,7 +469,7 @@ fn scan_path(
 }
 
 fn valid_command(command: &str) -> bool {
-    if command.is_empty() || command.contains('\0') {
+    if command.is_empty() || command.contains('\0') || command.starts_with('-') {
         return false;
     }
     if Path::new(command).is_absolute() {
@@ -635,6 +644,16 @@ mod tests {
             verdict.trust_failure_reason(),
             Some(TrustFailureReason::IdentityChanged)
         );
+    }
+
+    #[test]
+    fn valid_command_rejects_option_like_empty_and_path_traversal_commands() {
+        for command in ["-rf", "--version", "", "bad\0command", "../escape", "dir/tool"] {
+            assert!(!valid_command(command), "{command:?}");
+        }
+        for command in ["codex", "/usr/bin/codex", "ke-tool.v2"] {
+            assert!(valid_command(command), "{command:?}");
+        }
     }
 
     #[test]

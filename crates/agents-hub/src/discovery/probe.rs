@@ -549,7 +549,7 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
     let mut script = String::new();
     push_line(
         &mut script,
-        &format!("printf '%s\\n' {}", quote(&frame.begin)),
+        &format!("printf '%s\\n' {}", quote_for(shell, &frame.begin)),
     );
     if shell == ProbeShell::Fish {
         push_line(
@@ -558,7 +558,7 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
                 "for c in {}",
                 commands
                     .iter()
-                    .map(|command| quote(command))
+                    .map(|command| quote_fish(command))
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
@@ -576,16 +576,28 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
             push_line(
                 &mut script,
                 &format!(
-                    "p=$(command -v {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
+                    "p=$(command -v -- {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
                 ),
             );
         }
     }
     push_line(
         &mut script,
-        &format!("printf '%s\\n' {}", quote(&frame.end)),
+        &format!("printf '%s\\n' {}", quote_for(shell, &frame.end)),
     );
     script
+}
+
+fn quote_for(shell: ProbeShell, value: &str) -> String {
+    if shell == ProbeShell::Fish {
+        quote_fish(value)
+    } else {
+        quote(value)
+    }
+}
+
+fn quote_fish(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 fn push_line(script: &mut String, line: &str) {
@@ -1115,14 +1127,37 @@ mod tests {
     fn non_fish_script_invokes_command_v_once_per_command() {
         let script = script_for(ProbeShell::Bash, &commands(), &frame());
         assert_eq!(
-            script.matches("command -v 'ke-shell'").count(),
+            script.matches("command -v -- 'ke-shell'").count(),
             1,
+            "{script}"
+        );
+        assert!(
+            script.contains("command -v -- 'ke-shell' 2>/dev/null"),
             "{script}"
         );
         assert!(
             script.contains("unalias -- 'ke-shell' 2>/dev/null"),
             "{script}"
         );
+    }
+
+    #[test]
+    fn fish_script_uses_fish_single_quote_escaping_for_quotes_and_backslashes() {
+        let command = "ke'fish\\cmd";
+        let script = script_for(ProbeShell::Fish, &[command.to_owned()], &frame());
+        assert!(
+            script.contains(r"'ke\'fish\\cmd'"),
+            "Fish single quotes must escape quotes and backslashes: {script}"
+        );
+        assert!(
+            !script.contains(r"'\''"),
+            "Fish script must not use POSIX quote escaping: {script}"
+        );
+    }
+
+    #[test]
+    fn posix_quote_keeps_posix_single_quote_escaping() {
+        assert_eq!(quote("ke'fish\\cmd"), r"'ke'\''fish\cmd'");
     }
 
     #[cfg(unix)]

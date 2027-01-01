@@ -6,8 +6,8 @@ use std::path::Path;
 
 use agents_hub::manifest::{CatalogParser, CliRecipe};
 use agents_hub::{
-    CatalogBinding, CatalogSource, ClientInfo, FailureStage, ProfileBinding, Refusal, Refused,
-    RuntimeRegistry, SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
+    CatalogBinding, CatalogSource, ClientInfo, FailureStage, FileId, ProfileBinding, Refusal,
+    Refused, RuntimeRegistry, SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
 };
 
 fn set_mode(path: &Path, mode: u32) {
@@ -130,6 +130,39 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
         .revalidate(&handle)
         .expect_err("tampered executable fails revalidation");
     assert_eq!(error.code, Refusal::UntrustedFile);
+}
+
+#[test]
+fn verify_validates_the_canonical_symlink_target_and_matches_the_opened_file_identity() {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let target = directory.path().join("target");
+    write(&target, "#!/bin/sh\nexit 0\n", 0o755);
+    let link = directory.path().join("link");
+    symlink(&target, &link).expect("runtime symlink");
+
+    let verified = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &link)
+        .expect("symlink target verifies");
+    let canonical = fs::canonicalize(&target).expect("canonical target");
+    assert_eq!(verified.canonical, canonical);
+    let metadata = fs::metadata(&canonical).expect("canonical metadata");
+    let expected = FileId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime_secs: metadata.mtime(),
+        mtime_nanos: u32::try_from(metadata.mtime_nsec()).expect("mtime nanoseconds"),
+    };
+    assert_eq!(verified.file_id, expected);
+
+    let world = directory.path().join("world");
+    write(&world, "#!/bin/sh\nexit 0\n", 0o777);
+    let world_link = directory.path().join("world-link");
+    symlink(&world, &world_link).expect("world-writable symlink");
+    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &world_link)
+        .expect_err("world-writable symlink target is untrusted");
+    assert_eq!(trust_reason(&error), Some(TrustFailureReason::WorldWritable));
 }
 
 #[test]

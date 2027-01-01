@@ -403,19 +403,20 @@ mod unix {
     pub(crate) async fn run(
         id: crate::supervise::TreeId,
         mut leader: Option<&mut tokio::process::Child>,
-        leader_reaped: bool,
+        leader_reaped: &mut bool,
         leader_observation_failed: bool,
         request: ReclaimRequest,
         _job: &mut super::TreeJob,
     ) -> ReclaimProof {
         let poll = request.budget.poll.max(Duration::from_millis(1));
         let leader_was_owned = leader.is_some();
+        let leader_reaped_before = *leader_reaped;
         let mut signal_error: Option<SignalError> = None;
         let mut escalated = false;
         let mut group_clear = false;
         let mut tracked = ObservedSurvivors::default();
 
-        if !leader_reaped {
+        if !leader_reaped_before {
             // An observation failure leaves the leader owned and unreaped; do not
             // use a failed observation as evidence that the group is already clear.
             let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
@@ -428,6 +429,7 @@ mod unix {
                 let leader_exit = match leader.as_deref_mut() {
                     Some(child) => {
                         if reap_leader(child, request.budget.kill_grace, poll).await {
+                            *leader_reaped = true;
                             LeaderExit::Exited
                         } else {
                             reap_failed = true;
@@ -487,12 +489,13 @@ mod unix {
             }
         }
 
-        let leader_exit = if leader_reaped {
+        let leader_exit = if leader_reaped_before {
             LeaderExit::NotObserved
         } else if group_clear {
             match leader {
                 Some(child) => {
                     if reap_leader(child, request.budget.kill_grace, poll).await {
+                        *leader_reaped = true;
                         LeaderExit::Exited
                     } else {
                         LeaderExit::NotObserved
@@ -504,7 +507,7 @@ mod unix {
             LeaderExit::NotObserved
         };
 
-        let leader_exited_evidence = leader_reaped
+        let leader_exited_evidence = leader_reaped_before
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
         let final_state =
@@ -527,7 +530,7 @@ mod unix {
             _ => None,
         };
 
-        if leader_reaped && !matches!(tree_exit, TreeExit::Alive { .. }) {
+        if leader_reaped_before && !matches!(tree_exit, TreeExit::Alive { .. }) {
             tree_exit = TreeExit::Unverified;
         }
 
@@ -535,7 +538,7 @@ mod unix {
             unresolved_signal_error(signal_error, &final_state, leader_exited_evidence);
         let cleanup = if let Some(detail) = tree_detail {
             Cleanup::Failed { detail }
-        } else if leader_reaped {
+        } else if leader_reaped_before {
             Cleanup::Failed {
                 detail: format!(
                     "leader process {} was already reaped; process-group signaling skipped",
@@ -1313,7 +1316,7 @@ pub(crate) use unix::run;
 pub(crate) async fn run(
     id: crate::supervise::TreeId,
     leader: Option<&mut tokio::process::Child>,
-    leader_reaped: bool,
+    leader_reaped: &mut bool,
     _leader_observation_failed: bool,
     request: ReclaimRequest,
     job: &mut TreeJob,
@@ -1325,7 +1328,7 @@ pub(crate) async fn run(
         .terminate_and_observe(id, request.budget.kill_grace, poll)
         .await;
 
-    let leader_exit = if leader_reaped {
+    let leader_exit = if *leader_reaped {
         LeaderExit::Gone
     } else if let Some(child) = leader {
         let start = Instant::now();
@@ -1333,6 +1336,7 @@ pub(crate) async fn run(
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => {
+                    *leader_reaped = true;
                     observed = LeaderExit::Exited;
                     break;
                 }
@@ -1472,7 +1476,7 @@ fn taskkill_path() -> std::ffi::OsString {
 pub(crate) async fn run(
     id: crate::supervise::TreeId,
     leader: Option<&mut tokio::process::Child>,
-    leader_reaped: bool,
+    leader_reaped: &mut bool,
     leader_observation_failed: bool,
     request: ReclaimRequest,
     _job: &mut TreeJob,

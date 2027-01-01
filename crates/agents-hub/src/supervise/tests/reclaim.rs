@@ -425,7 +425,58 @@ async fn alive_survivor_after_leader_exit_still_signals_the_group() {
 }
 
 #[tokio::test]
-async fn already_exited_group_reclaims_cleanly_without_owned_handle() {
+async fn tree_guard_reclaim_after_leader_reaped_skips_group_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(
+        &dir,
+        "guard-reclaim-reaped.sh",
+        LEADER_EXITS_CHILD_IGNORES_TERM,
+    );
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+
+    let status = child.wait().await.expect("reap SDK-owned leader");
+    assert!(status.success(), "leader failed: {status}");
+    let before = live_group_members(id.pgid);
+    assert_eq!(
+        before.len(),
+        1,
+        "descendant missing before reclaim: {before:?}"
+    );
+
+    let proof = guard
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
+        .await;
+
+    let after = live_group_members(id.pgid);
+    for survivor in &after {
+        if let Some(pid) = survivor
+            .split_whitespace()
+            .nth(2)
+            .and_then(|field| field.parse::<u32>().ok())
+        {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid as i32).expect("valid survivor pid"),
+                rustix::process::Signal::KILL,
+            );
+        }
+    }
+    assert_eq!(
+        after.len(),
+        1,
+        "reaped leader must suppress the group signal during reclaim: {after:?}"
+    );
+    assert_eq!(proof.class(), ReclaimClass::DescendantsAlive);
+    assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+}
+
+#[tokio::test]
+async fn already_exited_group_guard_skips_signaling_and_is_unverified() {
     let dir = tempfile::tempdir().unwrap();
     let script = stage(&dir, "exit.sh", "#!/bin/sh\n: > ready\nexit 0\n");
     let spawned = spawn_script(&dir, &script).await;
@@ -450,16 +501,9 @@ async fn already_exited_group_reclaims_cleanly_without_owned_handle() {
     );
     assert_eq!(proof.pgid, Some(id.pgid));
     assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
-    assert!(matches!(
-        proof.tree_exit,
-        TreeExit::Gone | TreeExit::ZombiesOnly
-    ));
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: false
-        }
-    );
+    assert_eq!(proof.tree_exit, TreeExit::Unverified);
+    assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+    assert_eq!(proof.class(), ReclaimClass::Unverified);
 }
 
 #[cfg(target_os = "macos")]
