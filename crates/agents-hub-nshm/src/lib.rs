@@ -329,7 +329,15 @@ impl AgentsHub {
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
             let manifest = discover_hub.manifest()?;
-            let report = discover_hub.discover_with_options(options).await?;
+            let env = agents_hub::ProbeEnv::current();
+            let registry = discover_hub.registry();
+            let report = match (options.login_shell, options.extra_dirs.is_empty()) {
+                (false, true) => agents_hub::Discovery::run(&manifest, &env, registry).await,
+                (true, true) => {
+                    agents_hub::Discovery::run_with_login_shell(&manifest, &env, registry).await
+                }
+                _ => discover_hub.discover_with_options(options).await?,
+            };
             Ok::<_, Refused>((manifest, report))
         })
         .await
@@ -519,6 +527,26 @@ impl AgentsHub {
         let options: agents_hub::DiscoveryOptions =
             options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
         let requested = entry.trim().to_owned();
+        if let Some(extra) = extra_runtimes
+            .iter()
+            .find(|extra| extra_runtime_matches(extra, &requested))
+        {
+            let manifest = hub.manifest().map_err(refusal_to_js_error)?;
+            let builtin = manifest
+                .entries
+                .iter()
+                .any(|candidate| candidate.id.trim().eq_ignore_ascii_case(&requested))
+                || manifest.normalize(&requested).is_some();
+            if !builtin {
+                if hub.registry().revalidate(&extra.handle).is_err() {
+                    return Ok(None);
+                }
+                return Ok(Some(RuntimeView {
+                    handle: extra.handle.as_str().to_owned(),
+                    entry: extra.entry.id.clone(),
+                }));
+            }
+        }
         let lookup_hub = hub.clone();
         let lookup_entry = requested.clone();
         let handle = nsh_core::element::background(async move {
@@ -541,29 +569,7 @@ impl AgentsHub {
                 entry,
             }));
         }
-        let extra = extra_runtimes.into_iter().find(|extra| {
-            extra.entry.id.trim().eq_ignore_ascii_case(&requested)
-                || extra
-                    .entry
-                    .command
-                    .as_deref()
-                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(&requested))
-                || extra
-                    .entry
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.trim().eq_ignore_ascii_case(&requested))
-        });
-        let Some(extra) = extra else {
-            return Ok(None);
-        };
-        if hub.registry().revalidate(&extra.handle).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(RuntimeView {
-            handle: extra.handle.as_str().to_owned(),
-            entry: extra.entry.id.clone(),
-        }))
+        Ok(None)
     }
 
     /// Registers a custom ACP agent and returns its opaque runtime view.
@@ -1662,8 +1668,8 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         }));
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let mut threads = Vec::new();
@@ -1698,8 +1704,8 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         for _ in 0..128 {
             sink.push(TurnFrame::Text {
@@ -1728,8 +1734,8 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         let chunk = "x".repeat(1024 * 1024);
         let mut error = None;

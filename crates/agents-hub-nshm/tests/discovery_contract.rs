@@ -1045,6 +1045,52 @@ async fn find_runtime_resolves_verified_extra_runtime_and_rejects_invalidated_fi
 
 #[cfg(unix)]
 #[tokio::test]
+async fn find_runtime_prefers_builtin_manifest_entry_over_matching_extra_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("claude");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture script");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        ModelDriver.transport(),
+    )];
+    let entry = Entry::new(
+        "claude".to_owned(),
+        Some("Fixture Extra Claude".to_owned()),
+        Some("claude".to_owned()),
+        vec!["claude".to_owned()],
+        bindings.clone(),
+        None,
+    );
+    let runtime = VerifiedRuntime::verify("claude".to_owned(), bindings, None, &script)
+        .expect("verify fixture runtime");
+    let extra_handle = runtime.handle.as_str().to_owned();
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(ModelDriver) as Arc<dyn Driver>],
+        dir.path(),
+        vec![ExtraRuntime::new(entry, runtime)],
+    );
+    let instance = Instance::new(hub);
+    for query in ["claude", "claude-code"] {
+        let found = AgentsHub::find_runtime(instance.clone(), query.to_owned(), None)
+            .await
+            .expect("find builtin runtime");
+        if let Some(found) = found {
+            assert_ne!(
+                found.handle, extra_handle,
+                "extra runtime shadowed builtin {query}"
+            );
+        }
+    }
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency() {
     use agents_hub_dev::DevAgentsHub;
     use std::os::unix::fs::PermissionsExt;
@@ -1499,13 +1545,9 @@ async fn doctor_includes_extra_runtimes_and_filters_by_id_alias_or_command() {
     .with_homepage(Some("https://example.test/doctor".to_owned()))
     .with_login_hint(Some("Run fixture login".to_owned()))
     .with_install_hint(Some("Install fixture".to_owned()));
-    let runtime = VerifiedRuntime::verify(
-        "fixture-doctor-extra".to_owned(),
-        bindings,
-        None,
-        &script,
-    )
-    .expect("verify fixture runtime");
+    let runtime =
+        VerifiedRuntime::verify("fixture-doctor-extra".to_owned(), bindings, None, &script)
+            .expect("verify fixture runtime");
     let expected_handle = runtime.handle.as_str().to_owned();
     let hub = AgentsHub::with_extra_runtimes(
         vec![Arc::new(ModelDriver) as Arc<dyn Driver>],

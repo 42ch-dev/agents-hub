@@ -260,8 +260,8 @@ pub(crate) async fn stream_turn(
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         let turn = async move { session.turn(request, &mut sink).await };
         tokio::pin!(turn);
@@ -323,6 +323,17 @@ async fn pump_frames<T>(
     let mut deadline =
         turn_timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let mut paused_at: Option<tokio::time::Instant> = None;
+    let signal_wait = signal.clone().unwrap_or_default().wait();
+    tokio::pin!(signal_wait);
+    let abort_wait = async {
+        signal_wait.await;
+        while !turn_started.load(Ordering::SeqCst) {
+            turn_started_notify.notified().await;
+        }
+    };
+    tokio::pin!(abort_wait);
+    let sleep = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now));
+    tokio::pin!(sleep);
     let result = loop {
         if turn_started.load(Ordering::SeqCst)
             && !observed_clear.load(Ordering::SeqCst)
@@ -342,15 +353,7 @@ async fn pump_frames<T>(
                 }
                 break result;
             }
-            _ = async {
-                match signal.as_ref() {
-                    Some(signal) => signal.wait().await,
-                    None => std::future::pending::<()>().await,
-                }
-                while !turn_started.load(Ordering::SeqCst) {
-                    turn_started_notify.notified().await;
-                }
-            }, if signal.is_some() => {
+            _ = &mut abort_wait, if signal.is_some() => {
                 let cancel_error =
                     match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
                         Ok(Err(error)) => Some(error),
@@ -458,11 +461,10 @@ async fn pump_frames<T>(
                     && let (Some(deadline), Some(paused)) = (deadline.as_mut(), paused_at.take())
                 {
                     *deadline += paused.elapsed();
+                    sleep.as_mut().reset(*deadline);
                 }
             }
-            _ = tokio::time::sleep_until(
-                deadline.unwrap_or_else(tokio::time::Instant::now)
-            ), if deadline.is_some() && pending.is_empty() => {
+            _ = &mut sleep, if deadline.is_some() && pending.is_empty() => {
                 match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
                     Ok(Err(error)) if error.code != Refusal::Timeout => {
                         let dispatched = error.prompt_dispatched || session.prompt_dispatched();
@@ -955,25 +957,22 @@ pub(crate) struct FrameBudget {
 
 pub(crate) struct JsFrameSink {
     pub(crate) sender: mpsc::UnboundedSender<FrameView>,
-    pub(crate) mapper: Mutex<EventMapper>,
-    pub(crate) budget: Mutex<FrameBudget>,
+    pub(crate) mapper: EventMapper,
+    pub(crate) budget: FrameBudget,
 }
 
 impl FrameSink for JsFrameSink {
     fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        let mut mapper = self.mapper.lock().expect("event mapper poisoned");
-        let frame = mapper.map(frame);
+        let frame = self.mapper.map(frame);
         let bytes = frame.budget_bytes();
-        let mut budget = self.budget.lock().expect("frame budget poisoned");
-        let total_bytes = budget.bytes.saturating_add(bytes);
+        let total_bytes = self.budget.bytes.saturating_add(bytes);
         if total_bytes > MAX_BYTES_PER_TURN {
             return Err(Refused::new(
                 Refusal::ProtocolError,
                 format!("turn frame budget of {MAX_BYTES_PER_TURN} bytes exceeded"),
             ));
         }
-        budget.bytes = total_bytes;
-        drop(budget);
+        self.budget.bytes = total_bytes;
         self.sender
             .send(frame)
             .map_err(|_| Refusal::Cancelled.into())
@@ -1099,8 +1098,8 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         sink.push(TurnFrame::Usage {
             usage: agents_hub::Usage::new(7, 9).into(),
@@ -1112,10 +1111,7 @@ mod tests {
             FrameView::Usage { seq: 1, usage }
                 if usage.input_tokens == 7 && usage.output_tokens == 9
         ));
-        assert_eq!(
-            sink.budget.lock().expect("budget").bytes,
-            USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES
-        );
+        assert_eq!(sink.budget.bytes, USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES);
     }
 
     #[test]
@@ -1123,8 +1119,8 @@ mod tests {
         let (sender, _receiver) = mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
+            mapper: EventMapper::default(),
+            budget: FrameBudget::default(),
         };
         let limit = MAX_BYTES_PER_TURN / FRAME_OVERHEAD_BYTES;
         for _ in 0..limit {
