@@ -1488,6 +1488,10 @@ impl Drop for ProducerGuard {
     }
 }
 
+fn turn_stream_closed_refusal() -> Refused {
+    Refused::new(Refusal::Cancelled, "turn stream closed")
+}
+
 async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
     let mut guard = ProducerGuard {
         queue: Arc::clone(&queue),
@@ -1495,9 +1499,9 @@ async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
     };
     let outcome = run_producer(future, queue).await;
     guard.done = true;
-    if let Some(result) = outcome {
-        guard.queue.set_outcome(result);
-    }
+    guard
+        .queue
+        .set_outcome(outcome.unwrap_or_else(|| Err(turn_stream_closed_refusal())));
 }
 
 fn spawn_producer(
@@ -1831,6 +1835,9 @@ impl TurnStream {
                     Err(error) => Err(error),
                 };
             }
+            if self.queue.is_stopped() {
+                return Err(turn_stream_closed_refusal());
+            }
             self.queue.wake.notified().await;
         }
     }
@@ -1845,6 +1852,7 @@ impl TurnStream {
         while let Ok(Some(_)) = self.next_frame().await {}
         match self.queue.outcome() {
             Some(outcome) => outcome,
+            None if self.queue.is_stopped() => Err(turn_stream_closed_refusal()),
             None => Err(Refused::from(Refusal::Internal).with_stage(FailureStage::Stream)),
         }
     }
@@ -4464,6 +4472,24 @@ mod tests {
             .expect_err("oversized image must refuse");
         assert_eq!(refused.code, Refusal::InvalidInput);
         assert_eq!(refused.message, "image path exceeds the 32 MiB size limit");
+    }
+
+    #[test]
+    fn load_image_block_accepts_file_at_size_ceiling() {
+        let exact = tempfile::NamedTempFile::new().expect("exact image");
+        std::fs::write(exact.path(), b"\x89PNG\r\n\x1a\n").expect("write png magic");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(exact.path())
+            .expect("open exact image");
+        handle
+            .set_len(MAX_IMAGE_BYTES)
+            .expect("extend sparse image to ceiling");
+        drop(handle);
+        let (media_type, data) = load_image_block(exact.path().to_str().expect("utf8 path"))
+            .expect("file at the size ceiling must load");
+        assert_eq!(media_type, "image/png");
+        assert!(data.starts_with("iVBORw0KGgo"));
     }
 
     #[cfg(unix)]

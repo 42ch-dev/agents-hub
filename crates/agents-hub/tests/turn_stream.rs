@@ -1239,6 +1239,42 @@ async fn turn_stream_clones_refusal_source_chain() {
 }
 
 #[tokio::test]
+async fn turn_stream_next_frame_after_close_does_not_hang() {
+    let session = MockSession::waiting();
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, 1).await;
+    tokio::time::timeout(Duration::from_secs(1), stream.session_arc().close())
+        .await
+        .expect("close must settle")
+        .expect("close result");
+    let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+        .await
+        .expect("buffered frame after close must settle")
+        .expect("frame result");
+    assert_eq!(
+        frame,
+        Some(TurnFrame::Text {
+            delta: "ready".to_owned()
+        })
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+        .await
+        .expect("next_frame after close must settle")
+        .expect_err("closed stream must refuse");
+    assert_eq!(error.code, Refusal::Cancelled);
+    let error = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+        .await
+        .expect("subsequent next_frame after close must settle")
+        .expect_err("closed stream must still refuse");
+    assert_eq!(error.code, Refusal::Cancelled);
+    let error = tokio::time::timeout(Duration::from_secs(2), stream.finish())
+        .await
+        .expect("finish after close must settle")
+        .expect_err("closed stream finish must refuse");
+    assert_eq!(error.code, Refusal::Cancelled);
+}
+
+#[tokio::test]
 async fn turn_stream_is_callable_on_trait_object_and_concrete_arc_handles() {
     let concrete = MockSession::streaming(3);
     let stream = concrete.turn_stream(agentic());

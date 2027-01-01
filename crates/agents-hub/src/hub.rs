@@ -3563,4 +3563,39 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn close_all_prunes_dead_weak_session_entries() {
+        let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+        let weak = {
+            let session: Arc<dyn Session> = Arc::new(PlainCancelFailureSession);
+            let id = session.id().as_str().to_owned();
+            let weak = Arc::downgrade(&session);
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .insert(id, weak.clone());
+            weak
+        };
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .len(),
+            1
+        );
+        let proof = hub.close_all().await.expect("empty close_all");
+        assert!(
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .is_empty(),
+            "close_all must prune dead weak entries"
+        );
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.tree_exit, crate::supervise::TreeExit::Gone);
+        assert_eq!(proof.cleanup, crate::supervise::Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::supervise::ReclaimClass::Reclaimed);
+    }
 }
