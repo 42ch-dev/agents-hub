@@ -730,7 +730,7 @@ impl Refused {
                         context: Some(DiagnosticContext::new(FailureStage::Reclaim)),
                         exit_code: None,
                         protocol_code: None,
-                        cause: Some(existing),
+                        cause: Some(append_source(cause, existing)),
                     }));
                 }
             },
@@ -763,6 +763,62 @@ impl From<Refusal> for Refused {
     }
 }
 
+fn append_source(
+    source: Box<dyn Error + Send + Sync>,
+    extra: Box<dyn Error + Send + Sync>,
+) -> Box<dyn Error + Send + Sync> {
+    match source.downcast::<Refused>() {
+        Ok(mut refused) => {
+            refused.source = Some(match refused.source.take() {
+                Some(tail) => append_source(tail, extra),
+                None => extra,
+            });
+            Box::new(*refused)
+        }
+        Err(source) => match source.downcast::<RefusalDiagnostic>() {
+            Ok(mut wrapper) => {
+                wrapper.cause = Some(match wrapper.cause.take() {
+                    Some(tail) => append_source(tail, extra),
+                    None => extra,
+                });
+                Box::new(*wrapper)
+            }
+            Err(_) => extra,
+        },
+    }
+}
+
+pub(crate) fn clone_refused(error: &Refused) -> Refused {
+    Refused {
+        code: error.code,
+        message: error.message.clone(),
+        source: error
+            .source
+            .as_deref()
+            .and_then(|source| clone_refused_source(source as &(dyn Error + Send + Sync + 'static))),
+        prompt_dispatched: error.prompt_dispatched,
+    }
+}
+
+fn clone_refused_source(
+    source: &(dyn Error + Send + Sync + 'static),
+) -> Option<Box<dyn Error + Send + Sync>> {
+    if let Some(wrapper) = source.downcast_ref::<RefusalDiagnostic>() {
+        return Some(Box::new(RefusalDiagnostic {
+            context: wrapper.context,
+            exit_code: wrapper.exit_code,
+            protocol_code: wrapper.protocol_code,
+            cause: wrapper.cause.as_deref().and_then(|cause| {
+                clone_refused_source(cause as &(dyn Error + Send + Sync + 'static))
+            }),
+        }));
+    }
+    if let Some(refused) = source.downcast_ref::<Refused>() {
+        return Some(Box::new(clone_refused(refused)));
+    }
+    None
+}
+
 impl fmt::Display for Refused {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.code.as_str(), self.message)
@@ -770,28 +826,8 @@ impl fmt::Display for Refused {
 }
 
 /// Maximum characters kept from an upstream error summary.
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 const MAX_UPSTREAM_DETAIL_CHARS: usize = 160;
 /// Maximum characters inspected before tokenizing an upstream error summary.
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 const MAX_UPSTREAM_RAW_CHARS: usize = 1024;
 
 /// Classifies a bounded upstream error summary into an actionable refusal code.
@@ -858,36 +894,10 @@ pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
     None
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn is_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{feff}'
-    )
+    crate::catalog::is_unicode_format(ch)
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn upstream_key_is_sensitive(key: &str) -> bool {
     let compact: String = key
         .chars()
@@ -929,16 +939,6 @@ fn upstream_key_is_sensitive(key: &str) -> bool {
         || compact.ends_with("apikey")
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn is_boundary_trim_char(ch: char) -> bool {
     matches!(
         ch,
@@ -968,30 +968,10 @@ fn is_boundary_trim_char(ch: char) -> bool {
     )
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn trim_token_boundary_punctuation(token: &str) -> &str {
     token.trim_matches(is_boundary_trim_char)
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn upstream_key_has_trailing_separator(token: &str) -> bool {
     let trimmed =
         token.trim_matches(|ch: char| is_boundary_trim_char(ch) && !matches!(ch, ':' | '='));
@@ -1005,31 +985,11 @@ fn upstream_key_has_trailing_separator(token: &str) -> bool {
     !key.is_empty() && upstream_key_is_sensitive(key)
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn upstream_token_is_bare_sensitive_key(token: &str) -> bool {
     let key = trim_token_boundary_punctuation(token);
     !key.is_empty() && upstream_key_is_sensitive(key)
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn auth_scheme_label(token: &str) -> Option<&'static str> {
     let trimmed = trim_token_boundary_punctuation(token);
     if trimmed.eq_ignore_ascii_case("bearer") {
@@ -1041,33 +1001,13 @@ fn auth_scheme_label(token: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn is_auth_scheme(token: &str) -> bool {
     auth_scheme_label(token).is_some()
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn token_ends_with_auth_scheme(token: &str) -> bool {
     let trimmed = trim_token_boundary_punctuation(token).to_ascii_lowercase();
-    [
+    const SUFFIXES: [&str; 20] = [
         "=bearer",
         ":bearer",
         "=basic",
@@ -1082,21 +1022,24 @@ fn token_ends_with_auth_scheme(token: &str) -> bool {
         ":\u{201c}bearer",
         "=\u{2018}bearer",
         ":\u{2018}bearer",
-    ]
-    .iter()
-    .any(|suffix| trimmed.ends_with(*suffix))
+        "=\"basic",
+        ":\"basic",
+        "='basic",
+        ":'basic",
+        "=`basic",
+        ":`basic",
+    ];
+    SUFFIXES.iter().any(|suffix| trimmed.ends_with(*suffix))
+        || [
+            "=\u{201c}basic",
+            ":\u{201c}basic",
+            "=\u{2018}basic",
+            ":\u{2018}basic",
+        ]
+        .iter()
+        .any(|suffix| trimmed.ends_with(*suffix))
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
     if let Some(quote) = opens_unclosed_quote(token) {
         return Some(quote);
@@ -1117,16 +1060,6 @@ fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
     matches!(quote, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}').then_some(quote)
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn opens_unclosed_quote(token: &str) -> Option<char> {
     let mut chars = token.chars();
     let first = chars.next()?;
@@ -1137,16 +1070,6 @@ fn opens_unclosed_quote(token: &str) -> Option<char> {
     }
 }
 
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
 fn upstream_token_is_sensitive(token: &str) -> bool {
     let token = trim_token_boundary_punctuation(token);
     let lower = token.to_ascii_lowercase();
@@ -1256,19 +1179,80 @@ fn upstream_token_is_sensitive(token: &str) -> bool {
     false
 }
 
+fn is_compact_delimiter(ch: char) -> bool {
+    matches!(ch, ',' | '{' | '}' | '[' | ']' | ';' | '&')
+}
+
+fn compact_token_is_sensitive(token: &str) -> bool {
+    if !token.contains(is_compact_delimiter) {
+        return false;
+    }
+    token
+        .split(is_compact_delimiter)
+        .filter(|sub| !sub.is_empty())
+        .any(|sub| {
+            upstream_token_is_sensitive(sub)
+                || upstream_token_is_bare_sensitive_key(sub)
+                || token_ends_with_auth_scheme(sub)
+                || auth_scheme_label(sub).is_some()
+        })
+}
+
+enum SchemeRedaction {
+    NextToken,
+    Quote(char),
+}
+
+fn scheme_redaction(token: &str) -> Option<SchemeRedaction> {
+    if token_ends_with_auth_scheme(token) {
+        return Some(match unclosed_auth_scheme_quote(token) {
+            Some(quote) => SchemeRedaction::Quote(quote),
+            None => SchemeRedaction::NextToken,
+        });
+    }
+    if auth_scheme_label(token).is_some() {
+        return Some(match opens_unclosed_quote(token) {
+            Some(quote) => SchemeRedaction::Quote(quote),
+            None => SchemeRedaction::NextToken,
+        });
+    }
+    if token.contains(is_compact_delimiter) {
+        let last = token
+            .split(is_compact_delimiter)
+            .filter(|sub| !sub.is_empty())
+            .next_back()?;
+        if token_ends_with_auth_scheme(last) {
+            return Some(match unclosed_auth_scheme_quote(last) {
+                Some(quote) => SchemeRedaction::Quote(quote),
+                None => SchemeRedaction::NextToken,
+            });
+        }
+        if auth_scheme_label(last).is_some() {
+            return Some(match opens_unclosed_quote(last) {
+                Some(quote) => SchemeRedaction::Quote(quote),
+                None => SchemeRedaction::NextToken,
+            });
+        }
+    }
+    None
+}
+
+fn apply_scheme_redaction(
+    tail: Option<SchemeRedaction>,
+    redact_next: &mut bool,
+    redact_quote: &mut Option<char>,
+) {
+    match tail {
+        Some(SchemeRedaction::NextToken) => *redact_next = true,
+        Some(SchemeRedaction::Quote(quote)) => *redact_quote = Some(quote),
+        None => {}
+    }
+}
+
 /// Returns a bounded, secret-free upstream error summary, or `None` when no
 /// safe detail remains.
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
-))]
-pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn sanitize_untrusted_detail(raw: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(raw.len().min(MAX_UPSTREAM_RAW_CHARS));
     for ch in raw.chars().take(MAX_UPSTREAM_RAW_CHARS) {
         if ch.is_control() || is_format_char(ch) {
@@ -1335,19 +1319,22 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
             redact_next = true;
             continue;
         }
-        if upstream_token_is_sensitive(token) {
+        if upstream_token_is_sensitive(token) || compact_token_is_sensitive(token) {
             parts.push("[redacted]".to_owned());
-            if token_ends_with_auth_scheme(token) {
-                if let Some(quote) = unclosed_auth_scheme_quote(token) {
-                    redact_quote = Some(quote);
-                } else {
-                    redact_next = true;
-                }
-            }
+            apply_scheme_redaction(
+                scheme_redaction(token),
+                &mut redact_next,
+                &mut redact_quote,
+            );
         } else {
             if upstream_token_is_bare_sensitive_key(token) {
                 redact_next = true;
             }
+            apply_scheme_redaction(
+                scheme_redaction(token),
+                &mut redact_next,
+                &mut redact_quote,
+            );
             redacted_only = false;
             parts.push(token.to_owned());
         }
@@ -1359,6 +1346,22 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
     let bounded: String = joined.chars().take(MAX_UPSTREAM_DETAIL_CHARS).collect();
     let trimmed = bounded.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Returns a bounded, secret-free upstream error summary, or `None` when no
+/// safe detail remains.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
+    sanitize_untrusted_detail(raw)
 }
 
 /// Builds a refusal for an actionable upstream failure with a bounded,
@@ -1683,5 +1686,89 @@ mod tests {
         );
         assert_eq!(generic.code, Refusal::ProtocolError);
         assert_eq!(generic.message, "upstream failed");
+    }
+
+    #[test]
+    fn upstream_summary_redacts_compact_json_and_query_secrets() {
+        let raw = r#"{"code":429,"api_key":"secret-value","authorization":"Bearer abc123"}"#;
+        let sanitized = sanitize_upstream_detail(raw);
+        assert!(
+            sanitized
+                .as_deref()
+                .is_none_or(|detail| !detail.contains("secret-value") && !detail.contains("abc123")),
+            "compact JSON secret leaked: {sanitized:?}"
+        );
+        let prefixed = format!("failed {raw}");
+        let sanitized = sanitize_upstream_detail(&prefixed).expect("non-sensitive prefix remains");
+        assert!(!sanitized.contains("secret-value"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(sanitized.contains("[redacted]"));
+        let query = "https://fixture.invalid/v1?code=429;api_key=secret-value&authorization=Bearer abc123";
+        assert_eq!(sanitize_upstream_detail(query), None);
+    }
+
+    #[test]
+    fn upstream_summary_redacts_quoted_basic_auth_schemes() {
+        for raw in [
+            "Authorization:\"Basic dXNlcjpwYXNz\"",
+            "Authorization:\u{201c}Basic dXNlcjpwYXNz\u{201d}",
+            "api_key=\"Basic dXNlcjpwYXNz\"",
+            "api_key=`Basic dXNlcjpwYXNz`",
+            "proxy:\"Basic dXNlcjpwYXNz\"",
+            "X-Note:'Basic dXNlcjpwYXNz'",
+        ] {
+            let sanitized = sanitize_upstream_detail(raw);
+            assert!(
+                sanitized
+                    .as_deref()
+                    .is_none_or(|detail| !detail.contains("dXNlcjpwYXNz")),
+                "quoted Basic secret leaked for {raw}: {sanitized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_summary_redacts_bidi_and_format_characters() {
+        let raw = "failed \u{2066}opaque\u{2069} \u{061C}tail\u{00AD} \u{E0001}tag";
+        let sanitized = sanitize_upstream_detail(raw).expect("detail remains");
+        for ch in [
+            '\u{2066}', '\u{2069}', '\u{061C}', '\u{00AD}', '\u{E0001}', '\u{2067}',
+        ] {
+            assert!(
+                !sanitized.contains(ch),
+                "format char {ch:?} leaked: {sanitized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_cause_preserves_incoming_cause_on_non_diagnostic_source() {
+        let existing =
+            Refused::new(Refusal::RateLimited, "existing source").with_stage(FailureStage::Stream);
+        let wrapped = Refused {
+            code: Refusal::ReclaimUnverified,
+            message: "close failed".to_owned(),
+            source: Some(Box::new(existing)),
+            prompt_dispatched: false,
+        };
+        let cause = Refused::new(Refusal::ProtocolError, "turn failed");
+        let combined = wrapped.with_cause(cause);
+        assert!(combined.has_cause());
+        let mut saw_protocol = false;
+        let mut saw_rate_limited = false;
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = combined.source();
+        while let Some(source) = cursor {
+            if let Some(refused) = source.downcast_ref::<Refused>() {
+                if refused.code == Refusal::ProtocolError {
+                    saw_protocol = true;
+                }
+                if refused.code == Refusal::RateLimited {
+                    saw_rate_limited = true;
+                }
+            }
+            cursor = source.source();
+        }
+        assert!(saw_protocol, "incoming cause must be preserved");
+        assert!(saw_rate_limited, "existing source must be preserved");
     }
 }

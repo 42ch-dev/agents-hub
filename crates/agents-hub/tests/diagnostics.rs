@@ -256,3 +256,24 @@ fn code_builders_preserve_real_stages_and_never_fabricate_startup() {
     assert_eq!(no_stage.protocol_code(), Some(-32002));
     assert!(no_stage.diagnostic().is_none());
 }
+
+#[test]
+fn exported_sanitizer_redacts_compact_json_quoted_basic_and_bidi() {
+    let raw = r#"{"code":429,"api_key":"secret-value","authorization":"Bearer abc123"}"#;
+    let sanitized = agents_hub::sanitize_untrusted_detail(raw).unwrap_or_default();
+    assert!(!sanitized.contains("secret-value"));
+    assert!(!sanitized.contains("abc123"));
+    let prefixed = format!("failed {raw}");
+    let sanitized = agents_hub::sanitize_untrusted_detail(&prefixed).expect("prefix remains");
+    assert!(sanitized.contains("[redacted]"));
+    assert!(!sanitized.contains("secret-value"));
+    assert!(!sanitized.contains("abc123"));
+    let basic = agents_hub::sanitize_untrusted_detail("Authorization:\"Basic dXNlcjpwYXNz\"")
+        .unwrap_or_default();
+    assert!(!basic.contains("dXNlcjpwYXNz"));
+    let bidi = agents_hub::sanitize_untrusted_detail("failed \u{2066}opaque\u{2069} \u{061C}tail")
+        .expect("non-sensitive prefix remains");
+    assert!(!bidi.contains('\u{2066}'));
+    assert!(!bidi.contains('\u{2069}'));
+    assert!(!bidi.contains('\u{061C}'));
+}

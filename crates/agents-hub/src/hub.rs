@@ -35,6 +35,7 @@ pub struct AgentsHub {
     host_auth: HostAuthStates,
     registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
     sessions: SessionTracker,
+    close_lock: Arc<tokio::sync::Mutex<()>>,
     manifest: Option<Manifest>,
     cwd: PathBuf,
 }
@@ -79,6 +80,7 @@ impl AgentsHub {
             host_auth,
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            close_lock: Arc::new(tokio::sync::Mutex::new(())),
             manifest: None,
             cwd: cwd.into(),
         };
@@ -1125,38 +1127,75 @@ impl AgentsHub {
     pub async fn close_all(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let tracked: Vec<(String, Weak<dyn Session>)> = {
+        let _close_guard = self.close_lock.lock().await;
+        let tracked = {
             let mut sessions = self.sessions.lock().expect("session tracker poisoned");
-            std::mem::take(&mut *sessions).into_iter().collect()
-        };
-        let mut proofs = Vec::new();
-        let mut first_error: Option<Refused> = None;
-        let mut retry = Vec::new();
-        for (id, weak) in tracked {
-            let Some(session) = weak.upgrade() else {
-                continue;
-            };
-            match session.close().await {
-                Ok(proof) => proofs.push(proof),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+            let snapshot: Vec<(String, Weak<dyn Session>)> = sessions
+                .iter()
+                .map(|(id, weak)| (id.clone(), weak.clone()))
+                .collect();
+            let mut live = Vec::new();
+            for (id, weak) in snapshot {
+                match weak.upgrade() {
+                    Some(session) => live.push((id, weak, session)),
+                    None => {
+                        if sessions
+                            .get(&id)
+                            .is_some_and(|current| current.ptr_eq(&weak))
+                        {
+                            sessions.remove(&id);
+                        }
                     }
-                    retry.push((id, weak));
                 }
             }
+            live
+        };
+        let mut proofs: Vec<Option<crate::supervise::ReclaimProof>> =
+            (0..tracked.len()).map(|_| None).collect();
+        let mut first_error: Option<Refused> = None;
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut pending = HashMap::new();
+        for (index, (id, weak, session)) in tracked.into_iter().enumerate() {
+            let abort = join_set.spawn(async move { session.close().await });
+            pending.insert(abort.id(), (index, id, weak));
         }
-        if !retry.is_empty() {
-            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
-            for (id, weak) in retry {
-                if weak.strong_count() > 0 {
-                    sessions.insert(id, weak);
+        while let Some(joined) = join_set.join_next_with_id().await {
+            match joined {
+                Ok((task_id, result)) => {
+                    let Some((index, id, weak)) = pending.remove(&task_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(proof) => {
+                            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
+                            if sessions
+                                .get(&id)
+                                .is_some_and(|current| current.ptr_eq(&weak))
+                            {
+                                sessions.remove(&id);
+                            }
+                            proofs[index] = Some(proof);
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if pending.remove(&error.id()).is_some() && first_error.is_none() {
+                        first_error =
+                            Some(Refused::new(Refusal::Internal, "session close task failed"));
+                    }
                 }
             }
         }
         if let Some(error) = first_error {
             return Err(error);
         }
+        let proofs: Vec<crate::supervise::ReclaimProof> =
+            proofs.into_iter().flatten().collect();
         let proof = crate::supervise::aggregate_reclaim_proofs(&proofs);
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
@@ -1189,24 +1228,19 @@ impl AgentsHub {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<(TurnOutcome, crate::supervise::ReclaimProof), Refused> {
-        let session = self.open_session(runtime, options).await?;
-        let turn_result = session.turn(request, sink).await;
-        let close_result = session.close().await;
-        match (turn_result, close_result) {
-            (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
-            (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(close_error.with_prompt_dispatched(true)),
-            (Err(turn_error), Err(mut close_error)) => {
-                close_error.prompt_dispatched |= turn_error.prompt_dispatched;
-                close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
-                if !close_error.has_cause() {
-                    close_error = close_error
-                        .with_stage(FailureStage::Reclaim)
-                        .with_cause(turn_error);
-                }
-                Err(close_error.with_default_stage(FailureStage::Reclaim))
-            }
-        }
+        let session: Arc<dyn crate::Session> =
+            Arc::from(self.open_session(runtime, options).await?);
+        let close_guard = crate::ergonomics::CloseGuard::new(session);
+        let turn_result = close_guard.session().turn(request, sink).await;
+        let close_result = match close_guard.session().close().await {
+            Ok(proof) => match crate::supervise::ensure_reclaimed(&proof) {
+                Ok(()) => Ok(proof),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error.with_default_stage(FailureStage::Reclaim)),
+        };
+        drop(close_guard.disarm());
+        crate::ergonomics::combine_turn_close(turn_result, close_result)
     }
 }
 
@@ -1495,6 +1529,7 @@ impl BoundedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        crate::contracts::validate_turn_request(&request)?;
         let deadline = self
             .timeout
             .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));

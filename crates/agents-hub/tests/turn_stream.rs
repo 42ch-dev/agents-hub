@@ -1,5 +1,6 @@
 //! Public TurnStream regression tests with a deterministic mock session.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,6 +33,8 @@ struct MockSession {
     cancel_requested: AtomicBool,
     hold_cancel: bool,
     cancel_entered: AtomicBool,
+    cancel_entries: AtomicUsize,
+    close_waits_for_turn: bool,
     pause_after: Option<usize>,
     pause_gate: Option<Arc<Notify>>,
     pause_reached: AtomicBool,
@@ -62,6 +65,8 @@ impl MockSession {
             cancel_requested: AtomicBool::new(false),
             hold_cancel: false,
             cancel_entered: AtomicBool::new(false),
+            cancel_entries: AtomicUsize::new(0),
+            close_waits_for_turn: false,
             pause_after: None,
             pause_gate: None,
             pause_reached: AtomicBool::new(false),
@@ -87,6 +92,13 @@ impl MockSession {
         inner.hold_cancel = true;
         inner.pause_after = Some(pause_after);
         inner.pause_gate = Some(gate);
+        session
+    }
+
+    fn close_waits(total: usize) -> Arc<Self> {
+        let mut session = Self::burst(total);
+        let inner = Arc::get_mut(&mut session).expect("unique mock session");
+        inner.close_waits_for_turn = true;
         session
     }
 
@@ -239,6 +251,7 @@ impl Session for MockSession {
             return Err(Refusal::InvalidInput.into());
         }
         if self.hold_cancel {
+            self.cancel_entries.fetch_add(1, Ordering::SeqCst);
             self.cancel_entered.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
         }
@@ -284,6 +297,15 @@ impl Session for MockSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
+        if self.close_waits_for_turn {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+            while self.turn_active.load(Ordering::SeqCst) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Refusal::Timeout.into());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
         Ok(ReclaimProof::new(
             None,
             ReclaimReason::Shutdown,
@@ -982,6 +1004,238 @@ async fn turn_stream_preserves_refusal_diagnostics_on_next_frame_and_finish() {
     assert_eq!(error.stage(), Some(FailureStage::Cancel));
     assert_eq!(error.exit_code(), Some(9));
     assert_eq!(error.protocol_code(), Some(-32000));
+}
+
+struct SlowFirstPollSession {
+    id: SessionHandle,
+    started: Arc<AtomicBool>,
+    turn_active: AtomicBool,
+    delay: Duration,
+}
+
+impl SlowFirstPollSession {
+    fn new(started: Arc<AtomicBool>, delay: Duration) -> Self {
+        Self {
+            id: SessionHandle::mint(),
+            started,
+            turn_active: AtomicBool::new(false),
+            delay,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for SlowFirstPollSession {
+    fn id(&self) -> SessionHandle {
+        self.id.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        self.turn_active.store(true, Ordering::SeqCst);
+        self.started.store(true, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        self.turn_active.store(false, Ordering::SeqCst);
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        if !self.turn_active.load(Ordering::SeqCst) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    async fn steer(&self, _prompt: String) -> Result<(), Refused> {
+        if !self.turn_active.load(Ordering::SeqCst) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::NotNeeded,
+        ))
+    }
+}
+
+struct SourceFailureSession;
+
+#[async_trait::async_trait]
+impl Session for SourceFailureSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Err(Refused {
+            code: Refusal::ProtocolError,
+            message: "proxy failure".to_owned(),
+            source: Some(Box::new(
+                Refused::new(Refusal::RateLimited, "upstream detail")
+                    .with_stage(FailureStage::Stream),
+            )),
+            prompt_dispatched: false,
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::NotNeeded,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn turn_stream_drop_before_first_poll_releases_cancel_and_steer() {
+    let started = Arc::new(AtomicBool::new(false));
+    let session = Arc::new(SlowFirstPollSession::new(
+        Arc::clone(&started),
+        Duration::from_millis(300),
+    ));
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    let handle = stream.session_arc();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("producer entered first poll");
+    drop(stream);
+    tokio::time::timeout(Duration::from_millis(100), handle.cancel())
+        .await
+        .expect("cancel must not wait for the producer first poll")
+        .expect("cancel result");
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        handle.steer("redirect".to_owned()),
+    )
+    .await
+    .expect("steer must not wait for the producer first poll")
+    .expect("steer result");
+}
+
+#[tokio::test]
+async fn turn_stream_close_wakes_producer_blocked_on_full_buffer() {
+    let session = MockSession::close_waits(40);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    let handle = stream.session_arc();
+    tokio::time::timeout(Duration::from_secs(1), handle.close())
+        .await
+        .expect("close must wake a producer blocked on the full buffer")
+        .expect("close result");
+    assert!(!session.turn_active.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn turn_stream_concurrent_cancel_refcount_keeps_producer_released() {
+    let gate = Arc::new(Notify::new());
+    let session = MockSession::holding_cancel(32, 16, Arc::clone(&gate));
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    wait_for_paused(&session).await;
+    let handle = stream.session_arc();
+    let first = tokio::spawn({
+        let handle = Arc::clone(&handle);
+        async move { handle.cancel().await }
+    });
+    let second = tokio::spawn({
+        let handle = Arc::clone(&handle);
+        async move { handle.cancel().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.cancel_entries.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both cancels entered the session");
+    first.abort();
+    let _ = first.await;
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.turn_active.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("producer must stay released while a second cancel is still in flight");
+    second.abort();
+    let _ = second.await;
+    drop(stream);
+}
+
+#[tokio::test]
+async fn turn_stream_clones_refusal_source_chain() {
+    let stream = TurnStream::from_arc(Arc::new(SourceFailureSession), agentic());
+    let error = stream.finish().await.expect_err("failed turn");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.stage(), Some(FailureStage::Stream));
+    let mut found_rate_limited = false;
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = error.source();
+    while let Some(source) = cursor {
+        if let Some(refused) = source.downcast_ref::<Refused>()
+            && refused.code == Refusal::RateLimited
+        {
+            found_rate_limited = true;
+        }
+        cursor = source.source();
+    }
+    assert!(
+        found_rate_limited,
+        "TurnStream must retain the refusal source chain"
+    );
 }
 
 #[tokio::test]

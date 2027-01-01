@@ -655,22 +655,22 @@ where
     }
 }
 
-struct CloseGuard {
+pub(crate) struct CloseGuard {
     session: Option<Arc<dyn crate::Session>>,
 }
 
 impl CloseGuard {
-    fn new(session: Arc<dyn crate::Session>) -> Self {
+    pub(crate) fn new(session: Arc<dyn crate::Session>) -> Self {
         Self {
             session: Some(session),
         }
     }
 
-    fn session(&self) -> &Arc<dyn crate::Session> {
+    pub(crate) fn session(&self) -> &Arc<dyn crate::Session> {
         self.session.as_ref().expect("close guard is armed")
     }
 
-    fn disarm(mut self) -> Arc<dyn crate::Session> {
+    pub(crate) fn disarm(mut self) -> Arc<dyn crate::Session> {
         self.session.take().expect("close guard is armed")
     }
 }
@@ -721,7 +721,7 @@ fn reclaim_failure(proof: &ReclaimProof) -> Option<Refused> {
     Some(Refused::new(code, format!("reclaim={class}")).with_stage(FailureStage::Reclaim))
 }
 
-fn combine_turn_close(
+pub(crate) fn combine_turn_close(
     turn_result: Result<TurnOutcome, Refused>,
     close_result: Result<ReclaimProof, Refused>,
 ) -> Result<(TurnOutcome, ReclaimProof), Refused> {
