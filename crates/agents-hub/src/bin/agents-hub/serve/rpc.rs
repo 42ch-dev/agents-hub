@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWriteExt, Stdout};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
-use crate::redact::redact_json;
+use crate::redact::Redactor;
 
 /// JSON-RPC parse error code.
 pub const PARSE_ERROR: i64 = -32700;
@@ -97,6 +97,7 @@ pub fn refusal_data(error: &Refused) -> Value {
 pub struct Out {
     inner: Arc<AsyncMutex<Stdout>>,
     closed: Arc<AtomicBool>,
+    redactor: Arc<Redactor>,
 }
 
 impl Out {
@@ -105,6 +106,7 @@ impl Out {
         Self {
             inner: Arc::new(AsyncMutex::new(tokio::io::stdout())),
             closed: Arc::new(AtomicBool::new(false)),
+            redactor: Redactor::shared(),
         }
     }
 
@@ -146,7 +148,7 @@ impl Out {
 
     async fn write(&self, mut message: Value, final_message: bool) -> Result<(), RpcError> {
         // Every stdio payload (frames, approval requests, refusals) crosses this single redaction point.
-        redact_json(&mut message);
+        self.redactor.rpc_message(&mut message);
         let mut text = serde_json::to_string(&message).map_err(|_| RpcError::Internal)?;
         text.push('\n');
         let mut stdout = self.inner.lock().await;

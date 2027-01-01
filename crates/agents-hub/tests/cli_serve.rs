@@ -1414,3 +1414,191 @@ fn serve_maps_errors_and_sanitizes_refusals() {
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
 }
+
+fn write_acp_script(dir: &tempfile::TempDir, name: &str, prompt_body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!(
+        r#"#!/usr/bin/env node
+"use strict";
+let buffer = "";
+let currentModel = "mock-model";
+function modelConfigOptions() {{
+  return [{{
+    id: "model", name: "Model", category: "model", type: "select",
+    currentValue: currentModel,
+    options: [{{ value: "mock-model", name: "Mock Model" }}],
+  }}];
+}}
+function send(message) {{ process.stdout.write(JSON.stringify(message) + "\n"); }}
+function reply(id, result) {{ send({{ jsonrpc: "2.0", id, result }}); }}
+function update(update) {{ send({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "mock-session", update }} }}); }}
+function text(value) {{ update({{ sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: value }} }}); }}
+function handle(message) {{
+  if (message.id !== undefined && message.method === undefined) return;
+  const {{ id, method }} = message;
+  if (method === undefined) return;
+  if (method === "initialize") {{ reply(id, {{ protocolVersion: 1, agentCapabilities: {{ promptCapabilities: {{ image: true }} }} }}); return; }}
+  if (method === "session/new") {{ reply(id, {{ sessionId: "mock-session", configOptions: modelConfigOptions() }}); return; }}
+  if (method === "session/set_config_option") {{
+    const raw = message.params && message.params.value;
+    const next = typeof raw === "string" ? raw : raw && raw.value;
+    if (typeof next === "string") currentModel = next;
+    reply(id, {{ configOptions: modelConfigOptions() }});
+    return;
+  }}
+  if (method === "session/prompt") {{
+    {prompt_body}
+    reply(id, {{ stopReason: "end_turn" }});
+    return;
+  }}
+  if (method === "session/cancel") return;
+  if (id !== undefined) reply(id, {{}});
+}}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {{
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    try {{ handle(JSON.parse(line)); }} catch {{}}
+  }}
+}});
+"#
+    );
+    let path = dir.path().join(name);
+    std::fs::write(&path, script).expect("write acp script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_str().expect("utf8 script path").to_owned()
+}
+
+fn register_temp_acp(serve: &mut Serve, id: &str, program: &str) -> String {
+    let response = serve.call(
+        "hub/registerAcpAgent",
+        json!({"id": id, "program": program}),
+    );
+    response["result"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("register failed: {response}"))
+        .to_owned()
+}
+
+#[test]
+fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[
+        ("SKIP_AUTH", "1"),
+        ("AUTH_DEBUG", "0"),
+        ("KEYMAP", "us"),
+    ]);
+    serve.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hub/registerAcpAgent",
+        "params": {"id": "env-envelope", "program": fixture},
+    }));
+    let registered = serve.wait_response(&json!(1), Duration::from_secs(10));
+    assert_eq!(registered["jsonrpc"], "2.0", "{registered}");
+    assert_eq!(registered["id"], 1, "{registered}");
+    assert_eq!(registered["result"]["handle"], "rt-1", "{registered}");
+    let runtime = registered["result"]["handle"]
+        .as_str()
+        .expect("runtime handle")
+        .to_owned();
+
+    let open = serve.call("session/open", json!({"runtime": runtime}));
+    assert_eq!(open["jsonrpc"], "2.0", "{open}");
+    assert_eq!(open["result"]["sessionId"], "sess-1", "{open}");
+
+    let missing = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-missing", "profile": "agentic"}),
+    );
+    assert_eq!(missing["jsonrpc"], "2.0", "{missing}");
+    assert_eq!(missing["error"]["code"], -32000, "{missing}");
+
+    let close = serve.call("session/close", json!({"session": "sess-1"}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let raw = serve.raw_stdout();
+    assert!(raw.contains("\"jsonrpc\":\"2.0\""), "raw stdout: {raw}");
+    assert!(raw.contains("\"sessionId\":\"sess-1\""), "raw stdout: {raw}");
+    assert!(raw.contains("\"code\":-32000"), "raw stdout: {raw}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_redacts_split_tool_call_updates_across_frames() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "split-tool-acp",
+        r#"
+    const call = "split-call-1";
+    update({ sessionUpdate: "tool_call", toolCallId: call, title: "Split tool", name: "read_file", rawInput: {} });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "in_progress", content: [{ type: "content", content: { type: "text", text: "sk-" } }] });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed", content: [{ type: "content", content: { type: "text", text: "live1234567890" } }] });
+"#,
+    );
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "split-tool", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "split"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let frames = serve.frames(&session_id);
+    let output: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "tool_call_update")
+        .filter_map(|frame| frame["output"].as_str())
+        .collect();
+    assert!(
+        !output.contains("sk-live1234567890"),
+        "split tool token leaked: {output}"
+    );
+    assert!(!output.contains("live1234567890"), "split tool token leaked: {output}");
+    assert!(output.contains("<redacted>"), "output: {output}");
+    let raw = serve.raw_stdout();
+    assert!(!raw.contains("live1234567890"), "serve stdout leaked: {raw}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_redacts_malicious_pem_payload_promptly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "pem-payload-acp",
+        r#"
+    text("-----BEGIN \n".repeat(80000));
+"#,
+    );
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "pem-payload", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let started = Instant::now();
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "pem"}),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "1 MiB PEM payload redaction stalled: {elapsed:?}"
+    );
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert_eq!(text, "-----BEGIN \n".repeat(80_000));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}

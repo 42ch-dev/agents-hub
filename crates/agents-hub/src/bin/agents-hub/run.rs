@@ -18,7 +18,7 @@ use crate::approval::InteractiveApprovalHandler;
 use crate::args::RunArgs;
 use crate::error::{self, CliError};
 use crate::json;
-use crate::redact::{RedactStream, redact_json, redact_text};
+use crate::redact::{FlushedTool, RedactStream, Redactor, ToolStreamMap, redact_text};
 
 /// Maximum wait for a cancelled turn to settle before reclaiming.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
@@ -333,17 +333,22 @@ async fn cancel_with_grace(
 struct Renderer {
     json: bool,
     text_open: bool,
+    redactor: Arc<Redactor>,
     text: RedactStream,
     thought: RedactStream,
+    tools: ToolStreamMap,
 }
 
 impl Renderer {
     fn new(json: bool) -> Self {
+        let redactor = Redactor::shared();
         Self {
             json,
             text_open: false,
-            text: RedactStream::new(),
-            thought: RedactStream::new(),
+            text: RedactStream::with_redactor(Arc::clone(&redactor)),
+            thought: RedactStream::with_redactor(Arc::clone(&redactor)),
+            tools: ToolStreamMap::new(Arc::clone(&redactor)),
+            redactor,
         }
     }
 
@@ -372,11 +377,31 @@ impl Renderer {
                     }
                     value["delta"] = Value::String(flushed);
                 }
-                _ => self.flush_streams()?,
+                "tool_call_update" => {
+                    self.flush_text_streams()?;
+                    let id = value["id"].as_str().unwrap_or_default().to_owned();
+                    let output = value["output"].as_str().unwrap_or_default().to_owned();
+                    let diff = value.get("diff").and_then(Value::as_str).map(str::to_owned);
+                    let terminal = matches!(
+                        value["status"].as_str(),
+                        Some("completed" | "failed")
+                    );
+                    let (evicted, output, diff) =
+                        self.tools.push(&id, &output, diff.as_deref(), terminal);
+                    for tool in evicted {
+                        self.write_tool_flush(tool)?;
+                    }
+                    value["output"] = Value::String(output);
+                    if let Some(diff) = diff {
+                        value["diff"] = Value::String(diff);
+                    }
+                }
+                _ => self.flush_text_streams()?,
             }
             if let Value::Object(map) = &mut value {
                 map.insert("type".to_owned(), Value::String("frame".to_owned()));
             }
+            self.redact_frame_value(&mut value);
             return self.write_json(&value);
         }
         match frame {
@@ -396,7 +421,7 @@ impl Renderer {
                 Ok(())
             }
             other => {
-                self.flush_streams()?;
+                self.flush_text_streams()?;
                 self.human_frame(other)
             }
         }
@@ -459,6 +484,17 @@ impl Renderer {
     }
 
     fn flush_streams(&mut self) -> Result<(), CliError> {
+        self.flush_text_streams()?;
+        let flushed = self.tools.flush_all();
+        if self.json {
+            for tool in flushed {
+                self.write_tool_flush(tool)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_text_streams(&mut self) -> Result<(), CliError> {
         let text = self.text.finish();
         let thought = self.thought.finish();
         if self.json {
@@ -477,6 +513,35 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    fn write_tool_flush(&mut self, tool: FlushedTool) -> Result<(), CliError> {
+        let mut value = json!({
+            "type": "frame",
+            "kind": "tool_call_update",
+            "id": tool.id,
+            "output": tool.output,
+            "status": Value::Null,
+            "is_error": Value::Null,
+            "exit_code": Value::Null,
+            "diff": tool.diff,
+        });
+        self.redact_frame_value(&mut value);
+        self.write_json(&value)
+    }
+
+    fn redact_frame_value(&self, value: &mut Value) {
+        let Some(map) = value.as_object_mut() else {
+            return;
+        };
+        for (key, field) in map.iter_mut() {
+            match key.as_str() {
+                "type" | "kind" | "status" | "stop" | "is_error" | "exit_code" | "usage"
+                | "class" | "reason" | "leader" | "tree" | "abort" | "cleanup" | "delta"
+                | "output" | "diff" => {}
+                _ => self.redactor.json(field),
+            }
+        }
     }
 
     fn write_text(&mut self, delta: &str) -> Result<(), CliError> {
@@ -556,9 +621,7 @@ impl Renderer {
     }
 
     fn write_json(&mut self, value: &Value) -> Result<(), CliError> {
-        let mut value = value.clone();
-        redact_json(&mut value);
-        let text = serde_json::to_string(&value).map_err(|_| CliError::Output)?;
+        let text = serde_json::to_string(value).map_err(|_| CliError::Output)?;
         json::write_line(&text)
     }
 }

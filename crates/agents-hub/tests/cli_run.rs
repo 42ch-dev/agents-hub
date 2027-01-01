@@ -884,3 +884,187 @@ fn run_unix_or_any(args: &[&str]) -> Output {
         .output()
         .expect("run agents-hub")
 }
+
+#[cfg(unix)]
+fn write_acp_script(dir: &tempfile::TempDir, name: &str, prompt_body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!(
+        r#"#!/usr/bin/env node
+"use strict";
+let buffer = "";
+let currentModel = "mock-model";
+function modelConfigOptions() {{
+  return [{{
+    id: "model", name: "Model", category: "model", type: "select",
+    currentValue: currentModel,
+    options: [{{ value: "mock-model", name: "Mock Model" }}],
+  }}];
+}}
+function send(message) {{ process.stdout.write(JSON.stringify(message) + "\n"); }}
+function reply(id, result) {{ send({{ jsonrpc: "2.0", id, result }}); }}
+function update(update) {{ send({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "mock-session", update }} }}); }}
+function text(value) {{ update({{ sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: value }} }}); }}
+function handle(message) {{
+  if (message.id !== undefined && message.method === undefined) return;
+  const {{ id, method }} = message;
+  if (method === undefined) return;
+  if (method === "initialize") {{ reply(id, {{ protocolVersion: 1, agentCapabilities: {{ promptCapabilities: {{ image: true }} }} }}); return; }}
+  if (method === "session/new") {{ reply(id, {{ sessionId: "mock-session", configOptions: modelConfigOptions() }}); return; }}
+  if (method === "session/set_config_option") {{
+    const raw = message.params && message.params.value;
+    const next = typeof raw === "string" ? raw : raw && raw.value;
+    if (typeof next === "string") currentModel = next;
+    reply(id, {{ configOptions: modelConfigOptions() }});
+    return;
+  }}
+  if (method === "session/prompt") {{
+    {prompt_body}
+    reply(id, {{ stopReason: "end_turn" }});
+    return;
+  }}
+  if (method === "session/cancel") return;
+  if (id !== undefined) reply(id, {{}});
+}}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {{
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    try {{ handle(JSON.parse(line)); }} catch {{}}
+  }}
+}});
+"#
+    );
+    let path = dir.path().join(name);
+    std::fs::write(&path, script).expect("write acp script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_str().expect("utf8 script path").to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn run_redacts_split_tool_call_updates_across_frames() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "split-tool-acp",
+        r#"
+    const call = "split-call-1";
+    update({ sessionUpdate: "tool_call", toolCallId: call, title: "Split tool", name: "read_file", rawInput: {} });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "in_progress", content: [{ type: "content", content: { type: "text", text: "sk-" } }] });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed", content: [{ type: "content", content: { type: "text", text: "live1234567890" } }] });
+"#,
+    );
+    for json_mode in [false, true] {
+        let mut args = vec!["run"];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend(["--acp", script.as_str(), "split"]);
+        let output = run(&args);
+        assert!(
+            output.status.success(),
+            "json {json_mode} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert!(!out.contains("live1234567890"), "stdout leaked: {out}");
+        assert!(!out.contains("sk-live1234567890"), "stdout leaked: {out}");
+        assert!(!err.contains("live1234567890"), "stderr leaked: {err}");
+        if json_mode {
+            let updates: Vec<serde_json::Value> = out
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|value| value["type"] == "frame" && value["kind"] == "tool_call_update")
+                .collect();
+            let combined: String = updates
+                .iter()
+                .filter_map(|value| value["output"].as_str())
+                .collect();
+            assert!(
+                !combined.contains("live1234567890"),
+                "split tool token leaked: {combined}"
+            );
+            assert!(combined.contains("<redacted>"), "output: {combined}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_redacts_extended_secret_patterns_across_deltas() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "patterns-acp",
+        r#"
+    const payload = [
+      "plain ",
+      "bEaReR " + "AbCd+EfGh/IjKl=MnOp~Qr ",
+      "BASIC " + "dXNlcjpwYXNz+==" + " ",
+      "github_pat_" + "abcdefgh12345678 ",
+      "AIza" + "SyDummyCanary1234567890 ",
+      "ASIA" + "ABCDEFGHIJKLMNOP ",
+      "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig123456 ",
+      "https://victim:" + "canarypass123" + "@example.com/path ",
+      "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\nPGPBODYcanary\n-----END " + "PGP PRIVATE KEY BLOCK----- ",
+      "C:\\Users\\bob\\secret.txt c:/USERS/bob/secret.txt ",
+      "tail",
+    ].join("");
+    for (let i = 0; i < payload.length; i += 7) text(payload.slice(i, i + 7));
+"#,
+    );
+    let canaries = [
+        "AbCd+EfGh/IjKl=MnOp~Qr",
+        "dXNlcjpwYXNz",
+        "abcdefgh12345678",
+        "SyDummyCanary1234567890",
+        "ABCDEFGHIJKLMNOP",
+        "hbGciOiJIUzI1NiJ9",
+        "canarypass123",
+        "PGPBODYcanary",
+        "BEGIN PGP PRIVATE KEY",
+        "bob\\secret.txt",
+        "bob/secret.txt",
+    ];
+    for json_mode in [false, true] {
+        let mut args = vec!["run"];
+        if json_mode {
+            args.push("--json");
+        }
+        args.extend(["--acp", script.as_str(), "patterns"]);
+        let output = run(&args);
+        assert!(
+            output.status.success(),
+            "json {json_mode} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        for canary in canaries {
+            assert!(
+                !out.contains(canary),
+                "stdout leaked {canary}: {out}"
+            );
+            assert!(
+                !err.contains(canary),
+                "stderr leaked {canary}: {err}"
+            );
+        }
+        assert!(out.contains("plain"), "stdout: {out}");
+        assert!(out.contains("tail"), "stdout: {out}");
+        assert!(out.contains("<redacted>"), "stdout: {out}");
+        if json_mode {
+            let text = ndjson_deltas(&out, "text");
+            assert!(text.contains("plain"), "text: {text}");
+            assert!(text.contains("tail"), "text: {text}");
+            assert!(text.contains("<redacted>"), "text: {text}");
+            assert!(text.contains("<path>"), "text: {text}");
+        }
+    }
+}
