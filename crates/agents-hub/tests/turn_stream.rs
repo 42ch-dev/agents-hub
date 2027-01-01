@@ -244,7 +244,6 @@ impl Session for MockSession {
         }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.signal.notify_one();
-        // Native drivers wait for the turn future to settle before returning.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if !self.turn_active.load(Ordering::SeqCst) {
@@ -265,7 +264,6 @@ impl Session for MockSession {
         let target = self.steer_delivered.load(Ordering::SeqCst) + 1;
         self.steered.store(true, Ordering::SeqCst);
         self.signal.notify_one();
-        // Native drivers wait for the turn loop to deliver the steer.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if self.steer_delivered.load(Ordering::SeqCst) >= target {
@@ -514,7 +512,6 @@ async fn assert_select_early_drop_completes(session: Arc<MockSession>) {
     })
     .await
     .expect("early Drop inside tokio::select! must not hang the async worker");
-    // The runtime must stay usable for independent tasks right after Drop.
     tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
         .await
         .expect("worker must remain responsive after TurnStream Drop");
@@ -700,7 +697,6 @@ async fn turn_stream_external_cancel_with_idle_consumer_settles() {
             delta: "ready".to_owned()
         }
     );
-    // The consumer is idle: only the independent producer drives the turn.
     tokio::time::timeout(Duration::from_secs(2), session_handle.cancel())
         .await
         .expect("external cancel must settle while the consumer is idle")
@@ -786,8 +782,6 @@ async fn turn_stream_current_thread_returns_before_delayed_first_frame() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.notify_one();
     });
-    // On a current_thread runtime a blocking constructor would park this sole
-    // runtime thread before the gate task could release the turn's first frame.
     let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
     let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
         .await

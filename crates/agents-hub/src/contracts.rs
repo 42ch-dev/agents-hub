@@ -1276,9 +1276,6 @@ impl TurnStreamQueue {
             .map_err(|_| Refused::from(Refusal::Internal))?;
         while state.frames.len() >= self.capacity && !state.stopped && !state.consumer_closed {
             if state.cancel_requested {
-                // A pending cancel terminates the turn, so abandon overflow
-                // frames to let the turn future observe the cancellation.
-                // Steer keeps the turn running and waits for capacity instead.
                 return Ok(());
             }
             state = self
@@ -1463,18 +1460,12 @@ fn spawn_producer(
 ) -> Option<tokio::task::JoinHandle<()>> {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            // FrameSink::push applies bounded backpressure by blocking, so the
-            // turn future runs on Tokio's blocking pool and never stalls a
-            // runtime worker thread. The blocking task handle is returned
-            // directly so Drop aborts the task that owns `future`.
             let task_handle = handle.clone();
             Some(handle.spawn_blocking(move || {
                 task_handle.block_on(drive_producer(queue, future));
             }))
         }
         Err(_) => {
-            // No Tokio runtime is current; keep a synchronous fallback on a
-            // detached thread that the queue stop signal can wake.
             std::thread::Builder::new()
                 .name("agents-hub-turn-stream".to_owned())
                 .spawn(move || {

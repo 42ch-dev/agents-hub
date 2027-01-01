@@ -107,7 +107,6 @@ fn refused_diagnostic_display_and_debug_never_leak_secret_cause_text() {
     assert!(display.starts_with("SPAWN_FAILED: "));
     assert!(debug.contains("FailureStage::Spawn") || debug.contains("Spawn"));
     assert!(refused.diagnostic().is_some());
-    // The original cause stays chained through std::error::Error::source.
     let chained = refused.source().expect("sanitized wrapper present");
     assert_eq!(
         chained.to_string(),

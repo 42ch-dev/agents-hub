@@ -161,7 +161,6 @@ fn issued_runtime(
     }
     let runtime = VerifiedRuntime::verify("fixture".to_owned(), bindings, catalog, &executable)
         .expect("verify fixture");
-    // Keep the fixture directory alive so later revalidation still finds the executable.
     let _ = directory.keep();
     hub.registry().issue(runtime)
 }
@@ -199,7 +198,6 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
         }
     }
 
-    // Launch args are not identity.
     assert!(same_transport(&acp, &Transport::Acp { args: Vec::new() }));
     assert!(same_transport(
         &native,
@@ -216,7 +214,6 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
         }
     ));
 
-    // Identity fields still distinguish drivers within one variant.
     assert!(!same_transport(
         &native,
         &Transport::NativeSdk {
@@ -2833,7 +2830,6 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
         ]
     };
 
-    // (a) Default picks first runnable binding and (e) host_auth does not bleed across bindings.
     let (primary_driver, primary_counters) = routing_driver(
         DriverId::Dsh,
         primary_transport.clone(),
@@ -2881,7 +2877,6 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
         "host_auth must not bleed from primary to secondary binding"
     );
 
-    // (c) Explicit Some("acp") selects secondary binding.
     let err = hub
         .open_session(
             &runtime,
@@ -2893,7 +2888,6 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
     assert_eq!(err.code, Refusal::ProtocolError);
     assert_eq!(secondary_counters.opened_profiles.lock().unwrap().len(), 1);
 
-    // (d) Blank, unknown, or wrong-profile binding returns INVALID_INPUT.
     for bad in [" ", "missing"] {
         let err = hub
             .open_session(
@@ -2917,7 +2911,6 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
         .expect("wrong-profile binding must fail");
     assert_eq!(err.code, Refusal::InvalidInput);
 
-    // (b) Omitting primary driver falls back to secondary acp binding.
     let (fallback_driver, fallback_counters) = routing_driver(
         DriverId::Acp,
         secondary_transport.clone(),
@@ -3156,7 +3149,6 @@ fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
         ),
     ];
 
-    // Only secondary driver is registered: inspect_profile picks runnable fallback.
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(RunOnceTestDriver {
             transport: secondary_transport,
@@ -3201,7 +3193,6 @@ fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
         .expect_err("undeclared profile rejected");
     assert_eq!(err.code, Refusal::Unsupported);
 
-    // No drivers registered at all: inspect_profile still returns first declared binding.
     let empty_hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
     let empty_runtime = issued_runtime(&empty_hub, bindings, None);
     let row = empty_hub
@@ -3229,7 +3220,6 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
         transport.clone(),
     )];
 
-    // 1. Success returns (outcome, proof), closes session, and inherits hub.cwd().
     let closed = Arc::new(AtomicUsize::new(0));
     let seen_cwd = Arc::new(Mutex::new(None));
     let hub = AgentsHub::with_drivers(
@@ -3263,7 +3253,6 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     assert_eq!(closed.load(Ordering::SeqCst), 1);
     assert_eq!(*seen_cwd.lock().expect("cwd lock"), Some(expected_cwd));
 
-    // 2. Double failure still closes session and preserves the close error with turn context.
     let closed = Arc::new(AtomicUsize::new(0));
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(RunOnceTestDriver {
@@ -3298,7 +3287,6 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     assert!(err.source.is_some(), "turn error retained as source");
     assert_eq!(closed.load(Ordering::SeqCst), 1);
 
-    // 3. Close failure after a successful turn is returned.
     let closed = Arc::new(AtomicUsize::new(0));
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(RunOnceTestDriver {

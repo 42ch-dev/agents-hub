@@ -906,8 +906,6 @@ impl AgentsHub {
                 let first = candidates.next().ok_or_else(|| {
                     Refused::from(Refusal::Unsupported).with_stage(FailureStage::Discovery)
                 })?;
-                // Match resolve_profile_binding order by preferring the first runnable binding,
-                // while still returning DriverNotRegistered metadata when none is registered.
                 if self
                     .driver(&first.transport)
                     .is_ok_and(|driver| driver.supported_profiles().contains(&profile))
@@ -1683,7 +1681,6 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
     }
 }
 
-// All tests here admit runtimes through Unix trust checks (`/bin/sh` or verified scripts).
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
