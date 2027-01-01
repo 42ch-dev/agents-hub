@@ -400,7 +400,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         .await
         .expect("discover");
 
-    // 1. Ordered multi-binding exposed in adaptation (primary + fallback).
     let adaptation = discovery
         .adaptations
         .iter()
@@ -419,7 +418,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     assert_eq!(agentic_bindings[1].driver, Some(DriverId::PiRpc));
     assert!(agentic_bindings[1].supports_model_provider);
 
-    // 2. hostAuth transitions: unobserved -> ready -> unavailable.
     let initial =
         DevAgentsHub::inspect_profile(hub.clone(), scripted.clone(), SessionProfileView::Agentic)
             .expect("inspect initial");
@@ -441,7 +439,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
             .expect("inspect ready");
     assert_eq!(ready.host_auth, agents_hub_nshm::HostAuthStatus::Ready);
 
-    // 3. usage emission + fallback binding selection via run_once.
     HubFake
         .call("script", &[json!("usage 11 22")])
         .expect("usage plan");
@@ -465,7 +462,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         json!("fixture-fallback")
     );
 
-    // 4. PermissionMode::Default routing.
     HubFake
         .call("script", &[json!("permission")])
         .expect("permission plan");
@@ -492,7 +488,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         json!("fixture")
     );
 
-    // 5. host_auth unavailable transition via turn refusal (always closes session).
     HubFake
         .call("script", &[json!("host-auth-unavailable")])
         .expect("host auth unavailable plan");
