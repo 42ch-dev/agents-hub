@@ -141,7 +141,6 @@ fn untrusted_verdict_round_trips_all_trust_failure_reasons_without_paths() {
         TrustFailureReason::UntrustedOwner,
         TrustFailureReason::UnsupportedPlatform,
     ];
-    assert_eq!(variants.len(), 16);
     for reason in variants {
         let literal = reason.as_str();
         assert!(

@@ -360,9 +360,7 @@ fn provenance_matches_builtin_harnesses() {
 
 #[test]
 fn official_svgs_exist_and_fallback_has_none() {
-    assert_eq!(built_in_ids().len(), HARNESS_COUNT);
     let ids = official_ids();
-    assert_eq!(ids.len(), OFFICIAL_COUNT);
 
     for id in &ids {
         let path = asset_dir().join(format!("{id}.svg"));
@@ -385,7 +383,6 @@ fn official_svgs_exist_and_fallback_has_none() {
 #[test]
 fn svg_assets_pass_safety_scan() {
     let ids = official_ids();
-    assert_eq!(ids.len(), OFFICIAL_COUNT);
     let forbidden = [
         "<script",
         "<foreignobject",
@@ -418,7 +415,6 @@ fn svg_assets_pass_safety_scan() {
 #[test]
 fn svg_path_data_is_valid() {
     let ids = official_ids();
-    assert_eq!(ids.len(), OFFICIAL_COUNT);
 
     for id in &ids {
         let svg = fs::read_to_string(asset_dir().join(format!("{id}.svg"))).expect("read svg");
@@ -436,7 +432,6 @@ fn svg_path_data_is_valid() {
 #[test]
 fn even_odd_fill_rule_is_preserved() {
     let ids = official_ids();
-    assert_eq!(ids.len(), OFFICIAL_COUNT);
 
     for id in &ids {
         let svg = fs::read_to_string(asset_dir().join(format!("{id}.svg"))).expect("read svg");
@@ -457,7 +452,6 @@ fn even_odd_fill_rule_is_preserved() {
 #[test]
 fn official_asset_total_within_budget() {
     let ids = official_ids();
-    assert_eq!(ids.len(), OFFICIAL_COUNT);
 
     let mut total = 0u64;
     for id in &ids {

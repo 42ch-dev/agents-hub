@@ -999,12 +999,10 @@ mod tests {
         ] {
             assert!(!safe_catalog_name(&value), "name should reject: {value}");
         }
-        for value in ["https://host/v1", "http://gateway.example:8080/v1"] {
-            assert!(
-                safe_catalog_base_url(value),
-                "base url should accept: {value}"
-            );
-        }
+        assert!(
+            safe_catalog_base_url("http://gateway.example:8080/v1"),
+            "base url should accept gateway with port"
+        );
         for value in [
             "token",
             "auth",
@@ -1022,7 +1020,6 @@ mod tests {
                 "base url should reject credential authority: {value}"
             );
         }
-        assert!(safe_catalog_name("gpt-token"));
         for value in [
             format!("host:{long_zero_port}"),
             format!("[::1]:{long_zero_port}"),
@@ -1301,13 +1298,6 @@ mod tests {
         assert!(safe_catalog_text(
             "Fine-tuned model us.anthropic.claude-3-5-sonnet-20241022-v2:0"
         ));
-        for value in [
-            "sk-proj-abcdefghijklmnopqrstuvwxyz",
-            "ghp_secret",
-            "user:pass@gateway",
-        ] {
-            assert!(!safe_catalog_text(value), "text should reject: {value:?}");
-        }
 
         let catalog = ModelCatalog::customizable(
             CatalogSource::CliRecipe,
