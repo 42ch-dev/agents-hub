@@ -142,9 +142,9 @@ impl ReclaimCoordinator {
     pub(crate) fn ensure_reclaimed(&self) -> Result<(), Refused> {
         match self.proof() {
             Some(proof) => ensure_reclaimed(&proof),
-            None => Err(
-                Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim)
-            ),
+            None => {
+                Err(Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim))
+            }
         }
     }
 }
@@ -274,18 +274,19 @@ mod tests {
         }));
 
         // Simulate a caller whose close() future is cancelled after claiming.
-        let cancelled = tokio::time::timeout(
-            std::time::Duration::from_millis(1),
-            coordinator.wait(),
-        )
-        .await;
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(1), coordinator.wait()).await;
         assert!(cancelled.is_err(), "first waiter should be cancelled");
         gate.notify_waiters();
         let proof = tokio::time::timeout(std::time::Duration::from_secs(1), coordinator.wait())
             .await
             .expect("retry must not hang");
         assert_eq!(proof, expected);
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "cancelled caller still ran once");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "cancelled caller still ran once"
+        );
         assert!(!coordinator.claim(async { panic!("retry must use the cached proof") }));
     }
 
@@ -298,12 +299,9 @@ mod tests {
         while coordinator.proof().is_none() {
             tokio::task::yield_now().await;
         }
-        let proof = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            coordinator.wait(),
-        )
-        .await
-        .expect("cached proof wait must not hang");
+        let proof = tokio::time::timeout(std::time::Duration::from_secs(1), coordinator.wait())
+            .await
+            .expect("cached proof wait must not hang");
         assert_eq!(proof, expected);
         assert!(coordinator.ensure_reclaimed().is_ok());
     }

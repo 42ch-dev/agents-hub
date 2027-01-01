@@ -337,7 +337,8 @@ mod unix {
     const CLEAR_BACKOFF_MS: [u64; 5] = [1, 2, 5, 10, 25];
 
     fn next_clear_wait(step: usize, poll: Duration, remaining: Duration) -> Duration {
-        let interval = Duration::from_millis(CLEAR_BACKOFF_MS[step.min(CLEAR_BACKOFF_MS.len() - 1)]);
+        let interval =
+            Duration::from_millis(CLEAR_BACKOFF_MS[step.min(CLEAR_BACKOFF_MS.len() - 1)]);
         interval.min(poll).min(remaining)
     }
 
@@ -509,8 +510,15 @@ mod unix {
         let leader_exited_evidence = leader_reaped_before
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
-        let final_state =
-            observe_group(id.pgid, id.pid, leader_exited_evidence, &mut tracked, true, true).await;
+        let final_state = observe_group(
+            id.pgid,
+            id.pid,
+            leader_exited_evidence,
+            &mut tracked,
+            true,
+            true,
+        )
+        .await;
         let mut tree_exit = match &final_state {
             GroupState::Gone => TreeExit::Gone,
             GroupState::ZombiesOnly => TreeExit::ZombiesOnly,
@@ -676,11 +684,7 @@ mod unix {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn parse_proc_pid_fields(
-        pid: u32,
-        ppid: &[u8],
-        pgrp: &[u8],
-    ) -> Result<ProcHeader, String> {
+    fn parse_proc_pid_fields(pid: u32, ppid: &[u8], pgrp: &[u8]) -> Result<ProcHeader, String> {
         // A task dying during enumeration reports pgrp -1; it cannot belong to a live target group.
         let pgrp = std::str::from_utf8(pgrp)
             .ok()
@@ -806,11 +810,7 @@ mod unix {
     /// Selects matching headers first so full stat parsing and `comm`/`state`
     /// allocation happen only for candidates.
     #[cfg(any(target_os = "linux", test))]
-    fn select_tree_headers(
-        pgid: u32,
-        leader_pid: u32,
-        headers: &[ProcHeader],
-    ) -> Vec<ProcHeader> {
+    fn select_tree_headers(pgid: u32, leader_pid: u32, headers: &[ProcHeader]) -> Vec<ProcHeader> {
         let parents: std::collections::BTreeMap<u32, u32> = headers
             .iter()
             .map(|header| (header.pid, header.ppid))
@@ -1093,9 +1093,8 @@ mod unix {
         use std::path::Path;
 
         use super::{
-            PidInspection, ProcEntry, ProcHeader, is_absent_proc_error,
-            is_enumeration_skip_error, parse_proc_stat_header, parse_proc_stat_raw,
-            select_tree_headers,
+            PidInspection, ProcEntry, ProcHeader, is_absent_proc_error, is_enumeration_skip_error,
+            parse_proc_stat_header, parse_proc_stat_raw, select_tree_headers,
         };
 
         const PROC_STAT_BUFFER_BYTES: usize = 4096;
@@ -1153,11 +1152,9 @@ mod unix {
                     continue;
                 };
                 let stat_path = dir_entry.path().join("stat");
-                let Some(header) = read_proc_stat(
-                    &stat_path,
-                    is_enumeration_skip_error,
-                    |stat| parse_proc_stat_header(pid, stat),
-                )?
+                let Some(header) = read_proc_stat(&stat_path, is_enumeration_skip_error, |stat| {
+                    parse_proc_stat_header(pid, stat)
+                })?
                 else {
                     continue;
                 };
@@ -1167,11 +1164,9 @@ mod unix {
             let mut entries = Vec::with_capacity(selected.len());
             for header in selected {
                 let stat_path = Path::new("/proc").join(header.pid.to_string()).join("stat");
-                let Some(parsed) = read_proc_stat(
-                    &stat_path,
-                    is_enumeration_skip_error,
-                    |stat| parse_proc_stat_raw(header.pid, stat),
-                )?
+                let Some(parsed) = read_proc_stat(&stat_path, is_enumeration_skip_error, |stat| {
+                    parse_proc_stat_raw(header.pid, stat)
+                })?
                 else {
                     continue;
                 };
@@ -1183,11 +1178,10 @@ mod unix {
         pub(super) fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
             let stat_path = format!("/proc/{pid}/stat");
             // Tracked survivors fail closed: only an absent pid is not an error.
-            let Some(parsed) = read_proc_stat(
-                Path::new(&stat_path),
-                is_absent_proc_error,
-                |stat| parse_proc_stat_raw(pid, stat),
-            )?
+            let Some(parsed) =
+                read_proc_stat(Path::new(&stat_path), is_absent_proc_error, |stat| {
+                    parse_proc_stat_raw(pid, stat)
+                })?
             else {
                 return Ok(PidInspection::Absent);
             };

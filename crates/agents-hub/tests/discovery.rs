@@ -808,13 +808,8 @@ async fn run_for_entry_reports_only_the_requested_entry() {
     fixture.executable("ke-entry-two", "exit 0");
     let manifest = fixture.manifest(&["ke-entry-one", "ke-entry-two"]);
     let env = fixture.env("/bin/zsh");
-    let report = Discovery::run_for_entry(
-        &manifest,
-        &env,
-        &RuntimeRegistry::new(),
-        "ke-entry-one",
-    )
-    .await;
+    let report =
+        Discovery::run_for_entry(&manifest, &env, &RuntimeRegistry::new(), "ke-entry-one").await;
     assert_eq!(report.candidates.len(), 1);
     assert_eq!(report.candidates[0].0, "ke-entry-one");
     assert!(

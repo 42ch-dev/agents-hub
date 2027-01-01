@@ -304,7 +304,9 @@ struct TrustedFile {
 fn trusted_canonical_file(path: &Path, uid: u32) -> Result<TrustedFile, TrustFailureReason> {
     let canonical = fs::canonicalize(path).map_err(|_| TrustFailureReason::Unreadable)?;
     let file = fs::File::open(&canonical).map_err(|_| TrustFailureReason::Unreadable)?;
-    let metadata = file.metadata().map_err(|_| TrustFailureReason::Unreadable)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| TrustFailureReason::Unreadable)?;
     validate_mode(&file, &metadata, uid)?;
     let identity =
         FileId::from_metadata(&metadata).ok_or(TrustFailureReason::IdentityUnobservable)?;
@@ -877,9 +879,7 @@ impl VerifiedRuntime {
         let (bindings, catalog) = Self::prepare_verified_bindings(&entry_id, bindings, catalog)?;
         let uid = current_uid();
         let (canonical, file_id) = trusted_file_chain(path, uid).map_err(untrusted_refusal)?;
-        Ok(Self::seal(
-            entry_id, bindings, catalog, canonical, file_id,
-        ))
+        Ok(Self::seal(entry_id, bindings, catalog, canonical, file_id))
     }
 
     /// Seals runtime metadata from evidence already checked by `trusted_file_chain`.
@@ -891,9 +891,7 @@ impl VerifiedRuntime {
         file_id: FileId,
     ) -> Result<Self, Refused> {
         let (bindings, catalog) = Self::prepare_verified_bindings(&entry_id, bindings, catalog)?;
-        Ok(Self::seal(
-            entry_id, bindings, catalog, canonical, file_id,
-        ))
+        Ok(Self::seal(entry_id, bindings, catalog, canonical, file_id))
     }
 
     fn seal(
@@ -1261,10 +1259,8 @@ mod tests {
             args: vec!["--acp".to_owned()],
         };
         cases.push(runtime);
-        let catalog_binding = CatalogBinding::new(
-            "agentic".to_owned(),
-            CatalogSource::OmpRpcAvailableModels,
-        );
+        let catalog_binding =
+            CatalogBinding::new("agentic".to_owned(), CatalogSource::OmpRpcAvailableModels);
         let mut runtime = base();
         runtime.catalog = VerifiedRuntime::from_trusted(
             "fixture".to_owned(),

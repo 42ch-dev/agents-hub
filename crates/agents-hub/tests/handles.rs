@@ -162,7 +162,10 @@ fn verify_validates_the_canonical_symlink_target_and_matches_the_opened_file_ide
     symlink(&world, &world_link).expect("world-writable symlink");
     let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &world_link)
         .expect_err("world-writable symlink target is untrusted");
-    assert_eq!(trust_reason(&error), Some(TrustFailureReason::WorldWritable));
+    assert_eq!(
+        trust_reason(&error),
+        Some(TrustFailureReason::WorldWritable)
+    );
 }
 
 #[test]

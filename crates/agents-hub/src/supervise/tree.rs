@@ -581,8 +581,15 @@ impl TreeGuard {
         let mut leader_reaped = unix_leader_reaped(self.id.pid);
         #[cfg(not(unix))]
         let mut leader_reaped = false;
-        let proof =
-            reclaim::run(self.id, None, &mut leader_reaped, false, request, &mut self.job).await;
+        let proof = reclaim::run(
+            self.id,
+            None,
+            &mut leader_reaped,
+            false,
+            request,
+            &mut self.job,
+        )
+        .await;
         self.reclaimed = true;
         proof
     }

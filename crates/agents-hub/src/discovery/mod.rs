@@ -331,23 +331,22 @@ impl Discovery {
             .collect();
         let scan_env = env.clone();
         let scan_dirs = extra_dirs.to_vec();
-        let found = match tokio::task::spawn_blocking(move || {
-            scan_path(&commands, &scan_env, &scan_dirs)
-        })
-        .await
-        {
-            Ok(Ok(found)) => found,
-            Ok(Err(failure)) => return failed_report(manifest, failure),
-            Err(error) => {
-                return failed_report(
-                    manifest,
-                    ProbeFailure {
-                        shell: ProbeShell::Sh,
-                        detail: format!("discovery scan task failed: {error}"),
-                    },
-                );
-            }
-        };
+        let found =
+            match tokio::task::spawn_blocking(move || scan_path(&commands, &scan_env, &scan_dirs))
+                .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(failure)) => return failed_report(manifest, failure),
+                Err(error) => {
+                    return failed_report(
+                        manifest,
+                        ProbeFailure {
+                            shell: ProbeShell::Sh,
+                            detail: format!("discovery scan task failed: {error}"),
+                        },
+                    );
+                }
+            };
         let answers = vec![ShellAnswer::Clean(BatchProbe {
             // Pure-Rust discovery reports Sh for DiscoveryReport batch compatibility.
             shell: ProbeShell::Sh,
@@ -769,7 +768,14 @@ mod tests {
 
     #[test]
     fn valid_command_rejects_option_like_empty_and_path_traversal_commands() {
-        for command in ["-rf", "--version", "", "bad\0command", "../escape", "dir/tool"] {
+        for command in [
+            "-rf",
+            "--version",
+            "",
+            "bad\0command",
+            "../escape",
+            "dir/tool",
+        ] {
             assert!(!valid_command(command), "{command:?}");
         }
         for command in ["codex", "/usr/bin/codex", "ke-tool.v2"] {

@@ -121,8 +121,7 @@ pub(crate) fn create_private_temp_dir_in(
 ) -> std::io::Result<PathBuf> {
     for _ in 0..100 {
         let mut random = [0_u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
         let path = base.join(format!(
             "{prefix}-{}-{}",
             std::process::id(),
