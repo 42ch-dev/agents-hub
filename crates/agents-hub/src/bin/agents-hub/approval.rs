@@ -160,4 +160,36 @@ mod tests {
         );
         assert_eq!(line.as_deref(), Some("y\n"));
     }
+
+    #[tokio::test]
+    async fn bounded_line_accepts_exact_limit_and_rejects_one_byte_over() {
+        let max = MAX_APPROVAL_LINE_BYTES;
+        let (client, server) = tokio::io::duplex(64);
+        let mut writer = client;
+        let mut reader = BufReader::new(server);
+
+        let exact = format!("y{}\n", " ".repeat(max - 2));
+        assert_eq!(exact.len(), max);
+        let (_, accepted) = tokio::join!(
+            async {
+                writer.write_all(exact.as_bytes()).await.expect("write exact");
+            },
+            async { read_bounded_line(&mut reader).await.expect("read exact") }
+        );
+        let accepted = accepted.expect("exact 256-byte line accepted");
+        assert!(
+            accepted.trim().eq_ignore_ascii_case("y"),
+            "trimmed answer must allow once: {accepted:?}"
+        );
+
+        let over = format!("y{}\n", " ".repeat(max - 1));
+        assert_eq!(over.len(), max + 1);
+        let (_, rejected) = tokio::join!(
+            async {
+                writer.write_all(over.as_bytes()).await.expect("write over");
+            },
+            async { read_bounded_line(&mut reader).await.expect("read over") }
+        );
+        assert!(rejected.is_none(), "257-byte line must fail closed to DenyOnce");
+    }
 }

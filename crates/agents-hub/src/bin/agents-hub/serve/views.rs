@@ -259,3 +259,57 @@ fn reclaim_class_literal(class: ReclaimClass) -> &'static str {
         _ => "unverified",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agents_hub::{
+        AdaptationReason, AdaptationStatus, CapabilitySupport, HostAuthStatus, SessionProfile,
+    };
+
+    fn row(driver: Option<DriverId>, persist_session: bool) -> ProfileBindingAdaptation {
+        let (status, reason) = if driver.is_some() {
+            (AdaptationStatus::Ready, AdaptationReason::None)
+        } else {
+            (
+                AdaptationStatus::Unadapted,
+                AdaptationReason::DriverNotRegistered,
+            )
+        };
+        ProfileBindingAdaptation::new(
+            "agentic".to_owned(),
+            SessionProfile::Agentic,
+            status,
+            reason,
+            driver,
+            CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            HostAuthStatus::Unobserved,
+        )
+        .with_supports_persist_session(persist_session)
+    }
+
+    #[test]
+    fn profile_binding_view_projects_persist_session_and_unregistered_driver() {
+        let enabled = profile_binding_view(&row(Some(DriverId::Acp), true));
+        assert_eq!(enabled["driver"], json!("acp"));
+        assert_eq!(enabled["supportsPersistSession"], json!(true));
+
+        let disabled = profile_binding_view(&row(Some(DriverId::Acp), false));
+        assert_eq!(disabled["driver"], json!("acp"));
+        assert_eq!(disabled["supportsPersistSession"], json!(false));
+
+        let unregistered = profile_binding_view(&row(None, false));
+        assert_eq!(unregistered["driver"], Value::Null);
+        assert_eq!(unregistered["status"], json!("unadapted"));
+        assert_eq!(unregistered["reason"], json!("driver_not_registered"));
+        assert_eq!(unregistered["supportsPersistSession"], json!(false));
+    }
+}

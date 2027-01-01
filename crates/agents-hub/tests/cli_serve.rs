@@ -1322,6 +1322,86 @@ fn serve_redacts_long_split_canaries_across_frames() {
 }
 
 #[test]
+fn serve_redacts_extended_secret_patterns_across_frames() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "extended-patterns-acp",
+        r#"
+    const payload = [
+      "ext-ok ",
+      "github_pat_" + "abcdefgh12345678 ",
+      "AIza" + "SyDummyCanary1234567890 ",
+      "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig123456 ",
+      "Bearer " + "abc+def=ghi~jkl ",
+      "https://user:" + "pass@example.com/x ",
+      "tail",
+    ].join("");
+    for (let i = 0; i < payload.length; i += 5) text(payload.slice(i, i + 5));
+    const call = "extended-call-1";
+    update({ sessionUpdate: "tool_call", toolCallId: call, title: "Extended tool", name: "read_file", rawInput: {} });
+    for (let i = 0; i < payload.length; i += 5) {
+      update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "in_progress", content: [{ type: "content", content: { type: "text", text: payload.slice(i, i + 5) } }] });
+    }
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed", content: [] });
+"#,
+    );
+    let canaries = [
+        "abcdefgh12345678",
+        "SyDummyCanary1234567890",
+        "hbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiJjYW5hcnkifQ",
+        "sig123456",
+        "abc+def=ghi~jkl",
+        "user:pass",
+        "pass@example.com",
+    ];
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "extended-patterns", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "extended patterns"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    let tool: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "tool_call_update")
+        .filter_map(|frame| frame["output"].as_str())
+        .collect();
+    let raw = serve.raw_stdout();
+    for canary in canaries {
+        assert!(!raw.contains(canary), "stdout leaked {canary}: {raw}");
+        assert!(!text.contains(canary), "text leaked {canary}: {text}");
+        assert!(!tool.contains(canary), "tool output leaked {canary}: {tool}");
+    }
+    assert!(raw.contains("<redacted>"), "stdout: {raw}");
+    assert!(text.contains("ext-ok"), "text: {text}");
+    assert!(text.contains("tail"), "text: {text}");
+    assert!(text.contains("<redacted>"), "text: {text}");
+    assert!(tool.contains("ext-ok"), "tool: {tool}");
+    assert!(tool.contains("tail"), "tool: {tool}");
+    assert!(tool.contains("<redacted>"), "tool: {tool}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    for canary in canaries {
+        assert!(
+            !remaining.contains(canary),
+            "remaining leaked {canary}: {remaining}"
+        );
+    }
+}
+
+#[test]
 fn serve_cancel_fails_pending_approval_promptly() {
     let mut serve = Serve::spawn(&[]);
     let runtime = serve.register_mock("mock-cancel-approval", Some("permission-stuck"));
@@ -1752,6 +1832,50 @@ fn serve_rejects_oversized_stdin_line_and_keeps_serving() {
 }
 
 #[test]
+fn serve_accepts_exact_max_stdin_line_and_rejects_one_byte_over() {
+    let max_line_bytes = 4 * 1024 * 1024;
+    let make_line = |id: u64, content_bytes: usize| {
+        let template = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "hub/closeAll",
+            "params": {"pad": ""},
+        });
+        let template_len = serde_json::to_string(&template).expect("template").len();
+        let pad = "A".repeat(content_bytes - template_len);
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "hub/closeAll",
+            "params": {"pad": pad},
+        }))
+        .expect("line");
+        assert_eq!(line.len(), content_bytes);
+        line
+    };
+    let mut serve = Serve::spawn(&[]);
+    let accepted_id = json!(9001);
+    serve.send_line(&make_line(9001, max_line_bytes));
+    let accepted = serve.wait_response(&accepted_id, Duration::from_secs(30));
+    assert_eq!(
+        accepted["result"]["reclaim"]["class"], "reclaimed",
+        "exact max line rejected: {accepted}"
+    );
+
+    serve.send_line(&make_line(9002, max_line_bytes + 1));
+    let rejected = serve.wait_for(Duration::from_secs(30), |message| {
+        message.get("id") == Some(&Value::Null) && message.get("error").is_some()
+    });
+    assert_eq!(error_code(&rejected), -32600, "oversized: {rejected}");
+    assert_eq!(rejected["error"]["message"], "invalid request", "{rejected}");
+
+    let follow = serve.call("hub/closeAll", json!({}));
+    assert!(follow.get("result").is_some(), "daemon stopped serving: {follow}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
 fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
     let mut serve = Serve::spawn(&[]);
     let hang_runtime = serve.register_mock("mock-concurrency-hang", Some("hang"));
@@ -1890,6 +2014,53 @@ fn serve_profile_binding_view_emits_supports_persist_session() {
         inspect["result"]["supportsPersistSession"].is_boolean(),
         "inspect: {inspect}"
     );
+}
+
+#[test]
+fn serve_discover_and_inspect_profile_report_persist_session_values() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-binding-persist", Some("ok"));
+    let inspect = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let row = &inspect["result"];
+    assert_eq!(row["binding"], "acp", "{inspect}");
+    assert_eq!(row["profile"], "agentic", "{inspect}");
+    assert_eq!(row["status"], "ready", "{inspect}");
+    assert_eq!(row["reason"], "none", "{inspect}");
+    assert_eq!(row["driver"], "acp", "{inspect}");
+    assert_eq!(row["supportsPersistSession"], json!(false), "{inspect}");
+
+    let discover = serve.call("hub/discover", json!({"loginShell": false}));
+    let entries = discover["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+    let mut saw_acp_false = false;
+    let mut saw_pi_rpc_true = false;
+    for entry in entries {
+        let bindings = entry["profileBindings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("profileBindings missing: {entry}"));
+        for binding in bindings {
+            let persist = binding["supportsPersistSession"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("supportsPersistSession must be boolean: {binding}"));
+            if binding["driver"] == json!("acp") && !persist {
+                saw_acp_false = true;
+            }
+            if binding["driver"] == json!("pi_rpc") && persist {
+                saw_pi_rpc_true = true;
+            }
+        }
+    }
+    assert!(saw_acp_false, "no registered acp row with false: {discover}");
+    assert!(saw_pi_rpc_true, "no registered pi_rpc row with true: {discover}");
+
+    let close = serve.call("hub/closeAll", json!({}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
 }
 
 #[test]

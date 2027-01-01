@@ -379,16 +379,17 @@ pub async fn run() -> Result<(), CliError> {
                 Err(_) => break,
                 Ok(available) => available,
             };
-            let (consumed, ended) = match available.iter().position(|&b| b == b'\n') {
-                Some(pos) => (pos + 1, true),
-                None => (available.len(), false),
+            // The bound counts line content; the terminating LF is framing.
+            let (consumed, content, ended) = match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, pos, true),
+                None => (available.len(), available.len(), false),
             };
             if !oversized {
-                if buf.len() + consumed > MAX_LINE_BYTES {
+                if buf.len() + content > MAX_LINE_BYTES {
                     oversized = true;
                     buf.clear();
                 } else {
-                    buf.extend_from_slice(&available[..consumed]);
+                    buf.extend_from_slice(&available[..content]);
                 }
             }
             reader.consume(consumed);
