@@ -207,7 +207,11 @@ impl RedactStream {
                         return out;
                     };
                     let hold = buffer.len() - pos;
-                    if hold <= MAX_CARRY_CHARS || matches!(kind, HoldKind::Env | HoldKind::Literal)
+                    // A complete PEM span is resolved even when it exceeds the carry cap.
+                    let flush_pem = matches!(kind, HoldKind::PemComplete);
+                    if !flush_pem
+                        && (hold <= MAX_CARRY_CHARS
+                            || matches!(kind, HoldKind::Env | HoldKind::Literal))
                     {
                         if pos > 0 {
                             out.push_str(&self.redactor.text(&buffer[..pos]));
@@ -222,11 +226,21 @@ impl RedactStream {
                     }
                     match kind {
                         HoldKind::Env | HoldKind::Literal => return out,
-                        HoldKind::PemHeaderPending
-                        | HoldKind::PemComplete
-                        | HoldKind::UrlPending => {
+                        HoldKind::PemHeaderPending => {
                             out.push_str(&self.redactor.text(&buffer));
                             return out;
+                        }
+                        HoldKind::PemComplete => {
+                            let end = pem_end(&buffer, 0).unwrap_or(buffer.len());
+                            out.push_str(REDACTED_MARKER);
+                            buffer.drain(..end);
+                            continue;
+                        }
+                        HoldKind::UrlPending => {
+                            // The authority exceeds the carry cap: suppress until the URL closes.
+                            out.push_str(REDACTED_MARKER);
+                            self.mode = StreamMode::Secret(SecretKind::Url);
+                            continue;
                         }
                         HoldKind::PemOpen => {
                             out.push_str(REDACTED_MARKER);
@@ -390,7 +404,13 @@ impl RedactStream {
             let tail = &rest[keyword_len..];
             let trimmed = tail.trim_start_matches(char::is_whitespace);
             let had_space = trimmed.len() != tail.len();
-            if (had_space || tail.is_empty()) && trimmed.bytes().all(is_bearer_char) {
+            let basic = rest[..keyword_len].eq_ignore_ascii_case("Basic");
+            let token_ok = if basic {
+                is_basic_token_prefix(trimmed.as_bytes())
+            } else {
+                trimmed.bytes().all(is_bearer_char)
+            };
+            if (had_space || tail.is_empty()) && token_ok {
                 return Some(HoldKind::Bearer);
             }
         }
@@ -1193,6 +1213,7 @@ fn secret_end(input: &str, index: usize) -> Option<usize> {
 fn bearer_end(input: &str, index: usize) -> Option<usize> {
     let rest = input.get(index..)?;
     let keyword_len = bearer_keyword_len(rest)?;
+    let basic = rest[..keyword_len].eq_ignore_ascii_case("Basic");
     let bytes = input.as_bytes();
     let mut cursor = index + keyword_len;
     let whitespace_start = cursor;
@@ -1203,10 +1224,60 @@ fn bearer_end(input: &str, index: usize) -> Option<usize> {
         return None;
     }
     let token_start = cursor;
-    while cursor < bytes.len() && is_bearer_char(bytes[cursor]) {
-        cursor += 1;
+    if basic {
+        while cursor < bytes.len() && is_basic_char(bytes[cursor]) {
+            cursor += 1;
+        }
+        is_basic_credential(&bytes[token_start..cursor]).then_some(cursor)
+    } else {
+        while cursor < bytes.len() && is_bearer_char(bytes[cursor]) {
+            cursor += 1;
+        }
+        (cursor - token_start >= 8).then_some(cursor)
     }
-    (cursor - token_start >= 8).then_some(cursor)
+}
+
+/// Minimum `Basic` token length; longer than the `Bearer` floor so prose words are not redacted.
+const BASIC_MIN_TOKEN_LEN: usize = 12;
+
+fn is_basic_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+}
+
+/// True when the token so far could still become a base64 `Basic` credential.
+fn is_basic_token_prefix(token: &[u8]) -> bool {
+    let body_end = token
+        .iter()
+        .position(|&byte| byte == b'=')
+        .unwrap_or(token.len());
+    token[..body_end]
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        && token[body_end..].iter().all(|&byte| byte == b'=')
+}
+
+/// `Basic` credentials need a base64 shape with optional trailing `=` padding, a 12-char
+/// floor, and non-letter or mixed-case bytes so ordinary prose words stay readable.
+fn is_basic_credential(token: &[u8]) -> bool {
+    let body_end = token
+        .iter()
+        .position(|&byte| byte == b'=')
+        .unwrap_or(token.len());
+    let (body, padding) = token.split_at(body_end);
+    let shaped = token.len() >= BASIC_MIN_TOKEN_LEN
+        && !body.is_empty()
+        && padding.iter().all(|&byte| byte == b'=')
+        && body
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'));
+    let uppercase = body.iter().filter(|byte| byte.is_ascii_uppercase()).count();
+    let lowercase = body.iter().filter(|byte| byte.is_ascii_lowercase()).count();
+    let credential_like = !padding.is_empty()
+        || body
+            .iter()
+            .any(|&byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'/'))
+        || (uppercase >= 2 && lowercase >= 1);
+    shaped && credential_like
 }
 
 fn url_userinfo_open(rest: &str) -> Option<UrlState> {
@@ -1612,6 +1683,67 @@ mod tests {
     }
 
     #[test]
+    fn stream_redacts_long_pem_followed_by_split_token() {
+        let mut stream = RedactStream::with_redactor(redactor());
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".repeat(12);
+        let pem = format!("{PEM_BEGIN}PRIVATE KEY-----\n{body}\n{PEM_END}PRIVATE KEY-----");
+        assert!(pem.len() > MAX_CARRY_CHARS);
+        let mut out = stream.push(&format!("{pem}sk-"));
+        out.push_str(&stream.push("live1234567890"));
+        out.push_str(&stream.push(" done"));
+        out.push_str(&stream.finish());
+        assert_eq!(out, "<redacted><redacted> done");
+        assert!(!out.contains("live1234567890"));
+        assert!(!out.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn stream_redacts_long_url_userinfo_across_deltas() {
+        let mut stream = RedactStream::with_redactor(redactor());
+        let userinfo = format!("victim:{}", "p".repeat(300));
+        assert!(userinfo.len() > MAX_CARRY_CHARS);
+        let mut out = stream.push(&format!("https://{userinfo}"));
+        out.push_str(&stream.push("more@example.com/path done"));
+        out.push_str(&stream.finish());
+        assert_eq!(out, "<redacted> done");
+        assert!(!out.contains("victim"));
+        assert!(!out.contains("example.com"));
+    }
+
+    #[test]
+    fn stream_preserves_long_plain_url() {
+        let url = format!("https://example.com/{}", "segment/".repeat(50));
+        let mut stream = RedactStream::with_redactor(redactor());
+        let out = feed(&mut stream, &format!("see {url} end"), 23);
+        assert_eq!(out, format!("see {url} end"));
+    }
+
+    #[test]
+    fn basic_prose_is_not_redacted_while_credentials_are() {
+        let redactor = redactor();
+        for prose in [
+            "basic usage guide",
+            "Basic usage",
+            "Basic configuration is documented",
+            "Basic Authentication failed",
+        ] {
+            assert_eq!(redactor.text(prose), prose, "{prose}");
+        }
+        for credential in [
+            ["BASIC ", "dXNlcjpwYXNz+=", "=="].concat(),
+            ["Basic ", "dXNlcjpwYXNz==="].concat(),
+        ] {
+            assert_eq!(
+                redactor.text(&format!("value {credential} end")),
+                "value <redacted> end"
+            );
+            let mut stream = RedactStream::with_redactor(redactor.clone());
+            let out = feed(&mut stream, &format!("value {credential} end"), 5);
+            assert_eq!(out, "value <redacted> end");
+        }
+    }
+
+    #[test]
     fn stream_redacts_long_pem_body_split_across_deltas() {
         let mut stream = RedactStream::with_redactor(redactor());
         let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".repeat(12);
@@ -1735,11 +1867,11 @@ mod tests {
             ["eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig123456"].concat(),
             ["https://victim:", "canarypass123", "@example.com/path"].concat(),
         ];
-        for secret in secrets {
+        for (index, secret) in secrets.into_iter().enumerate() {
             assert_eq!(
                 redactor.text(&format!("value {secret} end")),
                 "value <redacted> end",
-                "{secret}"
+                "case {index}"
             );
         }
         let pgp = [
@@ -1775,10 +1907,10 @@ mod tests {
             ["eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig123456"].concat(),
             ["https://victim:", "canarypass123", "@example.com/path"].concat(),
         ];
-        for secret in secrets {
+        for (index, secret) in secrets.into_iter().enumerate() {
             let mut stream = RedactStream::with_redactor(redactor());
             let out = feed(&mut stream, &format!("value {secret} end"), 5);
-            assert_eq!(out, "value <redacted> end", "{secret}");
+            assert_eq!(out, "value <redacted> end", "case {index}");
             assert!(!out.contains("canary"), "{out}");
         }
         let pgp = [

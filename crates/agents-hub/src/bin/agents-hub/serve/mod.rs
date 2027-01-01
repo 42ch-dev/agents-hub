@@ -369,7 +369,9 @@ pub async fn run() -> Result<(), CliError> {
         loop {
             let available = match reader.fill_buf().await {
                 Ok([]) => {
-                    if !oversized && !buf.is_empty() {
+                    if oversized {
+                        let _ = lines_tx.send(IncomingLine::Oversized).await;
+                    } else if !buf.is_empty() {
                         let _ = lines_tx
                             .send(IncomingLine::Line(std::mem::take(&mut buf)))
                             .await;
@@ -420,7 +422,11 @@ pub async fn run() -> Result<(), CliError> {
                 let Some(incoming) = incoming else { break };
                 match incoming {
                     IncomingLine::Oversized => {
-                        respond(&mut tasks, &server, Value::Null, Err(RpcError::InvalidRequest));
+                        // Reply inline so an oversized final line at EOF is not aborted by shutdown.
+                        let _ = server
+                            .out
+                            .send_response(Value::Null, Err(RpcError::InvalidRequest))
+                            .await;
                     }
                     IncomingLine::Line(line) => match std::str::from_utf8(&line) {
                         Ok(line) => {

@@ -1894,6 +1894,30 @@ fn serve_accepts_exact_max_stdin_line_and_rejects_one_byte_over() {
 }
 
 #[test]
+fn serve_rejects_oversized_final_line_without_newline_at_eof() {
+    let mut serve = Serve::spawn(&[]);
+    let oversized = "A".repeat(4 * 1024 * 1024 + 32);
+    {
+        let stdin = serve.stdin.as_mut().expect("stdin open");
+        stdin
+            .write_all(oversized.as_bytes())
+            .expect("write oversized final line");
+        stdin.flush().expect("flush stdin");
+    }
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let rejected = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&Value::Null) && message.get("error").is_some())
+        .unwrap_or_else(|| panic!("oversized final line was not rejected: {messages:?}"));
+    assert_eq!(error_code(rejected), -32600, "oversized: {rejected}");
+    assert_eq!(
+        rejected["error"]["message"], "invalid request",
+        "{rejected}"
+    );
+}
+
+#[test]
 fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
     let mut serve = Serve::spawn(&[]);
     let hang_runtime = serve.register_mock("mock-concurrency-hang", Some("hang"));
