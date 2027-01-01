@@ -1047,14 +1047,8 @@ fn run_redacts_extended_secret_patterns_across_deltas() {
         let out = stdout(&output);
         let err = stderr(&output);
         for canary in canaries {
-            assert!(
-                !out.contains(canary),
-                "stdout leaked {canary}: {out}"
-            );
-            assert!(
-                !err.contains(canary),
-                "stderr leaked {canary}: {err}"
-            );
+            assert!(!out.contains(canary), "stdout leaked {canary}: {out}");
+            assert!(!err.contains(canary), "stderr leaked {canary}: {err}");
         }
         assert!(out.contains("plain"), "stdout: {out}");
         assert!(out.contains("tail"), "stdout: {out}");

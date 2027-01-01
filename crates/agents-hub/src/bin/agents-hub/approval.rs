@@ -134,11 +134,16 @@ mod tests {
         let oversized = format!("y{}\n", " ".repeat(MAX_APPROVAL_LINE_BYTES + 16));
         let (_, (first, second)) = tokio::join!(
             async {
-                writer.write_all(oversized.as_bytes()).await.expect("write oversized");
+                writer
+                    .write_all(oversized.as_bytes())
+                    .await
+                    .expect("write oversized");
                 writer.write_all(b"yes\n").await.expect("write short");
             },
             async {
-                let first = read_bounded_line(&mut reader).await.expect("read oversized");
+                let first = read_bounded_line(&mut reader)
+                    .await
+                    .expect("read oversized");
                 let second = read_bounded_line(&mut reader).await.expect("read short");
                 (first, second)
             }
@@ -172,7 +177,10 @@ mod tests {
         assert_eq!(exact.len(), max);
         let (_, accepted) = tokio::join!(
             async {
-                writer.write_all(exact.as_bytes()).await.expect("write exact");
+                writer
+                    .write_all(exact.as_bytes())
+                    .await
+                    .expect("write exact");
             },
             async { read_bounded_line(&mut reader).await.expect("read exact") }
         );
@@ -190,6 +198,9 @@ mod tests {
             },
             async { read_bounded_line(&mut reader).await.expect("read over") }
         );
-        assert!(rejected.is_none(), "257-byte line must fail closed to DenyOnce");
+        assert!(
+            rejected.is_none(),
+            "257-byte line must fail closed to DenyOnce"
+        );
     }
 }

@@ -1379,7 +1379,10 @@ fn serve_redacts_extended_secret_patterns_across_frames() {
     for canary in canaries {
         assert!(!raw.contains(canary), "stdout leaked {canary}: {raw}");
         assert!(!text.contains(canary), "text leaked {canary}: {text}");
-        assert!(!tool.contains(canary), "tool output leaked {canary}: {tool}");
+        assert!(
+            !tool.contains(canary),
+            "tool output leaked {canary}: {tool}"
+        );
     }
     assert!(raw.contains("<redacted>"), "stdout: {raw}");
     assert!(text.contains("ext-ok"), "text: {text}");
@@ -1658,7 +1661,10 @@ fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
     let raw = serve.raw_stdout();
     assert!(raw.contains("\"jsonrpc\":\"2.0\""), "raw stdout: {raw}");
     assert!(raw.contains("\"handle\":\"rt-1\""), "raw stdout: {raw}");
-    assert!(raw.contains("\"sessionId\":\"sess-1\""), "raw stdout: {raw}");
+    assert!(
+        raw.contains("\"sessionId\":\"sess-1\""),
+        "raw stdout: {raw}"
+    );
     assert!(raw.contains("\"code\":-32000"), "raw stdout: {raw}");
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
@@ -1695,10 +1701,16 @@ fn serve_redacts_split_tool_call_updates_across_frames() {
         !output.contains("sk-live1234567890"),
         "split tool token leaked: {output}"
     );
-    assert!(!output.contains("live1234567890"), "split tool token leaked: {output}");
+    assert!(
+        !output.contains("live1234567890"),
+        "split tool token leaked: {output}"
+    );
     assert!(output.contains("<redacted>"), "output: {output}");
     let raw = serve.raw_stdout();
-    assert!(!raw.contains("live1234567890"), "serve stdout leaked: {raw}");
+    assert!(
+        !raw.contains("live1234567890"),
+        "serve stdout leaked: {raw}"
+    );
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
 }
@@ -1867,10 +1879,16 @@ fn serve_accepts_exact_max_stdin_line_and_rejects_one_byte_over() {
         message.get("id") == Some(&Value::Null) && message.get("error").is_some()
     });
     assert_eq!(error_code(&rejected), -32600, "oversized: {rejected}");
-    assert_eq!(rejected["error"]["message"], "invalid request", "{rejected}");
+    assert_eq!(
+        rejected["error"]["message"], "invalid request",
+        "{rejected}"
+    );
 
     let follow = serve.call("hub/closeAll", json!({}));
-    assert!(follow.get("result").is_some(), "daemon stopped serving: {follow}");
+    assert!(
+        follow.get("result").is_some(),
+        "daemon stopped serving: {follow}"
+    );
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
 }
@@ -1892,7 +1910,10 @@ fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
     );
 
     for session in &hang_sessions {
-        serve.start_call("session/turn", json!({"session": session, "prompt": "wait"}));
+        serve.start_call(
+            "session/turn",
+            json!({"session": session, "prompt": "wait"}),
+        );
     }
     let approval_turn = serve.start_call(
         "session/turn",
@@ -1966,10 +1987,7 @@ fn serve_bounds_interned_runtimes_and_keeps_open_session_usable() {
     );
     assert!(newest.get("result").is_some(), "{newest}");
     let close = serve.call("session/close", json!({"session": session_id}));
-    assert_eq!(
-        close["result"]["reclaim"]["class"], "reclaimed",
-        "{close}"
-    );
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
 
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(30));
     assert!(status.success(), "stderr: {stderr}");
@@ -2054,8 +2072,14 @@ fn serve_discover_and_inspect_profile_report_persist_session_values() {
             }
         }
     }
-    assert!(saw_acp_false, "no registered acp row with false: {discover}");
-    assert!(saw_pi_rpc_true, "no registered pi_rpc row with true: {discover}");
+    assert!(
+        saw_acp_false,
+        "no registered acp row with false: {discover}"
+    );
+    assert!(
+        saw_pi_rpc_true,
+        "no registered pi_rpc row with true: {discover}"
+    );
 
     let close = serve.call("hub/closeAll", json!({}));
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");

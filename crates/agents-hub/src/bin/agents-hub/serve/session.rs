@@ -74,8 +74,7 @@ impl FrameStreams {
                     Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
                 );
                 let (evicted, output, diff) =
-                    self.tools
-                        .push(&id, &output, diff.as_deref(), terminal);
+                    self.tools.push(&id, &output, diff.as_deref(), terminal);
                 for tool in evicted {
                     frames.push(TurnFrame::ToolCallUpdate {
                         id: tool.id,

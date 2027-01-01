@@ -540,7 +540,8 @@ fn is_windows_root(root: &str) -> bool {
 
 fn root_prefix_ci(root: &str, rest: &str) -> bool {
     if is_windows_root(root) {
-        rest.len() <= root.len() && root.as_bytes()[..rest.len()].eq_ignore_ascii_case(rest.as_bytes())
+        rest.len() <= root.len()
+            && root.as_bytes()[..rest.len()].eq_ignore_ascii_case(rest.as_bytes())
     } else {
         root.starts_with(rest)
     }
@@ -956,8 +957,7 @@ impl Redactor {
                     continue;
                 }
             }
-            prev_boundary = !(byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'-' | b'.'));
+            prev_boundary = !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
             index += 1;
         }
         if let Some(mut buffer) = out {
@@ -1121,8 +1121,12 @@ fn is_boundary(prev: char) -> bool {
 fn path_end(input: &str, index: usize, roots: &[String]) -> Option<usize> {
     let rest = &input[index..];
     let root = roots.iter().find(|root| {
-        strip_root_prefix(rest, root)
-            .is_some_and(|after| after.chars().next().is_none_or(|ch| matches!(ch, '/' | '\\')))
+        strip_root_prefix(rest, root).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|ch| matches!(ch, '/' | '\\'))
+        })
     })?;
     let root_end = index + root.len();
     let mut end = root_end;
@@ -1625,11 +1629,7 @@ mod tests {
     #[test]
     fn stream_redacts_long_env_path_and_tokens_split_across_deltas() {
         let env = format!("env-long-canary-{}-env-tail-canary", "e".repeat(280));
-        let env_redactor = Redactor::from_parts(
-            String::new(),
-            vec![env.clone()],
-            Vec::new(),
-        );
+        let env_redactor = Redactor::from_parts(String::new(), vec![env.clone()], Vec::new());
         let mut stream = RedactStream::with_redactor(Arc::new(env_redactor));
         let out = feed(&mut stream, &format!("value {env} done"), 17);
         assert_eq!(out, "value <redacted> done");
@@ -1659,11 +1659,7 @@ mod tests {
     #[test]
     fn stream_holds_mid_word_single_char_env_prefix() {
         let env = "ABCDEFGH";
-        let text_redactor = Redactor::from_parts(
-            String::new(),
-            vec![env.to_owned()],
-            Vec::new(),
-        );
+        let text_redactor = Redactor::from_parts(String::new(), vec![env.to_owned()], Vec::new());
         assert_eq!(text_redactor.text(&format!("foo{env}")), "foo<redacted>");
 
         let mut stream = RedactStream::with_redactor(Arc::new(Redactor::from_parts(
@@ -2012,8 +2008,7 @@ mod tests {
         assert!(evicted[0].diff.is_none());
         assert!(output.is_empty());
         assert!(diff.is_none());
-        let (evicted, output, diff) =
-            tools.push("overflow-call", "live1234567890", None, false);
+        let (evicted, output, diff) = tools.push("overflow-call", "live1234567890", None, false);
         assert!(evicted.is_empty());
         assert!(output.is_empty());
         assert!(diff.is_none());

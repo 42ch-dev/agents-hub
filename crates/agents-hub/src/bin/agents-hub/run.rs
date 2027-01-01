@@ -382,10 +382,7 @@ impl Renderer {
                     let id = value["id"].as_str().unwrap_or_default().to_owned();
                     let output = value["output"].as_str().unwrap_or_default().to_owned();
                     let diff = value.get("diff").and_then(Value::as_str).map(str::to_owned);
-                    let terminal = matches!(
-                        value["status"].as_str(),
-                        Some("completed" | "failed")
-                    );
+                    let terminal = matches!(value["status"].as_str(), Some("completed" | "failed"));
                     let (evicted, output, diff) =
                         self.tools.push(&id, &output, diff.as_deref(), terminal);
                     for tool in evicted {
