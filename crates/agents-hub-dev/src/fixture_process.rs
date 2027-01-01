@@ -322,6 +322,8 @@ impl Session for LatencySession {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let notified = self.cancel_done_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
             let result = self.cancel_done.lock().await.take();
             if let Some(result) = result {
                 return result;
@@ -340,8 +342,10 @@ impl Session for LatencySession {
             && !matches!(proof.cleanup, Cleanup::Failed { .. })
         {
             Ok(proof)
-        } else {
+        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
             Err(Refusal::DescendantsAlive.into())
+        } else {
+            Err(Refusal::ReclaimUnverified.into())
         }
     }
 }
@@ -367,9 +371,7 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
         agents_hub::LeaderExit::NotObserved,
         TreeExit::Gone,
         AbortObservation::NotRequested,
-        agents_hub::Cleanup::Failed {
-            detail: "session did not run reclaim".to_owned(),
-        },
+        Cleanup::NotNeeded,
     )
 }
 

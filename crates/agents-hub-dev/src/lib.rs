@@ -635,15 +635,15 @@ impl DevAgentsHub {
         AgentsHub::close_all(hub).await
     }
 
-    /// Releases this development hub boundary, disposing the handle even when reclaim refuses.
+    /// Releases this development hub boundary.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
-        let result = AgentsHub::close(hub).await;
+        AgentsHub::close(hub).await?;
         this.dispose();
-        result
+        Ok(())
     }
 }
 
@@ -798,9 +798,9 @@ impl DevSession {
             return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
-        let result = Session::close(session).await;
+        let proof = Session::close(session).await?;
         this.dispose();
-        result
+        Ok(proof)
     }
 }
 
