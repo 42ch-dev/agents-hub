@@ -1035,11 +1035,7 @@ mod fixtures {
             self.probe_calls.fetch_add(1, Ordering::SeqCst);
             let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(current, Ordering::SeqCst);
-            let permit = self
-                .gate
-                .acquire()
-                .await
-                .expect("probe gate stays open");
+            let permit = self.gate.acquire().await.expect("probe gate stays open");
             drop(permit);
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let support = self.support();

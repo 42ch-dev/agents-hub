@@ -792,10 +792,9 @@ pub(crate) fn clone_refused(error: &Refused) -> Refused {
     Refused {
         code: error.code,
         message: error.message.clone(),
-        source: error
-            .source
-            .as_deref()
-            .and_then(|source| clone_refused_source(source as &(dyn Error + Send + Sync + 'static))),
+        source: error.source.as_deref().and_then(|source| {
+            clone_refused_source(source as &(dyn Error + Send + Sync + 'static))
+        }),
         prompt_dispatched: error.prompt_dispatched,
     }
 }
@@ -1320,20 +1319,12 @@ pub fn sanitize_untrusted_detail(raw: &str) -> Option<String> {
         }
         if upstream_token_is_sensitive(token) || compact_token_is_sensitive(token) {
             parts.push("[redacted]".to_owned());
-            apply_scheme_redaction(
-                scheme_redaction(token),
-                &mut redact_next,
-                &mut redact_quote,
-            );
+            apply_scheme_redaction(scheme_redaction(token), &mut redact_next, &mut redact_quote);
         } else {
             if upstream_token_is_bare_sensitive_key(token) {
                 redact_next = true;
             }
-            apply_scheme_redaction(
-                scheme_redaction(token),
-                &mut redact_next,
-                &mut redact_quote,
-            );
+            apply_scheme_redaction(scheme_redaction(token), &mut redact_next, &mut redact_quote);
             redacted_only = false;
             parts.push(token.to_owned());
         }
@@ -1702,7 +1693,8 @@ mod tests {
         assert!(!sanitized.contains("secret-value"));
         assert!(!sanitized.contains("abc123"));
         assert!(sanitized.contains("[redacted]"));
-        let query = "https://fixture.invalid/v1?code=429;api_key=secret-value&authorization=Bearer abc123";
+        let query =
+            "https://fixture.invalid/v1?code=429;api_key=secret-value&authorization=Bearer abc123";
         assert_eq!(sanitize_upstream_detail(query), None);
     }
 
@@ -1731,7 +1723,12 @@ mod tests {
         let raw = "failed \u{2066}opaque\u{2069} \u{061C}tail\u{00AD} \u{E0001}tag";
         let sanitized = sanitize_upstream_detail(raw).expect("detail remains");
         for ch in [
-            '\u{2066}', '\u{2069}', '\u{061C}', '\u{00AD}', '\u{E0001}', '\u{2067}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{061C}',
+            '\u{00AD}',
+            '\u{E0001}',
+            '\u{2067}',
         ] {
             assert!(
                 !sanitized.contains(ch),

@@ -6,12 +6,12 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, ContentBlock, Driver, DriverId, FailureStage,
-    FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
-    PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit,
-    TurnOutcome, TurnRequest, VerifiedRuntime, same_transport,
+    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, ContentBlock, Driver, DriverId,
+    FailureStage, FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog,
+    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport,
+    ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy,
+    Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
+    Transport, TreeExit, TurnOutcome, TurnRequest, VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -3668,7 +3668,10 @@ async fn close_all_keeps_failed_session_tracked_for_retry() {
     let error = hub.close_all().await.expect_err("one session fails close");
     assert_eq!(error.code, Refusal::ReclaimUnverified);
     assert_eq!(closed.load(Ordering::SeqCst), 1);
-    let proof = hub.close_all().await.expect("retry closes remaining session");
+    let proof = hub
+        .close_all()
+        .await
+        .expect("retry closes remaining session");
     assert_eq!(closed.load(Ordering::SeqCst), 2);
     assert_eq!(
         proof.cleanup,

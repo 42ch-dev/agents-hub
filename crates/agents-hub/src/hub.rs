@@ -1169,7 +1169,8 @@ impl AgentsHub {
                     };
                     match result {
                         Ok(proof) => {
-                            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
+                            let mut sessions =
+                                self.sessions.lock().expect("session tracker poisoned");
                             if sessions
                                 .get(&id)
                                 .is_some_and(|current| current.ptr_eq(&weak))
@@ -1196,8 +1197,7 @@ impl AgentsHub {
         if let Some(error) = first_error {
             return Err(error);
         }
-        let proofs: Vec<crate::supervise::ReclaimProof> =
-            proofs.into_iter().flatten().collect();
+        let proofs: Vec<crate::supervise::ReclaimProof> = proofs.into_iter().flatten().collect();
         let proof = crate::supervise::aggregate_reclaim_proofs(&proofs);
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
@@ -3579,10 +3579,7 @@ mod tests {
         };
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(
-            hub.sessions
-                .lock()
-                .expect("session tracker poisoned")
-                .len(),
+            hub.sessions.lock().expect("session tracker poisoned").len(),
             1
         );
         let proof = hub.close_all().await.expect("empty close_all");
