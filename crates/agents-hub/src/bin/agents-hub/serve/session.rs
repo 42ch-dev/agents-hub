@@ -9,32 +9,36 @@ use std::time::Duration;
 
 use agents_hub::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, ContentBlock, ModelSelection,
-    PermissionMode, Refusal, Refused, Session, SessionOptions, SessionProfile, TurnFrame,
-    TurnRequest,
+    PermissionMode, Refusal, Refused, Session, SessionOptions, SessionProfile, ToolCallStatus,
+    TurnFrame, TurnRequest,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::Server;
 use super::rpc::{
     ApprovalChannel, RpcError, optional_str, optional_u64, params_object, required_str,
 };
 use super::views::{capability_view, model_view, reclaim_view};
-use crate::redact::RedactStream;
+use crate::redact::{RedactStream, Redactor, ToolStreamMap};
 
 /// Default wait for a client approval response.
 const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 
-/// Streamed text/thought carry buffers for one session.
+/// Streamed text/thought/tool carry buffers for one session.
 struct FrameStreams {
     text: RedactStream,
     thought: RedactStream,
+    tools: ToolStreamMap,
 }
 
 impl FrameStreams {
     fn new() -> Self {
+        let redactor = Redactor::shared();
         Self {
-            text: RedactStream::new(),
-            thought: RedactStream::new(),
+            text: RedactStream::with_redactor(Arc::clone(&redactor)),
+            thought: RedactStream::with_redactor(Arc::clone(&redactor)),
+            tools: ToolStreamMap::new(redactor),
         }
     }
 
@@ -56,15 +60,50 @@ impl FrameStreams {
                     vec![TurnFrame::Thought { delta }]
                 }
             }
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
+                let mut frames = self.take_stream_frames();
+                let terminal = matches!(
+                    status,
+                    Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+                );
+                let (evicted, output, diff) =
+                    self.tools.push(&id, &output, diff.as_deref(), terminal);
+                for tool in evicted {
+                    frames.push(TurnFrame::ToolCallUpdate {
+                        id: tool.id,
+                        output: tool.output,
+                        status: None,
+                        is_error: None,
+                        exit_code: None,
+                        diff: tool.diff,
+                    });
+                }
+                frames.push(TurnFrame::ToolCallUpdate {
+                    id,
+                    output,
+                    status,
+                    is_error,
+                    exit_code,
+                    diff,
+                });
+                frames
+            }
             other => {
-                let mut frames = self.take_frames();
+                let mut frames = self.take_stream_frames();
                 frames.push(other);
                 frames
             }
         }
     }
 
-    fn take_frames(&mut self) -> Vec<TurnFrame> {
+    fn take_stream_frames(&mut self) -> Vec<TurnFrame> {
         let mut frames = Vec::new();
         let text = self.text.finish();
         if !text.is_empty() {
@@ -76,6 +115,21 @@ impl FrameStreams {
         }
         frames
     }
+
+    fn take_frames(&mut self) -> Vec<TurnFrame> {
+        let mut frames = self.take_stream_frames();
+        for tool in self.tools.flush_all() {
+            frames.push(TurnFrame::ToolCallUpdate {
+                id: tool.id,
+                output: tool.output,
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: tool.diff,
+            });
+        }
+        frames
+    }
 }
 
 /// One open session owned by the server.
@@ -84,6 +138,7 @@ pub struct SessionEntry {
     pub(crate) profile: SessionProfile,
     pub(crate) busy: AtomicBool,
     frames: Mutex<FrameStreams>,
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Approval handler that brokers decisions over `session/approval_request`.
@@ -246,14 +301,13 @@ impl Server {
         if let Some(cwd) = cwd {
             options = options.with_cwd(PathBuf::from(cwd));
         }
-        let model_effort = model
-            .as_ref()
-            .and_then(|selection| selection.reasoning_effort.clone());
         if let Some(model) = model {
             options = options.with_model(Some(model));
         }
-        if let Some(effort) = effort.map(str::to_owned).or(model_effort) {
-            options = options.with_reasoning_effort(Some(effort));
+        // `model.reasoning_effort` stays in `ModelSelection`; only the top-level
+        // `effort` parameter sets the session option.
+        if let Some(effort) = effort {
+            options = options.with_reasoning_effort(Some(effort.to_owned()));
         }
         if let Some(ms) = timeout_ms {
             options = options.with_timeout(Some(Duration::from_millis(ms)));
@@ -266,6 +320,11 @@ impl Server {
             ));
             options = options.with_approval_handler(Some(handler));
         }
+        let slot = self
+            .session_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::InvalidParams("too many active sessions"))?;
         let session: Arc<dyn Session> = Arc::from(self.hub.open_session(&runtime, options).await?);
         let capabilities = session.capabilities();
         let entry = Arc::new(SessionEntry {
@@ -273,6 +332,7 @@ impl Server {
             profile,
             busy: AtomicBool::new(false),
             frames: Mutex::new(FrameStreams::new()),
+            _slot: slot,
         });
         self.sessions
             .lock()

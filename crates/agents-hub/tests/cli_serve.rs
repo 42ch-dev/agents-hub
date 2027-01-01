@@ -1322,6 +1322,89 @@ fn serve_redacts_long_split_canaries_across_frames() {
 }
 
 #[test]
+fn serve_redacts_extended_secret_patterns_across_frames() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "extended-patterns-acp",
+        r#"
+    const payload = [
+      "ext-ok ",
+      "github_pat_" + "abcdefgh12345678 ",
+      "AIza" + "SyDummyCanary1234567890 ",
+      "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.sig123456 ",
+      "Bearer " + "abc+def=ghi~jkl ",
+      "https://user:" + "pass@example.com/x ",
+      "tail",
+    ].join("");
+    for (let i = 0; i < payload.length; i += 5) text(payload.slice(i, i + 5));
+    const call = "extended-call-1";
+    update({ sessionUpdate: "tool_call", toolCallId: call, title: "Extended tool", name: "read_file", rawInput: {} });
+    for (let i = 0; i < payload.length; i += 5) {
+      update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "in_progress", content: [{ type: "content", content: { type: "text", text: payload.slice(i, i + 5) } }] });
+    }
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed", content: [] });
+"#,
+    );
+    let canaries = [
+        "abcdefgh12345678",
+        "SyDummyCanary1234567890",
+        "hbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiJjYW5hcnkifQ",
+        "sig123456",
+        "abc+def=ghi~jkl",
+        "user:pass",
+        "pass@example.com",
+    ];
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "extended-patterns", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "extended patterns"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    let tool: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "tool_call_update")
+        .filter_map(|frame| frame["output"].as_str())
+        .collect();
+    let raw = serve.raw_stdout();
+    for canary in canaries {
+        assert!(!raw.contains(canary), "stdout leaked {canary}: {raw}");
+        assert!(!text.contains(canary), "text leaked {canary}: {text}");
+        assert!(
+            !tool.contains(canary),
+            "tool output leaked {canary}: {tool}"
+        );
+    }
+    assert!(raw.contains("<redacted>"), "stdout: {raw}");
+    assert!(text.contains("ext-ok"), "text: {text}");
+    assert!(text.contains("tail"), "text: {text}");
+    assert!(text.contains("<redacted>"), "text: {text}");
+    assert!(tool.contains("ext-ok"), "tool: {tool}");
+    assert!(tool.contains("tail"), "tool: {tool}");
+    assert!(tool.contains("<redacted>"), "tool: {tool}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    for canary in canaries {
+        assert!(
+            !remaining.contains(canary),
+            "remaining leaked {canary}: {remaining}"
+        );
+    }
+}
+
+#[test]
 fn serve_cancel_fails_pending_approval_promptly() {
     let mut serve = Serve::spawn(&[]);
     let runtime = serve.register_mock("mock-cancel-approval", Some("permission-stuck"));
@@ -1413,4 +1496,639 @@ fn serve_maps_errors_and_sanitizes_refusals() {
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
+}
+
+fn write_acp_script(dir: &tempfile::TempDir, name: &str, prompt_body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!(
+        r#"#!/usr/bin/env node
+"use strict";
+let buffer = "";
+let currentModel = "mock-model";
+function modelConfigOptions() {{
+  return [{{
+    id: "model", name: "Model", category: "model", type: "select",
+    currentValue: currentModel,
+    options: [{{ value: "mock-model", name: "Mock Model" }}],
+  }}];
+}}
+function send(message) {{ process.stdout.write(JSON.stringify(message) + "\n"); }}
+function reply(id, result) {{ send({{ jsonrpc: "2.0", id, result }}); }}
+function update(update) {{ send({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "mock-session", update }} }}); }}
+function text(value) {{ update({{ sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: value }} }}); }}
+function handle(message) {{
+  if (message.id !== undefined && message.method === undefined) return;
+  const {{ id, method }} = message;
+  if (method === undefined) return;
+  if (method === "initialize") {{ reply(id, {{ protocolVersion: 1, agentCapabilities: {{ promptCapabilities: {{ image: true }} }} }}); return; }}
+  if (method === "session/new") {{ reply(id, {{ sessionId: "mock-session", configOptions: modelConfigOptions() }}); return; }}
+  if (method === "session/set_config_option") {{
+    const raw = message.params && message.params.value;
+    const next = typeof raw === "string" ? raw : raw && raw.value;
+    if (typeof next === "string") currentModel = next;
+    reply(id, {{ configOptions: modelConfigOptions() }});
+    return;
+  }}
+  if (method === "session/prompt") {{
+    {prompt_body}
+    reply(id, {{ stopReason: "end_turn" }});
+    return;
+  }}
+  if (method === "session/cancel") return;
+  if (id !== undefined) reply(id, {{}});
+}}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {{
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    try {{ handle(JSON.parse(line)); }} catch {{}}
+  }}
+}});
+"#
+    );
+    let path = dir.path().join(name);
+    std::fs::write(&path, script).expect("write acp script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_str().expect("utf8 script path").to_owned()
+}
+
+fn write_effort_acp_script(dir: &tempfile::TempDir, name: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = r#"#!/usr/bin/env node
+"use strict";
+let buffer = "";
+function configOptions() {
+  return [
+    {
+      id: "model", name: "Model", category: "model", type: "select",
+      currentValue: "mock-model",
+      options: [{ value: "mock-model", name: "Mock Model" }],
+    },
+    {
+      id: "thought_level", name: "Thought level", type: "select",
+      currentValue: "low",
+      options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }],
+    },
+  ];
+}
+function send(message) { process.stdout.write(JSON.stringify(message) + "\n"); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+function handle(message) {
+  if (message.id !== undefined && message.method === undefined) return;
+  const { id, method } = message;
+  if (method === undefined) return;
+  if (method === "initialize") { reply(id, { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); return; }
+  if (method === "session/new") { reply(id, { sessionId: "effort-session", configOptions: configOptions() }); return; }
+  if (method === "session/set_config_option") { reply(id, { configOptions: configOptions() }); return; }
+  if (method === "session/prompt") { reply(id, { stopReason: "end_turn" }); return; }
+  if (method === "session/cancel") return;
+  if (id !== undefined) reply(id, {});
+}
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    try { handle(JSON.parse(line)); } catch {}
+  }
+});
+"#;
+    let path = dir.path().join(name);
+    std::fs::write(&path, script).expect("write effort acp script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_str().expect("utf8 script path").to_owned()
+}
+
+fn register_temp_acp(serve: &mut Serve, id: &str, program: &str) -> String {
+    let response = serve.call(
+        "hub/registerAcpAgent",
+        json!({"id": id, "program": program}),
+    );
+    response["result"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("register failed: {response}"))
+        .to_owned()
+}
+
+#[test]
+fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[
+        ("SKIP_AUTH", "1"),
+        ("AUTH_DEBUG", "0"),
+        ("KEYMAP", "us"),
+        ("AUTH_SESSION_ID", "sess-1"),
+        ("API_KEY", "rt-1"),
+    ]);
+    serve.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hub/registerAcpAgent",
+        "params": {"id": "env-envelope", "program": fixture},
+    }));
+    let registered = serve.wait_response(&json!(1), Duration::from_secs(10));
+    assert_eq!(registered["jsonrpc"], "2.0", "{registered}");
+    assert_eq!(registered["id"], 1, "{registered}");
+    assert_eq!(registered["result"]["handle"], "rt-1", "{registered}");
+    let runtime = registered["result"]["handle"]
+        .as_str()
+        .expect("runtime handle")
+        .to_owned();
+
+    let open = serve.call("session/open", json!({"runtime": runtime}));
+    assert_eq!(open["jsonrpc"], "2.0", "{open}");
+    assert_eq!(open["result"]["sessionId"], "sess-1", "{open}");
+    assert_eq!(open["result"]["runtime"], runtime, "{open}");
+
+    let missing = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-missing", "profile": "agentic"}),
+    );
+    assert_eq!(missing["jsonrpc"], "2.0", "{missing}");
+    assert_eq!(missing["error"]["code"], -32000, "{missing}");
+
+    let close = serve.call("session/close", json!({"session": "sess-1"}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let raw = serve.raw_stdout();
+    assert!(raw.contains("\"jsonrpc\":\"2.0\""), "raw stdout: {raw}");
+    assert!(raw.contains("\"handle\":\"rt-1\""), "raw stdout: {raw}");
+    assert!(
+        raw.contains("\"sessionId\":\"sess-1\""),
+        "raw stdout: {raw}"
+    );
+    assert!(raw.contains("\"code\":-32000"), "raw stdout: {raw}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_redacts_split_tool_call_updates_across_frames() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "split-tool-acp",
+        r#"
+    const call = "split-call-1";
+    update({ sessionUpdate: "tool_call", toolCallId: call, title: "Split tool", name: "read_file", rawInput: {} });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "in_progress", content: [{ type: "content", content: { type: "text", text: "sk-" } }] });
+    update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed", content: [{ type: "content", content: { type: "text", text: "live1234567890" } }] });
+"#,
+    );
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "split-tool", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "split"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let frames = serve.frames(&session_id);
+    let output: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "tool_call_update")
+        .filter_map(|frame| frame["output"].as_str())
+        .collect();
+    assert!(
+        !output.contains("sk-live1234567890"),
+        "split tool token leaked: {output}"
+    );
+    assert!(
+        !output.contains("live1234567890"),
+        "split tool token leaked: {output}"
+    );
+    assert!(output.contains("<redacted>"), "output: {output}");
+    let raw = serve.raw_stdout();
+    assert!(
+        !raw.contains("live1234567890"),
+        "serve stdout leaked: {raw}"
+    );
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_redacts_malicious_pem_payload_promptly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_acp_script(
+        &dir,
+        "pem-payload-acp",
+        r#"
+    text("-----BEGIN \n".repeat(80000));
+"#,
+    );
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "pem-payload", &script);
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let started = Instant::now();
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "pem"}),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "1 MiB PEM payload redaction stalled: {elapsed:?}"
+    );
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert_eq!(text, "-----BEGIN \n".repeat(80_000));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+fn run_bin_with_stdin(args: &[&str], input: Option<&str>) -> std::process::Output {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(bin());
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command.spawn().expect("spawn agents-hub");
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for agents-hub")
+}
+
+#[test]
+fn serve_session_open_accepts_model_reasoning_effort_and_top_level_effort() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_effort_acp_script(&dir, "effort-acp");
+    let mut serve = Serve::spawn(&[]);
+    let runtime = register_temp_acp(&mut serve, "mock-effort", &script);
+    let mut opens = Vec::new();
+    for extra in [
+        json!({"model": {"modelId": "mock-model", "reasoningEffort": "high"}}),
+        json!({"effort": "high"}),
+    ] {
+        let mut params = json!({"runtime": runtime});
+        if let (Some(object), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        opens.push(serve.call("session/open", params));
+    }
+    for open in &opens {
+        if let Some(session_id) = open["result"]["sessionId"].as_str() {
+            let close = serve.call("session/close", json!({"session": session_id}));
+            assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+        }
+    }
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    for open in &opens {
+        assert!(
+            open["result"]["sessionId"].is_string(),
+            "session/open failed: {open}"
+        );
+    }
+    let _ = dir;
+}
+
+#[test]
+fn serve_rejects_oversized_stdin_line_and_keeps_serving() {
+    let mut serve = Serve::spawn(&[]);
+    let pad = "A".repeat(4 * 1024 * 1024 + 32);
+    serve.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "hub/closeAll",
+        "params": {"pad": pad},
+    }));
+    let follow_id = serve.start_call("hub/closeAll", json!({}));
+    let first = serve.next_message(Duration::from_secs(30));
+    let second = serve.next_message(Duration::from_secs(30));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let messages = [first, second];
+    let rejected = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&Value::Null) && message.get("error").is_some())
+        .unwrap_or_else(|| panic!("oversized line was not rejected: {messages:?}"));
+    let code = error_code(rejected);
+    assert!(
+        code == -32700 || code == -32600,
+        "unexpected oversized rejection code {code}: {rejected}"
+    );
+    let follow = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&follow_id))
+        .unwrap_or_else(|| panic!("daemon stopped serving: {messages:?}"));
+    assert!(follow.get("result").is_some(), "follow-up failed: {follow}");
+}
+
+#[test]
+fn serve_accepts_exact_max_stdin_line_and_rejects_one_byte_over() {
+    let max_line_bytes = 4 * 1024 * 1024;
+    let make_line = |id: u64, content_bytes: usize| {
+        let template = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "hub/closeAll",
+            "params": {"pad": ""},
+        });
+        let template_len = serde_json::to_string(&template).expect("template").len();
+        let pad = "A".repeat(content_bytes - template_len);
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "hub/closeAll",
+            "params": {"pad": pad},
+        }))
+        .expect("line");
+        assert_eq!(line.len(), content_bytes);
+        line
+    };
+    let mut serve = Serve::spawn(&[]);
+    let accepted_id = json!(9001);
+    serve.send_line(&make_line(9001, max_line_bytes));
+    let accepted = serve.wait_response(&accepted_id, Duration::from_secs(30));
+    assert_eq!(
+        accepted["result"]["reclaim"]["class"], "reclaimed",
+        "exact max line rejected: {accepted}"
+    );
+
+    serve.send_line(&make_line(9002, max_line_bytes + 1));
+    let rejected = serve.wait_for(Duration::from_secs(30), |message| {
+        message.get("id") == Some(&Value::Null) && message.get("error").is_some()
+    });
+    assert_eq!(error_code(&rejected), -32600, "oversized: {rejected}");
+    assert_eq!(
+        rejected["error"]["message"], "invalid request",
+        "{rejected}"
+    );
+
+    let follow = serve.call("hub/closeAll", json!({}));
+    assert!(
+        follow.get("result").is_some(),
+        "daemon stopped serving: {follow}"
+    );
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_rejects_oversized_final_line_without_newline_at_eof() {
+    let mut serve = Serve::spawn(&[]);
+    let oversized = "A".repeat(4 * 1024 * 1024 + 32);
+    {
+        let stdin = serve.stdin.as_mut().expect("stdin open");
+        stdin
+            .write_all(oversized.as_bytes())
+            .expect("write oversized final line");
+        stdin.flush().expect("flush stdin");
+    }
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let rejected = messages
+        .iter()
+        .find(|message| message.get("id") == Some(&Value::Null) && message.get("error").is_some())
+        .unwrap_or_else(|| panic!("oversized final line was not rejected: {messages:?}"));
+    assert_eq!(error_code(rejected), -32600, "oversized: {rejected}");
+    assert_eq!(
+        rejected["error"]["message"], "invalid request",
+        "{rejected}"
+    );
+}
+
+#[test]
+fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
+    let mut serve = Serve::spawn(&[]);
+    let hang_runtime = serve.register_mock("mock-concurrency-hang", Some("hang"));
+    let approval_runtime = serve.register_mock("mock-concurrency-approval", Some("permission"));
+    let ok_runtime = serve.register_mock("mock-concurrency-ok", Some("ok"));
+
+    let mut hang_sessions = Vec::new();
+    for _ in 0..7 {
+        hang_sessions.push(serve.open_mock_session(&hang_runtime, json!({})));
+    }
+    let approval_session = serve.open_mock_session(
+        &approval_runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
+    );
+
+    for session in &hang_sessions {
+        serve.start_call(
+            "session/turn",
+            json!({"session": session, "prompt": "wait"}),
+        );
+    }
+    let approval_turn = serve.start_call(
+        "session/turn",
+        json!({"session": approval_session, "prompt": "Use the tool"}),
+    );
+    let approval = serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+
+    // All eight in-flight slots are occupied: a ninth request is refused.
+    let ninth = serve.call("session/open", json!({"runtime": ok_runtime}));
+
+    // Approval responses route synchronously outside the dispatch bound.
+    let approval_id = approval["id"].clone();
+    serve.respond(&approval_id, json!("deny_once"));
+    let finished = serve.wait_response(&approval_turn, Duration::from_secs(10));
+    let reopened = serve.call("session/open", json!({"runtime": ok_runtime}));
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(15));
+    assert!(status.success(), "stderr: {stderr}");
+    assert_eq!(error_code(&ninth), -32602, "ninth: {ninth}");
+    assert_eq!(
+        ninth["error"]["message"], "too many concurrent requests",
+        "{ninth}"
+    );
+    assert!(
+        finished.get("result").is_some() || finished.get("error").is_some(),
+        "approval turn: {finished}"
+    );
+    assert!(reopened.get("result").is_some(), "reopened: {reopened}");
+}
+
+#[test]
+fn serve_bounds_interned_runtimes_and_keeps_open_session_usable() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-runtime-bound", Some("ok"));
+    assert_eq!(runtime, "rt-1");
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+
+    for index in 2..=257 {
+        let registered = serve.call(
+            "hub/registerAcpAgent",
+            json!({"id": format!("mock-runtime-{index}"), "program": fixture}),
+        );
+        assert_eq!(
+            registered["result"]["handle"],
+            format!("rt-{index}"),
+            "{registered}"
+        );
+    }
+
+    let evicted = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-1", "profile": "agentic"}),
+    );
+    assert_eq!(error_code(&evicted), -32000, "{evicted}");
+    assert_eq!(
+        evicted["error"]["data"]["refusal"], "UNKNOWN_RUNTIME",
+        "{evicted}"
+    );
+
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(
+        current["result"]["modelId"], "mock-model",
+        "open session unusable after runtime eviction: {current}"
+    );
+    let newest = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-257", "profile": "agentic"}),
+    );
+    assert!(newest.get("result").is_some(), "{newest}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(30));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_bounds_active_sessions() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-session-bound", Some("ok"));
+    let mut sessions = Vec::new();
+    for _ in 0..16 {
+        sessions.push(serve.open_mock_session(&runtime, json!({})));
+    }
+    let refused = serve.call("session/open", json!({"runtime": runtime}));
+    let close = serve.call("session/close", json!({"session": sessions[0]}));
+    let reopened = serve.call("session/open", json!({"runtime": runtime}));
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(30));
+    assert!(status.success(), "stderr: {stderr}");
+    assert_eq!(error_code(&refused), -32602, "refused: {refused}");
+    assert_eq!(
+        refused["error"]["message"], "too many active sessions",
+        "{refused}"
+    );
+    assert_eq!(
+        close["result"]["reclaim"]["class"], "reclaimed",
+        "close: {close}"
+    );
+    assert!(reopened.get("result").is_some(), "reopened: {reopened}");
+}
+
+#[test]
+fn serve_profile_binding_view_emits_supports_persist_session() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-persist-session", Some("ok"));
+    let inspect = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    assert!(
+        inspect["result"]["supportsPersistSession"].is_boolean(),
+        "inspect: {inspect}"
+    );
+}
+
+#[test]
+fn serve_discover_and_inspect_profile_report_persist_session_values() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-binding-persist", Some("ok"));
+    let inspect = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let row = &inspect["result"];
+    assert_eq!(row["binding"], "acp", "{inspect}");
+    assert_eq!(row["profile"], "agentic", "{inspect}");
+    assert_eq!(row["status"], "ready", "{inspect}");
+    assert_eq!(row["reason"], "none", "{inspect}");
+    assert_eq!(row["driver"], "acp", "{inspect}");
+    assert_eq!(row["supportsPersistSession"], json!(false), "{inspect}");
+
+    let discover = serve.call("hub/discover", json!({"loginShell": false}));
+    let entries = discover["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+    let mut saw_acp_false = false;
+    let mut saw_pi_rpc_true = false;
+    for entry in entries {
+        let bindings = entry["profileBindings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("profileBindings missing: {entry}"));
+        for binding in bindings {
+            let persist = binding["supportsPersistSession"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("supportsPersistSession must be boolean: {binding}"));
+            if binding["driver"] == json!("acp") && !persist {
+                saw_acp_false = true;
+            }
+            if binding["driver"] == json!("pi_rpc") && persist {
+                saw_pi_rpc_true = true;
+            }
+        }
+    }
+    assert!(
+        saw_acp_false,
+        "no registered acp row with false: {discover}"
+    );
+    assert!(
+        saw_pi_rpc_true,
+        "no registered pi_rpc row with true: {discover}"
+    );
+
+    let close = serve.call("hub/closeAll", json!({}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn run_approval_fails_closed_on_oversized_stdin_line() {
+    let fixture = mock_acp();
+    let base = [
+        "run",
+        "--acp",
+        &fixture,
+        "--acp-arg",
+        "permission",
+        "--permission",
+        "interactive",
+        "Use the tool",
+    ];
+    let oversized = format!("y{}\n", " ".repeat(1024));
+    let output = run_bin_with_stdin(&base, Some(&oversized));
+    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "stderr: {stderr_text}");
+    assert!(stdout_text.contains("denied"), "stdout: {stdout_text}");
+    assert!(!stdout_text.contains("approved"), "stdout: {stdout_text}");
 }

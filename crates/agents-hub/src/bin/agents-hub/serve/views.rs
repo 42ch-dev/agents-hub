@@ -45,29 +45,58 @@ pub fn structured_shot_view(support: StructuredShotSupport) -> Value {
 
 /// Projects one `(binding, profile)` adaptation row without host details.
 pub fn profile_binding_view(row: &ProfileBindingAdaptation) -> Value {
+    // Every field is destructured explicitly. The trailing `..` is required
+    // because the kernel record is `#[non_exhaustive]` across crates; a new
+    // field must still be added to this projection.
+    let ProfileBindingAdaptation {
+        binding,
+        profile,
+        status,
+        reason,
+        driver,
+        support,
+        supports_model_selection,
+        supports_model_provider,
+        supports_reasoning_effort,
+        supports_service_tier,
+        supports_multimodal,
+        supports_steering,
+        supports_sandbox_policy,
+        supports_instructions,
+        supports_persist_session,
+        supports_max_turns,
+        supports_session_env,
+        supports_set_model,
+        supports_interactive_approval,
+        pure_reasoning_support,
+        structured_shot_support,
+        host_auth,
+        ..
+    } = row;
     json!({
-        "binding": row.binding,
-        "profile": row.profile.as_str(),
-        "status": row.status.as_str(),
-        "reason": row.reason.as_str(),
-        "driver": row.driver.map(driver_literal),
-        "capabilities": capability_view(row.support.to_capabilities()),
-        "supportsModelSelection": row.supports_model_selection,
-        "supportsModelProvider": row.supports_model_provider,
-        "supportsReasoningEffort": row.supports_reasoning_effort,
-        "supportsServiceTier": row.supports_service_tier,
-        "supportsMultimodal": row.supports_multimodal,
-        "supportsSteering": row.supports_steering,
-        "supportsSandboxPolicy": row.supports_sandbox_policy,
-        "supportsInstructions": row.supports_instructions,
-        "supportsMaxTurns": row.supports_max_turns,
-        "supportsSessionEnv": row.supports_session_env,
-        "supportsSetModel": row.supports_set_model,
-        "supportsInteractiveApproval": row.supports_interactive_approval,
-        "support": capability_support_view(row.support),
-        "pureReasoningSupport": pure_reasoning_view(row.pure_reasoning_support),
-        "structuredShotSupport": structured_shot_view(row.structured_shot_support),
-        "hostAuth": row.host_auth.as_str(),
+        "binding": binding,
+        "profile": profile.as_str(),
+        "status": status.as_str(),
+        "reason": reason.as_str(),
+        "driver": driver.map(driver_literal),
+        "capabilities": capability_view(support.to_capabilities()),
+        "supportsModelSelection": supports_model_selection,
+        "supportsModelProvider": supports_model_provider,
+        "supportsReasoningEffort": supports_reasoning_effort,
+        "supportsServiceTier": supports_service_tier,
+        "supportsMultimodal": supports_multimodal,
+        "supportsSteering": supports_steering,
+        "supportsSandboxPolicy": supports_sandbox_policy,
+        "supportsInstructions": supports_instructions,
+        "supportsPersistSession": supports_persist_session,
+        "supportsMaxTurns": supports_max_turns,
+        "supportsSessionEnv": supports_session_env,
+        "supportsSetModel": supports_set_model,
+        "supportsInteractiveApproval": supports_interactive_approval,
+        "support": capability_support_view(*support),
+        "pureReasoningSupport": pure_reasoning_view(*pure_reasoning_support),
+        "structuredShotSupport": structured_shot_view(*structured_shot_support),
+        "hostAuth": host_auth.as_str(),
     })
 }
 
@@ -228,5 +257,59 @@ fn reclaim_class_literal(class: ReclaimClass) -> &'static str {
         ReclaimClass::DescendantsAlive => "descendants_alive",
         ReclaimClass::Unverified => "unverified",
         _ => "unverified",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agents_hub::{
+        AdaptationReason, AdaptationStatus, CapabilitySupport, HostAuthStatus, SessionProfile,
+    };
+
+    fn row(driver: Option<DriverId>, persist_session: bool) -> ProfileBindingAdaptation {
+        let (status, reason) = if driver.is_some() {
+            (AdaptationStatus::Ready, AdaptationReason::None)
+        } else {
+            (
+                AdaptationStatus::Unadapted,
+                AdaptationReason::DriverNotRegistered,
+            )
+        };
+        ProfileBindingAdaptation::new(
+            "agentic".to_owned(),
+            SessionProfile::Agentic,
+            status,
+            reason,
+            driver,
+            CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            HostAuthStatus::Unobserved,
+        )
+        .with_supports_persist_session(persist_session)
+    }
+
+    #[test]
+    fn profile_binding_view_projects_persist_session_and_unregistered_driver() {
+        let enabled = profile_binding_view(&row(Some(DriverId::Acp), true));
+        assert_eq!(enabled["driver"], json!("acp"));
+        assert_eq!(enabled["supportsPersistSession"], json!(true));
+
+        let disabled = profile_binding_view(&row(Some(DriverId::Acp), false));
+        assert_eq!(disabled["driver"], json!("acp"));
+        assert_eq!(disabled["supportsPersistSession"], json!(false));
+
+        let unregistered = profile_binding_view(&row(None, false));
+        assert_eq!(unregistered["driver"], Value::Null);
+        assert_eq!(unregistered["status"], json!("unadapted"));
+        assert_eq!(unregistered["reason"], json!("driver_not_registered"));
+        assert_eq!(unregistered["supportsPersistSession"], json!(false));
     }
 }
