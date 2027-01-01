@@ -514,7 +514,6 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
-    assert!(!driver.supports_catalog(CatalogSource::OmpRpcAvailableModels));
     assert!(!driver.advertises_session_models());
     assert!(driver.protocol_has_no_listing());
     assert!(driver.supports_model_selection());

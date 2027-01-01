@@ -4192,7 +4192,6 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     let driver = DshDriver::new();
     assert!(driver.supports_model_selection());
 
-    // Default (no options.model) uses --dump-config result and inherits the caller env unchanged.
     let default_dir = root.path().join("default");
     fs::create_dir_all(&default_dir).expect("default dir");
     fs::write(default_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -4225,7 +4224,6 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close default session");
 
-    // Explicit provider+model skips --dump-config and inherits the caller env unchanged.
     let explicit_dir = root.path().join("explicit");
     fs::create_dir_all(&explicit_dir).expect("explicit dir");
     fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -4395,11 +4393,13 @@ async fn dsh_driver_sends_reasoning_effort_and_refuses_service_tier() {
     assert_eq!(error.code, Refusal::Unsupported);
 }
 
-#[tokio::test]
-async fn claude_driver_passes_model_free_effort_without_model_flag() {
-    let _lock = lock_env();
-    let root = tempfile::tempdir().expect("temp root");
-    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+fn claude_fixture_run(
+    root: &Path,
+    scenario: &str,
+) -> (RuntimeRegistry, agents_hub::RuntimeHandle, PathBuf) {
+    let bin_dir = root.join(format!("bin-{scenario}"));
+    fs::create_dir_all(&bin_dir).expect("fixture bin dir");
+    let exe = copy_fixture_bin(&bin_dir, "claude", env!("CARGO_BIN_EXE_claude-fixture"));
     let registry = RuntimeRegistry::new();
     let verified = agents_hub::VerifiedRuntime::verify(
         "claude".to_owned(),
@@ -4416,202 +4416,130 @@ async fn claude_driver_passes_model_free_effort_without_model_flag() {
     )
     .expect("verified claude fixture");
     let handle = registry.issue(verified);
-    let run_dir = root.path().join("run-no-model");
+    let run_dir = root.join(format!("run-{scenario}"));
     fs::create_dir_all(&run_dir).expect("run dir");
     fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
-    let session = ClaudeDriver
-        .open(
-            &handle,
-            &registry,
-            SessionOptions::new(&run_dir).with_reasoning_effort(Some("high".to_owned())),
-        )
-        .await
-        .expect("open claude session with model-free effort");
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello".to_owned(),
-            },
-            &mut recorder,
-        )
-        .await
-        .expect("effort turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
+    (registry, handle, run_dir)
+}
+
+fn recorded_claude_args(dir: &Path) -> Vec<String> {
     let args: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
+        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
     )
     .expect("args json");
-    let args: Vec<&str> = args
-        .as_array()
+    args.as_array()
         .expect("args array")
         .iter()
         .filter_map(serde_json::Value::as_str)
-        .collect();
-    let idx = args
-        .iter()
-        .position(|arg| *arg == "--effort")
-        .expect("--effort flag passed without a model");
-    assert_eq!(args.get(idx + 1).copied(), Some("high"));
-    assert!(!args.contains(&"--model"), "no model flag without a model");
-    session.close().await.expect("close claude session");
+        .map(str::to_owned)
+        .collect()
 }
 
 #[tokio::test]
-async fn claude_driver_passes_effort_flag_and_rejects_unsupported_overrides() {
+async fn claude_driver_model_and_effort_flags_round_trip_and_refuse_unsupported_overrides() {
     let _lock = lock_env();
+    assert!(ClaudeDriver.supports_model_selection());
     assert!(ClaudeDriver.supports_reasoning_effort());
     assert!(!ClaudeDriver.supports_service_tier());
     let root = tempfile::tempdir().expect("temp root");
-    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
-    let registry = RuntimeRegistry::new();
-    let verified = agents_hub::VerifiedRuntime::verify(
-        "claude".to_owned(),
-        vec![ProfileBinding::new(
-            "agentic".to_owned(),
-            vec![SessionProfile::Agentic],
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Claude,
-                args: Vec::new(),
-            },
-        )],
-        None,
-        &exe,
-    )
-    .expect("verified claude fixture");
-    let handle = registry.issue(verified);
-    let run_dir = root.path().join("run");
-    fs::create_dir_all(&run_dir).expect("run dir");
-    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
-    let options = SessionOptions::new(&run_dir).with_model(Some(
-        ModelSelection::new("claude-sonnet-4-20250514".to_owned())
-            .with_reasoning_effort(Some("high".to_owned())),
-    ));
-    let session = ClaudeDriver
-        .open(&handle, &registry, options)
-        .await
-        .expect("open claude session with effort");
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello".to_owned(),
-            },
-            &mut recorder,
-        )
-        .await
-        .expect("effort turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    let args: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
-    )
-    .expect("args json");
-    let args: Vec<&str> = args
-        .as_array()
-        .expect("args array")
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    let idx = args
-        .iter()
-        .position(|arg| *arg == "--effort")
-        .expect("--effort flag passed to claude fixture");
-    assert_eq!(args.get(idx + 1).copied(), Some("high"));
-    session.close().await.expect("close claude session");
-
-    let tier_dir = root.path().join("run-tier");
-    fs::create_dir_all(&tier_dir).expect("tier dir");
-    let error = ClaudeDriver
-        .open(
-            &handle,
-            &registry,
-            SessionOptions::new(&tier_dir).with_model(Some(
+    let cases = [
+        (
+            "model",
+            Some(ModelSelection::new("claude-sonnet-4-20250514".to_owned()).with_provider(None)),
+            None,
+            "--model",
+            "claude-sonnet-4-20250514",
+            false,
+        ),
+        (
+            "model-effort",
+            Some(
                 ModelSelection::new("claude-sonnet-4-20250514".to_owned())
-                    .with_service_tier(Some("priority".to_owned())),
-            )),
-        )
-        .await
-        .err()
-        .expect("service tier must refuse");
-    assert_eq!(error.code, Refusal::Unsupported);
+                    .with_reasoning_effort(Some("high".to_owned())),
+            ),
+            None,
+            "--effort",
+            "high",
+            false,
+        ),
+        (
+            "model-free-effort",
+            None,
+            Some("high"),
+            "--effort",
+            "high",
+            true,
+        ),
+    ];
+    for (scenario, model, model_free_effort, flag, expected, forbid_model) in cases {
+        let (registry, handle, run_dir) = claude_fixture_run(root.path(), scenario);
+        let mut options = SessionOptions::new(&run_dir);
+        if let Some(model) = model {
+            options = options.with_model(Some(model));
+        }
+        if let Some(effort) = model_free_effort {
+            options = options.with_reasoning_effort(Some(effort.to_owned()));
+        }
+        let session = ClaudeDriver
+            .open(&handle, &registry, options)
+            .await
+            .unwrap_or_else(|error| panic!("open claude session {scenario}: {error:?}"));
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("claude turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let args = recorded_claude_args(&run_dir);
+        let idx = args
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{scenario}: {flag} flag passed to claude fixture"));
+        assert_eq!(
+            args.get(idx + 1).map(String::as_str),
+            Some(expected),
+            "{scenario}"
+        );
+        if forbid_model {
+            assert!(
+                !args.iter().any(|arg| arg == "--model"),
+                "{scenario}: no model flag without a model"
+            );
+        }
+        session.close().await.expect("close claude session");
+    }
 
-    let bad_dir = root.path().join("run-bad-effort");
-    fs::create_dir_all(&bad_dir).expect("bad dir");
-    let error = ClaudeDriver
-        .open(
-            &handle,
-            &registry,
-            SessionOptions::new(&bad_dir).with_model(Some(
-                ModelSelection::new("claude-sonnet-4-20250514".to_owned())
-                    .with_reasoning_effort(Some("bad effort".to_owned())),
-            )),
-        )
-        .await
-        .err()
-        .expect("invalid effort must refuse");
-    assert_eq!(error.code, Refusal::InvalidInput);
-}
-
-#[tokio::test]
-async fn claude_driver_supports_model_selection_and_passes_model_flag() {
-    let _lock = lock_env();
-    let root = tempfile::tempdir().expect("temp root");
-    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
-    let registry = RuntimeRegistry::new();
-    let verified = agents_hub::VerifiedRuntime::verify(
-        "claude".to_owned(),
-        vec![ProfileBinding::new(
-            "agentic".to_owned(),
-            vec![SessionProfile::Agentic],
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Claude,
-                args: Vec::new(),
-            },
-        )],
-        None,
-        &exe,
-    )
-    .expect("verified claude fixture");
-    let handle = registry.issue(verified);
-    assert!(ClaudeDriver.supports_model_selection());
-
-    let run_dir = root.path().join("run");
-    fs::create_dir_all(&run_dir).expect("run dir");
-    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
-    let options = SessionOptions::new(&run_dir).with_model(Some(
-        ModelSelection::new("claude-sonnet-4-20250514".to_owned()).with_provider(None),
-    ));
-    let session = ClaudeDriver
-        .open(&handle, &registry, options)
-        .await
-        .expect("open claude session with model");
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello".to_owned(),
-            },
-            &mut recorder,
-        )
-        .await
-        .expect("turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    let args: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
-    )
-    .expect("args json");
-    let args: Vec<&str> = args
-        .as_array()
-        .expect("args array")
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    let idx = args
-        .iter()
-        .position(|arg| *arg == "--model")
-        .expect("--model flag passed to claude fixture");
-    assert_eq!(args.get(idx + 1).copied(), Some("claude-sonnet-4-20250514"));
-    session.close().await.expect("close claude session");
+    for (scenario, model, expected) in [
+        (
+            "service-tier",
+            ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                .with_service_tier(Some("priority".to_owned())),
+            Refusal::Unsupported,
+        ),
+        (
+            "bad-effort",
+            ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                .with_reasoning_effort(Some("bad effort".to_owned())),
+            Refusal::InvalidInput,
+        ),
+    ] {
+        let (registry, handle, run_dir) = claude_fixture_run(root.path(), scenario);
+        let error = ClaudeDriver
+            .open(
+                &handle,
+                &registry,
+                SessionOptions::new(&run_dir).with_model(Some(model)),
+            )
+            .await
+            .err()
+            .expect("unsupported claude override must refuse");
+        assert_eq!(error.code, expected, "{scenario}");
+    }
 }
 
 #[tokio::test]

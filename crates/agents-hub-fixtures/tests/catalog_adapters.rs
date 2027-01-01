@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
 use agents_hub::{
-    AcpDriver, AgentsHub, CatalogBinding, CatalogSource, Driver, ModelCatalog, ModelInfo,
-    ProfileBinding, ProviderInfo, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
-    readonly_reason,
+    AcpDriver, AgentsHub, CatalogBinding, CatalogSource, ModelCatalog, ModelInfo, ProfileBinding,
+    ProviderInfo, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime, readonly_reason,
 };
 
 const SENTINEL_ENV: &[(&str, &str)] = &[
@@ -511,11 +510,6 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
 async fn acp_driver_accepts_no_catalog_sources_and_hub_cli_catalogs_are_driver_independent() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
-
-    let driver = AcpDriver::new();
-    assert!(!driver.supports_catalog(CatalogSource::KimiProviderList));
-    assert!(!driver.supports_catalog(CatalogSource::OpencodeModels));
-    assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
 
     let other_record = root.path().join("other-record");
     let output = format!("cat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON");

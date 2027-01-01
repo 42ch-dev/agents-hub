@@ -89,7 +89,4 @@ async fn unsupported_and_unbound_catalogs_refuse_without_spawning() {
             "{entry_id} refused catalog must not spawn"
         );
     }
-
-    assert!(DshDriver::new().supports_catalog(CatalogSource::DshDumpConfig));
-    assert!(!DshDriver::new().supports_catalog(CatalogSource::CodexModelList));
 }
