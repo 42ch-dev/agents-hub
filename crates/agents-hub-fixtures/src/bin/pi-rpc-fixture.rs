@@ -78,6 +78,7 @@ fn main() {
     let mut duplicate_abort_mode = false;
     let mut late_prompt_count = 0u8;
     let mut late_abort_a: Option<Value> = None;
+    let mut late_steer_a: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -92,8 +93,57 @@ fn main() {
         append_line(&cwd.join("fixture-commands.log"), &line);
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
         let id = object.get("id").cloned().unwrap_or(Value::Null);
+        if scenario == "stale-abort-after-turn"
+            && kind != "abort"
+            && let Some(abort_id) = late_abort_a.take()
+        {
+            send_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": abort_id,
+                    "command": "abort",
+                    "success": true
+                }),
+            );
+        }
+        if scenario == "late-steer-reply"
+            && !matches!(kind, "steer" | "abort")
+            && let Some(steer_id) = late_steer_a.take()
+        {
+            send_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": steer_id,
+                    "command": "steer",
+                    "success": true,
+                    "data": {"disposition": "queued"}
+                }),
+            );
+        }
         match kind {
             "get_state" => match scenario.as_str() {
+                frame if frame.starts_with("auth-frame-") => {
+                    let marker = match &frame["auth-frame-".len()..] {
+                        "unauthorized" => "Unauthorized",
+                        "invalid-api-key" => "invalid api key",
+                        "missing-api-key" => "missing api key",
+                        "authentication-failed" => "authentication failed",
+                        "login" => "run pi /login",
+                        _ => "unknown",
+                    };
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_state",
+                            "success": false,
+                            "error": marker
+                        }),
+                    );
+                }
                 "malformed-handshake" | "oversized-line" | "hang-handshake" => {}
                 "wrong-id" => send_line(
                     &mut out,
@@ -144,23 +194,28 @@ fn main() {
                         "data": {"sessionId": "fixture", "isStreaming": true}
                     }),
                 ),
-                _ => send_line(
-                    &mut out,
-                    &json!({
-                        "type": "response",
-                        "id": id,
-                        "command": "get_state",
-                        "success": true,
-                        "data": {
-                            "sessionId": active_session,
-                            "isStreaming": false,
-                            "model": {
-                                "id": active_model,
-                                "provider": active_provider
+                _ => {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "sessionId": active_session,
+                                "isStreaming": false,
+                                "model": {
+                                    "id": active_model,
+                                    "provider": active_provider
+                                }
                             }
-                        }
-                    }),
-                ),
+                        }),
+                    );
+                    if scenario == "fast-exit" {
+                        std::process::exit(0);
+                    }
+                }
             },
             "get_available_models" => send_line(
                 &mut out,
@@ -446,6 +501,53 @@ fn main() {
                             &mut out,
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
+                    }
+                    "stale-abort-after-turn" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": "cancel-ready"
+                                }
+                            }),
+                        );
+                    }
+                    "late-steer-reply" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": "ready"
+                                }
+                            }),
+                        );
+                        cancel_mode = true;
                     }
                     "cancel" => {
                         send_line(
@@ -738,6 +840,10 @@ fn main() {
                     &cwd.join("fixture-steers.log"),
                     &json!({"message": message}).to_string(),
                 );
+                if scenario == "late-steer-reply" {
+                    late_steer_a = Some(id);
+                    continue;
+                }
                 send_line(
                     &mut out,
                     &json!({
@@ -767,7 +873,10 @@ fn main() {
                 }
             }
             "abort" => {
-                if scenario == "cancel-late-reply" {
+                if scenario == "stale-abort-after-turn" {
+                    late_abort_a = Some(id);
+                    send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                } else if scenario == "cancel-late-reply" {
                     if late_abort_a.is_none() && late_prompt_count == 1 {
                         late_abort_a = Some(id);
                         send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));

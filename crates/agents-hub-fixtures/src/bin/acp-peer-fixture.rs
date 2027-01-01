@@ -25,22 +25,42 @@ use agent_client_protocol::{Agent, Client, Result, Stdio};
 
 #[derive(Clone, Copy, Debug)]
 enum Plan {
-    Echo { frames: usize, bytes: usize },
+    Echo {
+        frames: usize,
+        bytes: usize,
+    },
     Stream,
-    Permission,
-    Hang { ignore_cancel: bool },
-    Slow { seconds: u64 },
-    Child { seconds: u64 },
+    Permission {
+        allow_once: bool,
+        allow_always: bool,
+    },
+    Hang {
+        ignore_cancel: bool,
+    },
+    Slow {
+        seconds: u64,
+    },
+    Child {
+        seconds: u64,
+    },
     Silent,
-    DelayInit { millis: u64 },
-    DelayNew { millis: u64 },
+    DelayInit {
+        millis: u64,
+    },
+    DelayNew {
+        millis: u64,
+    },
     StallInit,
-    Version { version: u16 },
+    Version {
+        version: u16,
+    },
     Malformed,
     Eof,
     LoadSession,
     OversizedLine,
-    PaddedInit { bytes: usize },
+    PaddedInit {
+        bytes: usize,
+    },
     Rich,
     PromptError,
 }
@@ -144,7 +164,18 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
             "stream" => Plan::Stream,
             "rich" => Plan::Rich,
             "prompt-error" => Plan::PromptError,
-            "permission" => Plan::Permission,
+            "permission" => Plan::Permission {
+                allow_once: true,
+                allow_always: false,
+            },
+            "permission-allow-always-only" => Plan::Permission {
+                allow_once: false,
+                allow_always: true,
+            },
+            "permission-with-always" => Plan::Permission {
+                allow_once: true,
+                allow_always: true,
+            },
             "silent" => Plan::Silent,
             "delay-init" => Plan::DelayInit {
                 millis: tokens
@@ -250,6 +281,7 @@ struct State {
     pending: Mutex<Option<agent_client_protocol::v1::Responder<PromptResponse>>>,
     pid_file: Option<PathBuf>,
     prompts_file: Option<PathBuf>,
+    permissions_file: Option<PathBuf>,
 }
 
 fn first_initialize_id() -> String {
@@ -329,34 +361,54 @@ fn handle_prompt(
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
             Ok(())
         }
-        Plan::Permission => {
+        Plan::Permission {
+            allow_once,
+            allow_always,
+        } => {
             cx.clone().spawn(async move {
                 let mut fields = ToolCallUpdateFields::default();
                 fields.title = Some("Run the fixture tool".to_owned());
                 fields.name = Some("fixture.tool".to_owned());
-                let options = vec![
-                    PermissionOption::new("deny-once", "Deny", PermissionOptionKind::RejectOnce),
-                    PermissionOption::new(
+                let mut options = vec![PermissionOption::new(
+                    "deny-once",
+                    "Deny",
+                    PermissionOptionKind::RejectOnce,
+                )];
+                if allow_once {
+                    options.push(PermissionOption::new(
                         "allow-once",
                         "Allow once",
                         PermissionOptionKind::AllowOnce,
-                    ),
-                ];
+                    ));
+                }
+                if allow_always {
+                    options.push(PermissionOption::new(
+                        "allow-always",
+                        "Allow always",
+                        PermissionOptionKind::AllowAlways,
+                    ));
+                }
                 let request = RequestPermissionRequest::new(
                     session_id,
                     ToolCallUpdate::new("fixture-call-1", fields),
                     options,
                 );
-                let stop = match cx.send_request(request).block_task().await {
+                let selected = match cx.send_request(request).block_task().await {
                     Ok(response) => match response.outcome {
-                        RequestPermissionOutcome::Selected(selected)
-                            if selected.option_id.0.as_ref() == "allow-once" =>
-                        {
-                            StopReason::EndTurn
+                        RequestPermissionOutcome::Selected(selected) => {
+                            Some(selected.option_id.0.as_ref().to_owned())
                         }
-                        _ => StopReason::Cancelled,
+                        _ => None,
                     },
-                    Err(_) => StopReason::Cancelled,
+                    Err(_) => None,
+                };
+                if let Some(path) = &state.permissions_file {
+                    record_line(path, &format!("selected={}", selected.as_deref().unwrap_or("cancelled")));
+                }
+                let stop = match selected.as_deref() {
+                    Some("allow-once") if allow_once => StopReason::EndTurn,
+                    Some("allow-always") if allow_always => StopReason::EndTurn,
+                    _ => StopReason::Cancelled,
                 };
                 responder.respond(PromptResponse::new(stop))?;
                 Ok(())
@@ -579,6 +631,7 @@ async fn run() -> Result<()> {
         pending: Mutex::new(None),
         pid_file,
         prompts_file: std::env::var_os("FIXTURE_PROMPTS_FILE").map(PathBuf::from),
+        permissions_file: std::env::var_os("FIXTURE_PERMISSIONS_FILE").map(PathBuf::from),
     });
     let prompt_state = state.clone();
     let cancel_state = state.clone();

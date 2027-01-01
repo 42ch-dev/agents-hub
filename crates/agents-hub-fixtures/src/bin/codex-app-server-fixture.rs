@@ -1530,6 +1530,25 @@ async fn run_plan(
             }
             std::future::pending::<()>().await;
         }
+        "stubborn-child" => {
+            let child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("trap '' TERM; exec /bin/sleep 30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("fixture stubborn child");
+            if let Some(path) = pid_file {
+                let _ = std::fs::write(path, format!("{}\n{}\n", std::process::id(), child.id()));
+            }
+            children.lock().await.push(child);
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            if let Some(path) = plan_file {
+                let _ = std::fs::write(path, "stubborn-child-ready");
+            }
+            std::future::pending::<()>().await;
+        }
         "ignore-term" => std::future::pending::<()>().await,
         "protocol-error" => {
             send_bytes(writer, b"{not-json}\n".to_vec()).await;
