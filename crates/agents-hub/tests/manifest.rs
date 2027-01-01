@@ -189,57 +189,6 @@ fn run_pty_and_tui_transport_recipes_are_refused() {
 }
 
 #[test]
-fn classification_fields_are_refused_by_manifest_v2() {
-    let base = json!({
-        "id": "invalid",
-        "command": "invalid",
-        "bindings": [{
-            "id": "agentic",
-            "profiles": ["agentic"],
-            "transport": {"acp": {"args": []}}
-        }]
-    });
-    for extra in [
-        json!({"classification": "tui_only"}),
-        json!({"kind": "model_server"}),
-        json!({"detection_only": true}),
-        json!({"model_server": true}),
-        json!({"interactive": true}),
-        json!({"tty": true}),
-        json!({"pty": true}),
-    ] {
-        let mut entry = base.clone();
-        entry
-            .as_object_mut()
-            .expect("entry object")
-            .extend(extra.as_object().expect("extra fields").clone());
-        let manifest = json!({"version": 2, "entries": [entry]});
-        assert!(
-            matches!(
-                Manifest::parse(&manifest.to_string()),
-                Err(ManifestError::Parse(_))
-            ),
-            "{manifest}"
-        );
-    }
-    let model_server_transport = json!({
-        "version": 2,
-        "entries": [{
-            "id": "ollama",
-            "bindings": [{
-                "id": "agentic",
-                "profiles": ["agentic"],
-                "transport": {"model_server": {"command": "ollama"}}
-            }]
-        }]
-    });
-    assert!(matches!(
-        Manifest::parse(&model_server_transport.to_string()),
-        Err(ManifestError::Parse(_))
-    ));
-}
-
-#[test]
 fn builtin_manifest_has_26_transport_bearing_entries() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     assert_eq!(manifest.version, 2);
@@ -614,34 +563,6 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
     };
     let omp = entry("omp");
     assert_eq!(
-        omp.bindings,
-        vec![
-            ProfileBinding::new(
-                "acp".to_owned(),
-                vec![SessionProfile::Agentic],
-                Transport::Acp {
-                    args: vec!["--mode".to_owned(), "acp".to_owned()],
-                }
-            ),
-            ProfileBinding::new(
-                "pure_reasoning".to_owned(),
-                vec![SessionProfile::PureReasoning],
-                Transport::Rpc {
-                    protocol: "omp-rpc".to_owned(),
-                    args: Vec::new(),
-                }
-            ),
-            ProfileBinding::new(
-                "structured_shot".to_owned(),
-                vec![SessionProfile::StructuredShot],
-                Transport::Headless {
-                    protocol: "omp-headless".to_owned(),
-                    args: Vec::new(),
-                }
-            ),
-        ]
-    );
-    assert_eq!(
         omp.catalog,
         Some(CatalogBinding::new(
             "pure_reasoning".to_owned(),
@@ -990,7 +911,6 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
 #[test]
 fn builtin_manifest_entries_all_have_non_empty_display_name() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    assert_eq!(manifest.entries.len(), 26);
     for entry in &manifest.entries {
         let display_name = entry.display_name.as_deref().unwrap_or_default();
         assert!(

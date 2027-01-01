@@ -254,7 +254,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         );
     };
 
-    // Row 1: probe failed payload is never forwarded and outranks a missing driver.
     check(
         &empty,
         &Discovered::ProbeFailed(leak.to_owned()),
@@ -272,7 +271,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
         StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
-    // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
         &empty,
         &Discovered::UntrustedFile(leak.to_owned()),
@@ -290,7 +288,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
         StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
-    // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
         check(
             &empty,
@@ -310,7 +307,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
         );
     }
-    // Row 4: registered driver without an installed runtime.
     check(
         &registered,
         &Discovered::NotInstalled,
@@ -325,7 +321,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         stub_pure_reasoning,
         stub_structured_shot,
     );
-    // Row 5: a registered driver with an installed runtime is ready.
     check(
         &registered,
         &verified(),
@@ -591,38 +586,6 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
 }
 
 #[test]
-fn classify_surfaces_driver_multimodal_and_steering_support() {
-    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    let opencode = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.id == "opencode")
-        .expect("opencode manifest entry")
-        .clone();
-    let hub = AgentsHub::with_drivers(
-        vec![Arc::new(StubDriver {
-            transport: Transport::Acp {
-                args: vec!["--stub".to_owned()],
-            },
-            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
-            multimodal: true,
-            steering: true,
-            ..StubDriver::default()
-        })],
-        std::env::temp_dir(),
-    );
-    let adaptation = classify(
-        &opencode,
-        &Discovered::Verified(RuntimeHandle::mint()),
-        &hub,
-    );
-    assert_eq!(adaptation.profile_bindings.len(), 1);
-    assert!(adaptation.profile_bindings[0].supports_multimodal);
-    assert!(adaptation.profile_bindings[0].supports_steering);
-}
-
-#[test]
 fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let opencode = manifest
@@ -643,6 +606,8 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
             },
             projection_flags: true,
             persist_session: true,
+            multimodal: true,
+            steering: true,
             ..StubDriver::default()
         })],
         std::env::temp_dir(),
@@ -660,6 +625,8 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     assert!(row.supports_session_env);
     assert!(row.supports_set_model);
     assert!(row.supports_interactive_approval);
+    assert!(row.supports_multimodal);
+    assert!(row.supports_steering);
 
     let denied_hub = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
@@ -676,6 +643,8 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     );
     assert!(!denied.profile_bindings[0].supports_interactive_approval);
     assert!(!denied.profile_bindings[0].supports_persist_session);
+    assert!(!denied.profile_bindings[0].supports_multimodal);
+    assert!(!denied.profile_bindings[0].supports_steering);
 
     let legacy = ProfileBindingAdaptation::new(
         "agentic".to_owned(),
@@ -716,42 +685,4 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     assert!(built.supports_session_env);
     assert!(built.supports_set_model);
     assert!(built.supports_interactive_approval);
-}
-
-#[test]
-fn classify_adaptation_reflects_persist_session_support() {
-    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    let opencode = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.id == "opencode")
-        .expect("opencode manifest entry")
-        .clone();
-    let transport = Transport::Acp {
-        args: vec!["--persist".to_owned()],
-    };
-    let supported = AgentsHub::with_drivers(
-        vec![Arc::new(StubDriver {
-            transport: transport.clone(),
-            persist_session: true,
-            ..StubDriver::default()
-        })],
-        std::env::temp_dir(),
-    );
-    let unsupported = AgentsHub::with_drivers(
-        vec![Arc::new(StubDriver {
-            transport,
-            ..StubDriver::default()
-        })],
-        std::env::temp_dir(),
-    );
-    let verified = Discovered::Verified(RuntimeHandle::mint());
-    assert!(
-        classify(&opencode, &verified, &supported).profile_bindings[0].supports_persist_session
-    );
-    assert!(
-        !classify(&opencode, &verified, &unsupported).profile_bindings[0].supports_persist_session
-    );
-    let empty = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    assert!(!classify(&opencode, &verified, &empty).profile_bindings[0].supports_persist_session);
 }

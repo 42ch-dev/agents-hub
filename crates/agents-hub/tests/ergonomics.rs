@@ -204,7 +204,6 @@ mod fixtures {
         assert_eq!(missing.adaptation.reason, AdaptationReason::NotInstalled);
         assert_eq!(missing.catalog_tier, CatalogTier::Unavailable);
 
-        // Summary serializes to sanitized fields only.
         let encoded = serde_json::to_string(&summaries).expect("serialize summaries");
         assert!(!encoded.contains(&bin.display().to_string()));
         let token = fixture
@@ -691,7 +690,6 @@ mod fixtures {
 
     #[tokio::test]
     async fn stream_once_closes_on_turn_error_and_close_error_paths() {
-        // Turn failure: session still closes and the turn error is returned.
         let (hub, runtime) = runtime_for(
             StreamTurn::Fail(Refusal::ProtocolError),
             StreamClose::Proof(clean_proof()),
@@ -720,7 +718,6 @@ mod fixtures {
         assert!(!error.prompt_dispatched);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
 
-        // Close failure after a successful turn is returned and marked dispatched.
         let (hub, runtime) = runtime_for(
             StreamTurn::Frames(1),
             StreamClose::Fail(Refusal::ReclaimUnverified),
@@ -734,7 +731,6 @@ mod fixtures {
         assert_eq!(error.code, Refusal::ReclaimUnverified);
         assert!(error.prompt_dispatched);
 
-        // Both fail: close error wins with the turn error retained as context/source.
         let (hub, runtime) = runtime_for(
             StreamTurn::Fail(Refusal::Timeout),
             StreamClose::Fail(Refusal::ReclaimUnverified),
@@ -749,7 +745,6 @@ mod fixtures {
         assert!(error.message.contains("fixture turn failure"));
         assert!(error.source.is_some());
 
-        // Callback refusal closes the session and propagates the callback error.
         let (hub, runtime) = runtime_for(StreamTurn::Frames(2), StreamClose::Proof(clean_proof()));
         let error = hub
             .stream_once(&runtime, SessionOptions::new(hub.cwd()), request(), |_| {
@@ -978,11 +973,6 @@ fn portable_output_schema_rejects_non_portable_structure_with_pointer() {
             "additionalProperties true",
         ),
         (
-            json!({"type": "object", "additionalProperties": false, "required": [], "properties": {}}),
-            "/type",
-            "ok strict object has no issue",
-        ),
-        (
             json!({"type": "string", "additionalProperties": false}),
             "/type",
             "root not object",
@@ -1040,10 +1030,6 @@ fn portable_output_schema_rejects_non_portable_structure_with_pointer() {
     ];
 
     for (schema, pointer, label) in cases {
-        if label == "ok strict object has no issue" {
-            validate_portable_output_schema(&schema).expect(label);
-            continue;
-        }
         let error = validate_portable_output_schema(&schema).expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(

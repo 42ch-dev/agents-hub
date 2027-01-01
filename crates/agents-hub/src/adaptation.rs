@@ -868,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_catalog_and_precedence_follow_discovery_and_driver_metadata() {
+    fn classify_ready_multi_binding_orders_supported_profiles() {
         let hub = AgentsHub::with_drivers(
             vec![
                 Arc::new(StubDriver {
@@ -908,40 +908,6 @@ mod tests {
             ready.catalog_source,
             Some(CatalogSource::OmpRpcAvailableModels)
         );
-
-        let not_installed = classify(&entry, &Discovered::NotInstalled, &hub);
-        assert_eq!(not_installed.status, AdaptationStatus::Unadapted);
-        assert_eq!(not_installed.reason, AdaptationReason::NotInstalled);
-        assert!(
-            not_installed
-                .profile_bindings
-                .iter()
-                .all(|row| row.status == AdaptationStatus::Unadapted
-                    && row.reason == AdaptationReason::NotInstalled)
-        );
-        assert!(!not_installed.catalog_available);
-        assert_eq!(not_installed.catalog_source, None);
-        assert_eq!(not_installed.catalog_tier, CatalogTier::Unavailable);
-        assert_eq!(
-            not_installed.catalog_reason,
-            Some(CatalogReason::RuntimeUnverified)
-        );
-
-        let probe_failed = classify(
-            &entry,
-            &Discovered::ProbeFailed("/secret/path".to_owned()),
-            &hub,
-        );
-        assert_eq!(probe_failed.status, AdaptationStatus::ProbeFailed);
-        assert_eq!(probe_failed.reason, AdaptationReason::DiscoveryProbeFailed);
-        assert!(!probe_failed.catalog_available);
-        let untrusted = classify(
-            &entry,
-            &Discovered::UntrustedFile("/secret/path".to_owned()),
-            &hub,
-        );
-        assert_eq!(untrusted.status, AdaptationStatus::ProbeFailed);
-        assert_eq!(untrusted.reason, AdaptationReason::UntrustedFile);
     }
 
     fn single_binding_entry(catalog: Option<CatalogBinding>) -> Entry {
