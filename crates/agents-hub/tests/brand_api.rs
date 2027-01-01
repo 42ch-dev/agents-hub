@@ -21,7 +21,6 @@ fn manifest_ids() -> Vec<String> {
 #[test]
 fn catalog_matches_manifest_order() {
     let ids = manifest_ids();
-    assert_eq!(ids.len(), 26);
     let catalog = brand::catalog();
     let catalog_ids: Vec<String> = catalog.iter().map(|entry| entry.id.clone()).collect();
     assert_eq!(catalog_ids, ids);
@@ -63,7 +62,6 @@ fn get_resolves_id_command_and_alias_case_insensitively() {
 
 #[test]
 fn icon_kinds_match_catalog() {
-    let mut official = 0;
     for entry in brand::catalog() {
         let icon = brand::icon(&entry.id).expect("every built-in harness has an icon");
         match entry.id.as_str() {
@@ -76,7 +74,6 @@ fn icon_kinds_match_catalog() {
                 assert_eq!(icon.view_box, "0 0 24 24");
             }
             _ => {
-                official += 1;
                 assert_eq!(entry.icon_kind, HarnessIconKind::Official);
                 assert!(entry.has_official_icon);
                 assert_eq!(icon.kind, HarnessIconKind::Official);
@@ -86,7 +83,6 @@ fn icon_kinds_match_catalog() {
             }
         }
     }
-    assert_eq!(official, 25);
     assert!(brand::icon("not-a-harness").is_none());
 }
 

@@ -1133,10 +1133,7 @@ mod tests {
         let catalog = sanitize_providers(invalid_only);
         assert!(catalog.providers.is_empty());
         assert_eq!(catalog.dropped_count, 2);
-    }
 
-    #[test]
-    fn parse_flat_model_lines_trims_and_skips_only_the_first_line_header() {
         let providers =
             parse_flat_model_lines(b"\n  MODEL  \n  model-a  \nModel\nMODEL\nmodel-b\n")
                 .expect("flat with header");
@@ -1731,45 +1728,25 @@ deepseek       bad model                 1M       1M       no        no\n",
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn list_cli_recipes_skips_empty_providers_and_refuses_all_empty() {
+    async fn list_cli_recipes_falls_through_invalid_recipes_and_returns_last_refusal() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_script(
             dir.path(),
-            "empty-then-good",
-            "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf '\\n'; fi\n",
-        );
-        let runtime = verified_runtime(&script);
-        let empty_flat = CliRecipe::new(vec!["blank".to_owned()], CatalogParser::FlatModelLines)
-            .with_provider_kind(ProviderKind::HostManaged);
-        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
-        let catalog = list_cli_recipes(&runtime, &[empty_flat.clone(), good])
-            .await
-            .expect("empty first recipe falls through");
-        assert_eq!(catalog.providers[0].id, "openai");
-
-        let error = list_cli_recipes(&runtime, &[empty_flat])
-            .await
-            .expect_err("empty output is not a catalog");
-        assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "catalog CLI output has no models");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn list_cli_recipes_falls_through_all_invalid_and_banner_output() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = write_script(
-            dir.path(),
-            "invalid-then-good",
+            "recipes",
             "case \"$1\" in\n\
              good) printf 'openai/gpt-5\\n' ;;\n\
+             blank) printf '\\n' ;;\n\
              banner) printf 'Welcome to Kimi\\n' ;;\n\
              unsafe) printf 'openai/access:token\\n' ;;\n\
              pi-invalid) printf 'provider       model                     context  max-out  thinking  images\\ndeepseek       bad model                 1M       1M       no        no\\n' ;;\n\
-             *) printf 'bad model\\n' ;;\n\
+             invalid) printf 'bad model\\n' ;;\n\
+             *) printf 'no slash here\\n' ;;\n\
              esac\n",
         );
         let runtime = verified_runtime(&script);
+        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let empty_flat = CliRecipe::new(vec!["blank".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
         let invalid_flat =
             CliRecipe::new(vec!["invalid".to_owned()], CatalogParser::FlatModelLines)
                 .with_provider_kind(ProviderKind::HostManaged);
@@ -1777,43 +1754,40 @@ deepseek       bad model                 1M       1M       no        no\n",
             .with_provider_kind(ProviderKind::HostManaged);
         let unsafe_slash = CliRecipe::new(vec!["unsafe".to_owned()], CatalogParser::LinesSlash);
         let pi_invalid = CliRecipe::new(vec!["pi-invalid".to_owned()], CatalogParser::PiListModels);
-        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let bad_slash = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::LinesSlash);
+        let tsv_bad = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::TsvModelDisplay)
+            .with_provider_kind(ProviderKind::HostManaged);
+
         let catalog = list_cli_recipes(
             &runtime,
             &[
+                empty_flat.clone(),
                 invalid_flat.clone(),
                 banner_flat.clone(),
                 unsafe_slash.clone(),
                 pi_invalid.clone(),
-                good,
+                good.clone(),
             ],
         )
         .await
-        .expect("all-invalid and banner-only recipes fall through");
+        .expect("invalid recipes fall through");
         assert_eq!(catalog.providers[0].id, "openai");
 
-        for recipe in [invalid_flat, banner_flat, unsafe_slash, pi_invalid] {
+        for recipe in [
+            empty_flat,
+            invalid_flat,
+            banner_flat,
+            unsafe_slash,
+            pi_invalid,
+        ] {
             let error = list_cli_recipes(&runtime, std::slice::from_ref(&recipe))
                 .await
                 .expect_err("all-invalid recipe output refuses");
             assert_eq!(error.code, Refusal::ProtocolError);
             assert_eq!(error.message, "catalog CLI output has no models");
         }
-    }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn list_cli_recipes_falls_back_in_order_and_returns_last_refusal() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = write_script(
-            dir.path(),
-            "recipes",
-            "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf 'no slash here\\n'; fi\n",
-        );
-        let runtime = verified_runtime(&script);
-        let first = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::LinesSlash);
-        let second = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
-        let catalog = list_cli_recipes(&runtime, &[first.clone(), second.clone()])
+        let catalog = list_cli_recipes(&runtime, &[bad_slash.clone(), good])
             .await
             .expect("fallback recipe succeeds");
         assert!(catalog.customizable);
@@ -1821,9 +1795,7 @@ deepseek       bad model                 1M       1M       no        no\n",
         assert_eq!(catalog.providers[0].id, "openai");
         assert_eq!(catalog.providers[0].kind, ProviderKind::Real);
 
-        let last = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::TsvModelDisplay)
-            .with_provider_kind(ProviderKind::HostManaged);
-        let error = list_cli_recipes(&runtime, &[first, last])
+        let error = list_cli_recipes(&runtime, &[bad_slash, tsv_bad])
             .await
             .expect_err("all recipes fail");
         assert_eq!(error.code, Refusal::ProtocolError);

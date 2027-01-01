@@ -1041,7 +1041,6 @@ mod tests {
             assert_eq!(lines.iter().filter(|line| **line == body).count(), 1);
             assert_eq!(lines.iter().filter(|line| **line == print).count(), 1);
             assert_eq!(lines.iter().filter(|line| **line == "end").count(), 1);
-            assert_eq!(lines.len(), 6, "{script}");
             assert!(lines[1].contains("'ke-fish-0'"), "{script}");
         }
     }

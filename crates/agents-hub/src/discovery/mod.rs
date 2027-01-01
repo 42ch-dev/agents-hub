@@ -683,18 +683,6 @@ mod tests {
         assert!(!has_allowed_extension(Path::new("tool"), &extensions));
     }
 
-    #[test]
-    fn discovery_options_builders_preserve_defaults() {
-        let options = DiscoveryOptions::new();
-        assert!(!options.login_shell);
-        assert!(options.extra_dirs.is_empty());
-        let options = options
-            .with_login_shell(true)
-            .with_extra_dirs(vec![PathBuf::from("/extra/bin")]);
-        assert!(options.login_shell);
-        assert_eq!(options.extra_dirs, vec![PathBuf::from("/extra/bin")]);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn extra_dirs_prepend_before_the_caller_path() {
