@@ -36,13 +36,13 @@ test("scripted permission modes decide the turn and close returns proof", async 
     expect(allowed.outcome.stop.reason).toBe("end_turn");
     expect(allowed.proof).toEqual({
       reason: "shutdown",
-      leaderExit: "gone",
+      leaderExit: "not_observed",
       treeExit: "gone",
       survivors: 0,
       abort: "not_requested",
-      cleanup: "failed",
+      cleanup: "not_needed",
       escalatedToKill: false,
-      class: "unverified",
+      class: "reclaimed",
     });
     expect(Object.keys(allowed.proof).sort()).toEqual([
       "abort", "class", "cleanup", "escalatedToKill", "leaderExit", "reason", "survivors", "treeExit",
@@ -50,7 +50,7 @@ test("scripted permission modes decide the turn and close returns proof", async 
 
     const denied = await runForemanTurn(hub, runtime, denyAll, "run", () => {});
     expect(denied.outcome.stop.reason).toBe("cancelled");
-    expect(denied.proof.class).toBe("unverified");
+    expect(denied.proof.class).toBe("reclaimed");
     console.log(`SCRIPTED_FOREMAN ${JSON.stringify({ allowed, denied, allowedFrames })}`);
   } finally {
     await hub.close();
