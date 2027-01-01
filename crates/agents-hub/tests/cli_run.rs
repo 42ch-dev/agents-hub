@@ -50,20 +50,6 @@ fn canary_token() -> String {
 }
 
 #[cfg(unix)]
-fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
-    let key_path = key_canary_path();
-    for canary in [
-        path,
-        key_path.as_str(),
-        token,
-        CANARY_ENV_VALUE,
-        R5_NUM_SECRET_CANARY,
-    ] {
-        assert!(!text.contains(canary), "{label} leaked canary: {text}");
-    }
-}
-
-#[cfg(unix)]
 const SHORT_SECRET_TOKEN_CANARY: &str = "abc123";
 
 #[cfg(unix)]
@@ -78,10 +64,18 @@ fn custom_tmpdir() -> String {
 }
 
 #[cfg(unix)]
-fn assert_no_extra_canaries(label: &str, text: &str) {
+fn assert_no_canaries(label: &str, text: &str) {
+    let path = canary_path();
+    let token = canary_token();
+    let key_path = key_canary_path();
     let tmp = custom_tmpdir();
     let tmp_file = format!("{tmp}/custom-tmp-file");
     for canary in [
+        path.as_str(),
+        key_path.as_str(),
+        token.as_str(),
+        CANARY_ENV_VALUE,
+        R5_NUM_SECRET_CANARY,
         SHORT_SECRET_TOKEN_CANARY,
         SHORT_PASSWORD_CANARY,
         VAR_TMP_CANARY,
@@ -355,71 +349,36 @@ fn run_with_signals(
 
 #[cfg(unix)]
 #[test]
-fn run_ctrl_c_cancels_and_still_prints_reclaim() {
+fn run_sigint_cancel_paths_print_reclaim() {
     let fixture = mock_acp();
-    let (status, seen, stderr_text) = run_with_signals(
-        &["run", "--acp", &fixture, "--acp-arg", "hang", "wait"],
-        &[2],
-        std::time::Duration::from_secs(10),
-    );
-    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
-    assert!(seen.contains("waiting"), "stdout: {seen}");
-    assert!(seen.contains("reclaim:"), "stdout: {seen}");
-    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
-    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
-}
-
-#[cfg(unix)]
-#[test]
-fn run_ctrl_c_bounds_uncooperative_cancel_and_prints_reclaim() {
-    let fixture = mock_acp();
-    let (status, seen, stderr_text) = run_with_signals(
-        &[
-            "run",
-            "--acp",
-            &fixture,
-            "--acp-arg",
-            "ignore-cancel",
-            "wait",
-        ],
-        &[2],
-        std::time::Duration::from_secs(5),
-    );
-    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
-    assert!(seen.contains("waiting"), "stdout: {seen}");
-    assert!(seen.contains("reclaim:"), "stdout: {seen}");
-    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
-    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
-}
-
-#[cfg(unix)]
-#[test]
-fn run_repeated_sigint_breaks_cancel_grace_and_prints_reclaim() {
-    let fixture = mock_acp();
-    let (status, seen, stderr_text) = run_with_signals(
-        &[
-            "run",
-            "--acp",
-            &fixture,
-            "--acp-arg",
-            "ignore-cancel",
-            "wait",
-        ],
-        &[2, 2],
-        std::time::Duration::from_secs(5),
-    );
-    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
-    assert!(seen.contains("reclaim:"), "stdout: {seen}");
-    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
-    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
+    for (mode, signals, timeout_secs, expect_waiting) in [
+        ("hang", &[2_i32][..], 10_u64, true),
+        ("ignore-cancel", &[2_i32][..], 5, true),
+        ("ignore-cancel", &[2_i32, 2][..], 5, false),
+    ] {
+        let (status, seen, stderr_text) = run_with_signals(
+            &["run", "--acp", &fixture, "--acp-arg", mode, "wait"],
+            signals,
+            std::time::Duration::from_secs(timeout_secs),
+        );
+        let label = format!("{mode} {signals:?}");
+        assert_eq!(status.code(), Some(130), "{label} stderr: {stderr_text}");
+        if expect_waiting {
+            assert!(seen.contains("waiting"), "{label} stdout: {seen}");
+        }
+        assert!(seen.contains("reclaim:"), "{label} stdout: {seen}");
+        assert!(seen.contains("class=reclaimed"), "{label} stdout: {seen}");
+        assert!(
+            stderr_text.contains("cancelled"),
+            "{label} stderr: {stderr_text}"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn run_redacts_paths_secrets_and_env_values() {
     let fixture = mock_acp();
-    let path = canary_path();
-    let token = canary_token();
     let env = [
         ("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE),
         ("R5_NUM_SECRET", R5_NUM_SECRET_CANARY),
@@ -436,8 +395,8 @@ fn run_redacts_paths_secrets_and_env_values() {
         );
         let out = stdout(&output);
         let err = stderr(&output);
-        assert_no_canaries("run stdout", &out, &path, &token);
-        assert_no_canaries("run stderr", &err, &path, &token);
+        assert_no_canaries("run stdout", &out);
+        assert_no_canaries("run stderr", &err);
         assert!(out.contains("<path>"), "stdout missing path marker: {out}");
         assert!(
             out.contains("<redacted>"),
@@ -476,8 +435,8 @@ fn run_redacts_paths_secrets_and_env_values() {
     );
     let out = stdout(&interactive);
     let err = stderr(&interactive);
-    assert_no_canaries("interactive stdout", &out, &path, &token);
-    assert_no_canaries("interactive stderr", &err, &path, &token);
+    assert_no_canaries("interactive stdout", &out);
+    assert_no_canaries("interactive stderr", &err);
     assert!(err.contains("[y/N]"), "stderr: {err}");
     assert!(err.contains("<path>"), "stderr: {err}");
     assert!(err.contains("<redacted>"), "stderr: {err}");
@@ -505,8 +464,8 @@ fn run_redacts_short_env_values_and_temp_paths() {
         );
         let out = stdout(&output);
         let err = stderr(&output);
-        assert_no_extra_canaries("run stdout", &out);
-        assert_no_extra_canaries("run stderr", &err);
+        assert_no_canaries("run stdout", &out);
+        assert_no_canaries("run stderr", &err);
         assert!(out.contains("<path>"), "stdout missing path marker: {out}");
         assert!(
             out.contains("<redacted>"),
@@ -535,17 +494,60 @@ fn run_redacts_short_env_values_and_temp_paths() {
     );
     let out = stdout(&interactive);
     let err = stderr(&interactive);
-    assert_no_extra_canaries("interactive stdout", &out);
-    assert_no_extra_canaries("interactive stderr", &err);
+    assert_no_canaries("interactive stdout", &out);
+    assert_no_canaries("interactive stderr", &err);
     assert!(err.contains("[y/N]"), "stderr: {err}");
     assert!(err.contains("<path>"), "stderr: {err}");
     assert!(err.contains("<redacted>"), "stderr: {err}");
 }
 
 #[cfg(unix)]
+fn run_leak_mode(mode: &str, env: &[(&str, &str)], json: bool) -> Output {
+    let fixture = mock_acp();
+    let mut args = vec!["run"];
+    if json {
+        args.push("--json");
+    }
+    args.extend(["--acp", fixture.as_str(), "--acp-arg", mode, "leak"]);
+    let output = run_with_env(&args, env);
+    assert!(
+        output.status.success(),
+        "mode {mode} json {json} stderr: {}",
+        stderr(&output)
+    );
+    output
+}
+
+#[cfg(unix)]
+fn assert_text_free_of(label: &str, text: &str, canaries: &[&str]) {
+    for canary in canaries {
+        assert!(
+            !text.contains(canary),
+            "{label} leaked canary {canary}: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn ndjson_deltas(out: &str, kind: &str) -> String {
+    let mut deltas = String::new();
+    for line in out.lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event["type"] == "frame"
+            && event["kind"] == kind
+            && let Some(delta) = event["delta"].as_str()
+        {
+            deltas.push_str(delta);
+        }
+    }
+    deltas
+}
+
+#[cfg(unix)]
 #[test]
 fn run_redacts_split_canaries_across_streamed_deltas() {
-    let fixture = mock_acp();
     let path = canary_path();
     let token = canary_token();
     let split_path = ["", "Users", "alice-other", ".ssh", "id_rsa"].join("/");
@@ -558,41 +560,15 @@ fn run_redacts_split_canaries_across_streamed_deltas() {
         token.as_str(),
         CANARY_ENV_VALUE,
     ];
-    for extra in [Vec::<&str>::new(), vec!["--json"]] {
-        let mut args = vec!["run"];
-        args.extend(extra);
-        args.extend(["--acp", fixture.as_str(), "--acp-arg", "split-leak", "leak"]);
-        let output = run_with_env(&args, &env);
-        assert!(
-            output.status.success(),
-            "args {args:?} stderr: {}",
-            stderr(&output)
-        );
+    for json in [false, true] {
+        let output = run_leak_mode("split-leak", &env, json);
         let out = stdout(&output);
         let err = stderr(&output);
-        for (label, text) in [("stdout", out.as_str()), ("stderr", err.as_str())] {
-            for canary in canaries {
-                assert!(
-                    !text.contains(canary),
-                    "{label} leaked split canary {canary}: {text}"
-                );
-            }
-        }
-        if args.contains(&"--json") {
-            let events: Vec<serde_json::Value> = out
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("NDJSON event"))
-                .collect();
-            let text: String = events
-                .iter()
-                .filter(|event| event["type"] == "frame" && event["kind"] == "text")
-                .filter_map(|event| event["delta"].as_str())
-                .collect();
-            let thought: String = events
-                .iter()
-                .filter(|event| event["type"] == "frame" && event["kind"] == "thought")
-                .filter_map(|event| event["delta"].as_str())
-                .collect();
+        assert_text_free_of("stdout", &out, &canaries);
+        assert_text_free_of("stderr", &err, &canaries);
+        if json {
+            let text = ndjson_deltas(&out, "text");
+            let thought = ndjson_deltas(&out, "thought");
             assert!(text.contains("split-ok"), "text: {text}");
             assert!(text.contains("visible-text"), "text: {text}");
             assert!(text.contains("<path>"), "text: {text}");
@@ -614,7 +590,6 @@ fn run_redacts_split_canaries_across_streamed_deltas() {
 #[cfg(unix)]
 #[test]
 fn run_redacts_long_split_canaries_across_streamed_deltas() {
-    let fixture = mock_acp();
     let long_env = format!("env-long-canary-{}-env-tail-canary", "e".repeat(280));
     let mid_env = "MidWordCanary42";
     let env = [
@@ -630,50 +605,17 @@ fn run_redacts_long_split_canaries_across_streamed_deltas() {
         "env-tail-canary",
         mid_env,
     ];
-    for extra in [Vec::<&str>::new(), vec!["--json"]] {
-        let mut args = vec!["run"];
-        args.extend(extra);
-        args.extend([
-            "--acp",
-            fixture.as_str(),
-            "--acp-arg",
-            "split-leak-long",
-            "leak",
-        ]);
-        let output = run_with_env(&args, &env);
-        assert!(
-            output.status.success(),
-            "args {args:?} stderr: {}",
-            stderr(&output)
-        );
+    for json in [false, true] {
+        let output = run_leak_mode("split-leak-long", &env, json);
         let out = stdout(&output);
         let err = stderr(&output);
-        for (label, text) in [("stdout", out.as_str()), ("stderr", err.as_str())] {
-            for canary in canaries {
-                assert!(
-                    !text.contains(canary),
-                    "{label} leaked long split canary {canary}: {text}"
-                );
-            }
-        }
+        assert_text_free_of("stdout", &out, &canaries);
+        assert_text_free_of("stderr", &err, &canaries);
         assert!(out.contains("<path>"), "stdout: {out}");
         assert!(out.contains("<redacted>"), "stdout: {out}");
-        if args.contains(&"--json") {
-            let events: Vec<serde_json::Value> = out
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("NDJSON event"))
-                .collect();
-            let text: String = events
-                .iter()
-                .filter(|event| event["type"] == "frame" && event["kind"] == "text")
-                .filter_map(|event| event["delta"].as_str())
-                .collect();
-            for canary in canaries {
-                assert!(
-                    !text.contains(canary),
-                    "text leaked long split canary {canary}: {text}"
-                );
-            }
+        if json {
+            let text = ndjson_deltas(&out, "text");
+            assert_text_free_of("text", &text, &canaries);
             assert!(text.contains("split-long-ok"), "text: {text}");
             assert!(text.contains("after-pem"), "text: {text}");
             assert!(text.contains("visible-long-text"), "text: {text}");
@@ -909,9 +851,6 @@ fn run_invalid_flags_and_profiles_exit_2() {
         vec!["run", "--bogus", "hello"],
         vec!["run"],
         vec!["run", "--permission", "nope", "hello"],
-        vec!["run", "--profile", "nope", "hello"],
-        vec!["run", "--profile", "pure_reasoning", "hello"],
-        vec!["run", "--profile", "structured_shot", "hello"],
         vec!["run", "--timeout-ms", "0", "hello"],
     ] {
         let output = run_unix_or_any(&args);

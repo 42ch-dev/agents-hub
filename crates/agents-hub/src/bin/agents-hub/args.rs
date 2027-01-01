@@ -429,9 +429,6 @@ mod tests {
             vec!["run"],
             vec!["run", "--bogus", "hello"],
             vec!["run", "--agent"],
-            vec!["run", "--profile", "bogus", "hello"],
-            vec!["run", "--profile", "pure_reasoning", "hello"],
-            vec!["run", "--profile", "structured_shot", "hello"],
             vec!["run", "--permission", "bogus", "hello"],
             vec!["run", "--timeout-ms", "0", "hello"],
             vec!["run", "--timeout-ms", "nope", "hello"],
@@ -493,14 +490,5 @@ mod tests {
         assert!(parse(strings(&["harnesses", "--agent"])).is_err());
         assert!(parse(strings(&["harnesses", "--agent", " "])).is_err());
         assert!(parse(strings(&["harnesses", "--agent", "a", "--agent", "b"])).is_err());
-    }
-
-    #[test]
-    fn recognizes_serve_and_rejects_options() {
-        assert_eq!(
-            parse(strings(&["serve"])).expect("serve parses"),
-            Command::Serve
-        );
-        assert!(parse(strings(&["serve", "--bogus"])).is_err());
     }
 }

@@ -419,7 +419,6 @@ fn handle_line(server: &Arc<Server>, line: &str, tasks: &mut JoinSet<()>) {
     }
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     let Some(id) = id else {
-        // Client notifications have no response.
         return;
     };
     if !matches!(id, Value::String(_) | Value::Number(_) | Value::Null) {
