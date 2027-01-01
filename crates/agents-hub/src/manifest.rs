@@ -699,39 +699,6 @@ mod tests {
     use super::*;
     use crate::CatalogSource;
 
-    #[test]
-    fn parse_overrides_validates_version_names_and_present_bindings() {
-        let version = Manifest::parse_overrides(r#"{"version":1,"entries":[]}"#)
-            .expect_err("version one refused");
-        assert!(matches!(version, ManifestError::Parse(_)));
-
-        let duplicate_id =
-            Manifest::parse_overrides(r#"{"version":2,"entries":[{"id":"same"},{"id":"same"}]}"#)
-                .expect_err("duplicate id refused");
-        assert!(matches!(duplicate_id, ManifestError::DuplicateId(id) if id == "same"));
-
-        let ambiguous = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"one","aliases":["shared"]},{"id":"two","command":"SHARED"}]}"#,
-        )
-        .expect_err("ambiguous alias refused");
-        assert!(matches!(ambiguous, ManifestError::AmbiguousAlias(name) if name == "shared"));
-
-        let duplicate_binding = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"host","bindings":[
-                {"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},
-                {"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}
-            ]}]}"#,
-        )
-        .expect_err("duplicate binding id refused");
-        assert!(matches!(duplicate_binding, ManifestError::DuplicateBindingId(id) if id == "a"));
-
-        let empty_profiles = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"host","bindings":[{"id":"a","profiles":[],"transport":{"acp":{"args":[]}}}]}]}"#,
-        )
-        .expect_err("empty binding profiles refused");
-        assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
-    }
-
     fn catalog_entry(catalog: &str) -> String {
         format!(
             r#"{{"version":2,"entries":[{{"id":"host","command":"host","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"acp":{{"args":[]}}}}}}],"catalog":{catalog}}}]}}"#

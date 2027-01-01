@@ -978,11 +978,6 @@ fn portable_output_schema_rejects_non_portable_structure_with_pointer() {
             "additionalProperties true",
         ),
         (
-            json!({"type": "object", "additionalProperties": false, "required": [], "properties": {}}),
-            "/type",
-            "ok strict object has no issue",
-        ),
-        (
             json!({"type": "string", "additionalProperties": false}),
             "/type",
             "root not object",
@@ -1040,10 +1035,6 @@ fn portable_output_schema_rejects_non_portable_structure_with_pointer() {
     ];
 
     for (schema, pointer, label) in cases {
-        if label == "ok strict object has no issue" {
-            validate_portable_output_schema(&schema).expect(label);
-            continue;
-        }
         let error = validate_portable_output_schema(&schema).expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(

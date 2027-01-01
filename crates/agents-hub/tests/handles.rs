@@ -6,8 +6,8 @@ use std::path::Path;
 
 use agents_hub::manifest::{CatalogParser, CliRecipe};
 use agents_hub::{
-    CatalogBinding, CatalogSource, ClientInfo, ProfileBinding, Refusal, Refused, RuntimeRegistry,
-    SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
+    CatalogBinding, CatalogSource, ClientInfo, FailureStage, ProfileBinding, Refusal, Refused,
+    RuntimeRegistry, SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
 };
 
 fn set_mode(path: &Path, mode: u32) {
@@ -320,6 +320,7 @@ fn untrusted_file_refusals_retain_concrete_sanitized_trust_reason() {
     let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
         .expect_err("non-executable file is untrusted");
     assert_eq!(error.code, Refusal::UntrustedFile);
+    assert_eq!(error.stage(), Some(FailureStage::Trust));
     assert_eq!(
         trust_reason(&error),
         Some(TrustFailureReason::NotExecutable)
