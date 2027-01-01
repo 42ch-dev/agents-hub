@@ -1237,8 +1237,8 @@ fn bearer_end(input: &str, index: usize) -> Option<usize> {
     }
 }
 
-/// Minimum `Basic` token length; longer than the `Bearer` floor so prose words are not redacted.
-const BASIC_MIN_TOKEN_LEN: usize = 12;
+/// Minimum `Basic` token length; matches the `Bearer` floor so short credentials are redacted.
+const BASIC_MIN_TOKEN_LEN: usize = 8;
 
 fn is_basic_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
@@ -1256,7 +1256,7 @@ fn is_basic_token_prefix(token: &[u8]) -> bool {
         && token[body_end..].iter().all(|&byte| byte == b'=')
 }
 
-/// `Basic` credentials need a base64 shape with optional trailing `=` padding, a 12-char
+/// `Basic` credentials need a base64 shape with optional trailing `=` padding, an 8-char
 /// floor, and non-letter or mixed-case bytes so ordinary prose words stay readable.
 fn is_basic_credential(token: &[u8]) -> bool {
     let body_end = token
@@ -1740,6 +1740,25 @@ mod tests {
             let mut stream = RedactStream::with_redactor(redactor.clone());
             let out = feed(&mut stream, &format!("value {credential} end"), 5);
             assert_eq!(out, "value <redacted> end");
+        }
+    }
+
+    #[test]
+    fn basic_eight_char_credential_is_redacted_in_text_and_stream() {
+        let redactor = redactor();
+        let header = ["Authorization: ", "Basic ", "dXNlcjpw"].concat();
+        assert_eq!(redactor.text(&header), "Authorization: <redacted>");
+        for chunk in [1, 5] {
+            let mut stream = RedactStream::with_redactor(redactor.clone());
+            assert_eq!(
+                feed(&mut stream, &header, chunk),
+                "Authorization: <redacted>"
+            );
+        }
+        for prose in ["Basic Authentication failed", "Basic configuration"] {
+            assert_eq!(redactor.text(prose), prose);
+            let mut stream = RedactStream::with_redactor(redactor.clone());
+            assert_eq!(feed(&mut stream, prose, 3), prose);
         }
     }
 
