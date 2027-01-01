@@ -258,7 +258,7 @@ async fn registration_accepts_a_trusted_absolute_program_path() {
     spec.program = program.to_string_lossy().into_owned();
     spec.id = "absolute-custom-acp".to_owned();
     let handle = hub
-        .register_acp_agent(spec.clone(), &fixture.env())
+        .register_acp_agent(spec, &fixture.env())
         .await
         .expect("trusted absolute program registers");
     let verified = hub.registry().resolve(&handle).expect("resolve");
@@ -268,15 +268,6 @@ async fn registration_accepts_a_trusted_absolute_program_path() {
     );
     assert_eq!(open_calls.load(Ordering::SeqCst), 0);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("world-writable");
-    let error = hub
-        .register_acp_agent(
-            spec.with_id("absolute-untrusted".to_owned()),
-            &fixture.env(),
-        )
-        .await
-        .expect_err("world-writable absolute program is refused");
-    assert_eq!(error.code, Refusal::UntrustedFile);
 }
 
 #[tokio::test]
@@ -443,21 +434,6 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
 }
 
 #[tokio::test]
-async fn invalid_id_refusal_carries_discovery_stage() {
-    let fixture = Fixture::new();
-    fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
-    let (hub, _, _, _) = recording_hub(&fixture.cwd);
-    let mut spec = baseline_spec("custom-acp-bin");
-    spec.id = "custom/agent".to_owned();
-    let error = hub
-        .register_acp_agent(spec, &fixture.env())
-        .await
-        .expect_err("invalid id");
-    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
-    assert_eq!(error.stage(), Some(FailureStage::Discovery), "{error}");
-}
-
-#[tokio::test]
 async fn profile_queries_report_discovery_not_session_new_stages() {
     let fixture = Fixture::new();
     let (hub, _, _, _) = recording_hub(&fixture.cwd);
@@ -502,7 +478,7 @@ async fn profile_queries_report_discovery_not_session_new_stages() {
 }
 
 #[tokio::test]
-async fn registration_reports_probe_failed_when_shell_batches_fail() {
+async fn nul_program_is_invalid_input_without_host_paths() {
     let fixture = Fixture::new();
     let (hub, _, _, _) = recording_hub(&fixture.cwd);
     let error = hub

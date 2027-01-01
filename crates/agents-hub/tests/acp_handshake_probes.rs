@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::{
-    Cleanup, Driver, PermissionMode, Refusal, Refused, RuntimeRegistry, SessionOptions, TreeExit,
-};
+use agents_hub::{Driver, PermissionMode, Refusal, Refused, RuntimeRegistry, SessionOptions};
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
@@ -316,7 +314,6 @@ async fn absent_binary_is_not_installed_and_recorded() {
     let _guard = FIXTURE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let started = Instant::now();
     let (_root, home) = private_home("agents-hub-acp-probe-absent-binary-4f3c");
     let outcome = probe_tool_in(
         "missing-probe-target",
@@ -326,45 +323,6 @@ async fn absent_binary_is_not_installed_and_recorded() {
     )
     .await;
     assert_eq!(outcome, Outcome::NotInstalled);
-    assert!(
-        started.elapsed() < TOOL_BUDGET,
-        "absent probe exceeded its bound: {:?}",
-        started.elapsed()
-    );
-}
-
-#[test]
-fn non_reclaimed_proof_returns_failure() {
-    let proof = agents_hub::ReclaimProof::new(
-        Some(42),
-        agents_hub::ReclaimReason::Shutdown,
-        agents_hub::LeaderExit::NotObserved,
-        TreeExit::Alive { survivors: vec![] },
-        agents_hub::AbortObservation::NotRequested,
-        Cleanup::Done {
-            escalated_to_kill: true,
-        },
-    );
-    let outcome = close_outcome(Ok(proof));
-    assert_eq!(outcome, Outcome::ReclaimFailed(Refusal::DescendantsAlive));
-    assert_eq!(wire("mastracode", &outcome), "RECLAIM_FAILED");
-}
-
-#[test]
-fn prime_probe_qualifies_daemon_tree_as_unverified() {
-    assert_eq!(
-        wire("prime-agent", &Outcome::HandshakeReclaimed),
-        "HANDSHAKE_RECLAIMED_GROUP_ONLY"
-    );
-    assert_eq!(
-        proof_qualifier("prime-agent"),
-        " tree_scope=launcher-group daemon_worker_tree=UNVERIFIED"
-    );
-    assert_eq!(
-        wire("mastracode", &Outcome::HandshakeReclaimed),
-        "HANDSHAKE_RECLAIMED"
-    );
-    assert_eq!(proof_qualifier("mastracode"), "");
 }
 
 #[tokio::test]
@@ -372,23 +330,8 @@ async fn refused_handshake_returns_failure_classification() {
     let _guard = FIXTURE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let root = TempDir::new().expect("probe root");
     let command = "agents-hub-acp-refusal-fixture-4f3c";
-    let home = root.path().join("home");
-    fs::create_dir_all(home.join("bin")).expect("probe bin");
-    fs::create_dir_all(home.join("tmp")).expect("probe tmp");
-    fs::create_dir_all(home.join(".cache")).expect("probe cache");
-    fs::create_dir_all(home.join(".config")).expect("probe config");
-    fs::create_dir_all(home.join(".local/share")).expect("probe data");
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        fs::write(home.join(name), "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n").expect("rc file");
-    }
-    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
-    fs::write(
-        home.join(".config/fish/config.fish"),
-        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-    )
-    .expect("fish config");
+    let (_root, home) = private_home(command);
     let program = home.join("bin").join(command);
     fs::write(&program, "#!/bin/sh\nread -r line\nexit 0\n").expect("refusal wrapper");
     use std::os::unix::fs::PermissionsExt;

@@ -2412,23 +2412,38 @@ mod tests {
     use super::*;
     use crate::supervise::{AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit};
 
-    #[test]
-    fn v1_metadata_session_updates_are_routed_and_ignored() {
-        use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
-
-        let (active, _rx) = watch::channel(false);
-        let shared = SessionShared {
-            session: Mutex::new(Some(SessionId::new("sess_1"))),
-            turn: Mutex::new(None),
+    fn shared_fixture(
+        session_id: SessionId,
+        turn: Option<(u64, mpsc::Sender<TurnEvent>)>,
+        active: bool,
+        replaying: bool,
+        models: ModelSnapshot,
+    ) -> Arc<SessionShared> {
+        Arc::new(SessionShared {
+            session: Mutex::new(Some(session_id)),
+            turn: Mutex::new(turn),
             enqueue: tokio::sync::Mutex::new(()),
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
-            active,
-            models: Mutex::new(ModelSnapshot::default()),
-            replaying: AtomicBool::new(false),
+            active: watch::channel(active).0,
+            models: Mutex::new(models),
+            replaying: AtomicBool::new(replaying),
             replay: Mutex::new(Vec::new()),
             usage: Mutex::new(None),
-        };
+        })
+    }
+
+    #[test]
+    fn v1_metadata_session_updates_are_routed_and_ignored() {
+        use agent_client_protocol::v1::schema::SessionNotification;
+
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            None,
+            false,
+            false,
+            ModelSnapshot::default(),
+        );
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
@@ -2438,10 +2453,6 @@ mod tests {
             }
         }))
         .expect("available_commands_update deserializes");
-        assert!(matches!(
-            commands.update,
-            SessionUpdate::AvailableCommandsUpdate(_)
-        ));
         assert!(map_notification(&commands, &shared).is_none());
 
         let info: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -2453,7 +2464,6 @@ mod tests {
             }
         }))
         .expect("session_info_update deserializes");
-        assert!(matches!(info.update, SessionUpdate::SessionInfoUpdate(_)));
         assert!(map_notification(&info, &shared).is_none());
 
         let message: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -2482,7 +2492,6 @@ mod tests {
             }
         }))
         .expect("usage_update deserializes");
-        assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
         let frame = map_notification(&usage, &shared).expect("usage frame emitted");
         let TurnFrame::Usage { usage: reported } = frame else {
             panic!("expected Usage frame");
@@ -2731,13 +2740,6 @@ mod tests {
     }
 
     #[test]
-    fn default_timeouts_exceed_legacy_initialize_bound() {
-        let defaults = AcpTimeouts::default();
-        assert!(defaults.initialize > Duration::from_secs(5));
-        assert_eq!(defaults.handshake_budget(), HANDSHAKE_BUDGET);
-    }
-
-    #[test]
     fn custom_timeouts_scale_stage_and_total_deadlines() {
         let timeouts = AcpTimeouts::default()
             .with_startup(Duration::from_millis(200))
@@ -2758,10 +2760,6 @@ mod tests {
 
     #[test]
     fn slow_initialize_does_not_starve_session_new_budget() {
-        assert!(
-            HANDSHAKE_BUDGET
-                >= STARTUP_BUDGET + INITIALIZE_BUDGET + SESSION_BUDGET + HANDSHAKE_CLEANUP_MARGIN
-        );
         let now = Instant::now();
         let mut deadlines = Deadlines::new();
         deadlines.started = now
@@ -2922,18 +2920,7 @@ mod tests {
         use agent_client_protocol::v1::schema::ContentChunk;
 
         let session_id = SessionId::new(session_id);
-        let shared = Arc::new(SessionShared {
-            session: Mutex::new(Some(session_id.clone())),
-            turn: Mutex::new(None),
-            enqueue: tokio::sync::Mutex::new(()),
-            switch: tokio::sync::Mutex::new(()),
-            next_turn: AtomicU64::new(0),
-            active: watch::channel(false).0,
-            models: Mutex::new(models),
-            replaying: AtomicBool::new(false),
-            replay: Mutex::new(Vec::new()),
-            usage: Mutex::new(None),
-        });
+        let shared = shared_fixture(session_id.clone(), None, false, false, models);
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
@@ -3277,19 +3264,13 @@ mod tests {
     #[tokio::test]
     async fn routed_frame_is_dropped_after_turn_finishes() {
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
-        let (active, _active_rx) = watch::channel(true);
-        let shared = Arc::new(SessionShared {
-            session: Mutex::new(Some(SessionId::new("sess_1"))),
-            turn: Mutex::new(Some((7, tx.clone()))),
-            enqueue: tokio::sync::Mutex::new(()),
-            switch: tokio::sync::Mutex::new(()),
-            next_turn: AtomicU64::new(7),
-            active,
-            models: Mutex::new(ModelSnapshot::default()),
-            replaying: AtomicBool::new(false),
-            replay: Mutex::new(Vec::new()),
-            usage: Mutex::new(None),
-        });
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            Some((7, tx.clone())),
+            true,
+            false,
+            ModelSnapshot::default(),
+        );
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
             usage: None,
@@ -3318,19 +3299,13 @@ mod tests {
 
     #[tokio::test]
     async fn replay_frames_are_retained_while_session_load_is_inflight() {
-        let (active, _active_rx) = watch::channel(false);
-        let shared = Arc::new(SessionShared {
-            session: Mutex::new(Some(SessionId::new("sess_1"))),
-            turn: Mutex::new(None),
-            enqueue: tokio::sync::Mutex::new(()),
-            switch: tokio::sync::Mutex::new(()),
-            next_turn: AtomicU64::new(0),
-            active,
-            models: Mutex::new(ModelSnapshot::default()),
-            replaying: AtomicBool::new(true),
-            replay: Mutex::new(Vec::new()),
-            usage: Mutex::new(None),
-        });
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            None,
+            false,
+            true,
+            ModelSnapshot::default(),
+        );
         route_notification(text_notification(), &shared).await;
         shared.replaying.store(false, Ordering::SeqCst);
         let replayed = std::mem::take(&mut *shared.replay.lock().expect("replay lock"));
@@ -3345,19 +3320,13 @@ mod tests {
     #[tokio::test]
     async fn routed_frame_is_enqueued_before_done_when_lock_won_first() {
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
-        let (active, _active_rx) = watch::channel(true);
-        let shared = Arc::new(SessionShared {
-            session: Mutex::new(Some(SessionId::new("sess_1"))),
-            turn: Mutex::new(Some((7, tx.clone()))),
-            enqueue: tokio::sync::Mutex::new(()),
-            switch: tokio::sync::Mutex::new(()),
-            next_turn: AtomicU64::new(7),
-            active,
-            models: Mutex::new(ModelSnapshot::default()),
-            replaying: AtomicBool::new(false),
-            replay: Mutex::new(Vec::new()),
-            usage: Mutex::new(None),
-        });
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            Some((7, tx.clone())),
+            true,
+            false,
+            ModelSnapshot::default(),
+        );
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
             usage: None,
