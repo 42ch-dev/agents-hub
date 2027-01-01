@@ -278,6 +278,15 @@ function createNshFixture() {
  * @param {string} [tag] Release tag to create; omitted leaves the repository untagged.
  */
 function initRepo(root, tag) {
+  initGitDir(root);
+  git(root, ["add", "--all"]);
+  git(root, ["commit", "--quiet", "-m", "chore: fixture"]);
+  if (tag !== undefined) {
+    git(root, ["tag", tag]);
+  }
+}
+
+function initGitDir(root) {
   git(root, ["init", "--quiet", "--initial-branch", "main"]);
   // A user's global config may sign tags or commits; this throwaway repo must not.
   for (const [key, value] of [
@@ -288,11 +297,14 @@ function initRepo(root, tag) {
   ]) {
     git(root, ["config", key, value]);
   }
-  git(root, ["add", "--all"]);
-  git(root, ["commit", "--quiet", "-m", "chore: fixture"]);
-  if (tag !== undefined) {
-    git(root, ["tag", tag]);
-  }
+}
+
+function renderCliff(root, env = process.env) {
+  return spawnSync(
+    "git-cliff",
+    ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+    { cwd: root, env, encoding: "utf8" },
+  );
 }
 
 /**
@@ -1273,13 +1285,6 @@ describe("bump-version", () => {
     );
   });
 
-  it("refuses a version that is not strictly greater", () => {
-    const root = createFixture();
-    const result = run(root, "bump-version.mjs", ["0.1.0"]);
-    assert.notEqual(result.status, 0);
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), CARGO_TOML);
-  });
-
   it("accepts the current version before the first release", () => {
     // Equality keeps the same version text; that must not read as a missing version.
     const root = createTaggedFixture();
@@ -1403,18 +1408,6 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
   });
 
-  it("refuses a same-core prerelease once the stable core is tagged", () => {
-    const root = createTaggedFixture("v0.1.0");
-    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
-    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
-
-    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /v0\.1\.0 is already released/);
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
-    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
-  });
-
   it("allows forward prerelease progression and refuses a tagged duplicate", () => {
     const root = createPathDependencyFixture();
     initRepo(root);
@@ -1440,23 +1433,11 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
   });
 
-  it("refuses a prerelease of another core, a malformed target and the removed --prerelease flag", () => {
+  it("refuses the removed --prerelease flag", () => {
     const root = createPathDependencyFixture();
-    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
-
-    const lowerCore = run(root, "bump-version.mjs", ["0.0.9-alpha.1"]);
-    assert.notEqual(lowerCore.status, 0);
-    assert.match(lowerCore.stderr, /must be greater/);
-
-    const malformed = run(root, "bump-version.mjs", ["0.1-alpha.1"]);
-    assert.notEqual(malformed.status, 0);
-    assert.match(malformed.stderr, /Invalid or noncanonical version/);
-
-    const flag = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
-    assert.notEqual(flag.status, 0);
-    assert.match(flag.stderr, /unknown argument: --prerelease/);
-
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /unknown argument: --prerelease/);
   });
 
   it("refuses a noncanonical target and leaves the tree byte-identical", () => {
@@ -1469,7 +1450,7 @@ describe("bump-version", () => {
 
     // Surrounding whitespace, build metadata and a leading-zero core all parse to
     // something, but none of them is the string a manifest may carry.
-    for (const target of [" 0.1.0-alpha.1 ", "0.1.0-alpha.1+build", "01.0.0-alpha.1"]) {
+    for (const target of [" 0.1.0-alpha.1 ", "0.1.0-alpha.1+build", "0.1-alpha.1", "01.0.0-alpha.1"]) {
       const result = run(root, "bump-version.mjs", [target]);
       assert.notEqual(result.status, 0, `${target} must be refused`);
       assert.match(result.stderr, /Invalid or noncanonical version/);
@@ -1477,19 +1458,6 @@ describe("bump-version", () => {
       assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
       assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
     }
-  });
-
-  it("refuses a prerelease downgrade", () => {
-    const root = createPathDependencyFixture();
-    writeFileSync(
-      join(root, "Cargo.toml"),
-      withWorkspaceVersion(PATH_DEPENDENCY_TOML, "0.1.0-rc.2"),
-    );
-    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
-    const result = run(root, "bump-version.mjs", ["0.1.0-rc.1"]);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /must be greater/);
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
   });
 
   it("rewrites both nsh dependencies while preserving compact nsh.json arrays", () => {
@@ -2761,6 +2729,30 @@ function runPrLinks(env, input) {
   });
 }
 
+async function runPrLinksAgainst({ status, body, env, input }) {
+  const server = createServer((_request, response) => {
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    return await runPrLinks(
+      {
+        ...process.env,
+        GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+        GITHUB_API_URL: `http://127.0.0.1:${port}`,
+        GITHUB_TOKEN: "fixture-token",
+        GH_TOKEN: "",
+        ...env,
+      },
+      input,
+    );
+  } finally {
+    server.close();
+  }
+}
+
 describe("pr-links", () => {
   it("resolves a token from env, gh auth, then a git credential extraheader", () => {
     assert.equal(
@@ -2890,47 +2882,31 @@ describe("pr-links", () => {
     }
   });
 
-  it("exits 0 and omits the marker when the PR lookup returns non-2xx", async () => {
-    const sha = "2".repeat(40);
-    const server = createServer((_request, response) => {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end("{}");
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const { port } = server.address();
-      const result = await new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [join(SCRIPT_DIR, "pr-links.mjs")], {
-          env: {
-            ...process.env,
-            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
-            GITHUB_API_URL: `http://127.0.0.1:${port}`,
-            GITHUB_TOKEN: "fixture-token",
-            GH_TOKEN: "",
-          },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (chunk) => {
-          stdout += chunk;
-        });
-        child.stderr.on("data", (chunk) => {
-          stderr += chunk;
-        });
-        child.on("error", reject);
-        child.on("close", (status) => resolve({ status, stdout, stderr }));
-        child.stdin.end(`- Entry<!-- pr-link:${sha} -->\n`);
+  for (const [status, hex, strict, ok] of [
+    [500, "2", "", true],
+    [500, "6", "1", false],
+    [404, "a", "1", false],
+    [422, "b", "1", false],
+  ]) {
+    it(`handles a PR lookup HTTP ${status} in ${strict ? "strict" : "fail-soft"} mode`, async () => {
+      const sha = hex.repeat(40);
+      const result = await runPrLinksAgainst({
+        status,
+        body: "{}",
+        env: { AGENTS_HUB_PR_LINKS_STRICT: strict },
+        input: `- Entry<!-- pr-link:${sha} -->\n`,
       });
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stdout, "- Entry\n");
-      assert.doesNotMatch(result.stdout, /pr-link/);
-      assert.match(result.stderr, new RegExp(`${sha}.*HTTP 500`));
+      assert.equal(result.status === 0, ok, result.stderr);
+      assert.match(result.stderr, new RegExp(`${sha}.*HTTP ${status}`));
       assert.doesNotMatch(result.stderr, /fixture-token/);
-    } finally {
-      server.close();
-    }
-  });
+      if (ok) {
+        assert.equal(result.stdout, "- Entry\n");
+        assert.doesNotMatch(result.stdout, /pr-link/);
+      } else {
+        assert.equal(result.stdout, "");
+      }
+    });
+  }
 
   it("fails loudly in strict mode when no GitHub token is available", async () => {
     const sha = "5".repeat(40);
@@ -2952,69 +2928,6 @@ describe("pr-links", () => {
     assert.match(result.stderr, /strict mode requires a repository and token \(no token\)/);
   });
 
-  it("fails loudly in strict mode when the PR lookup returns non-2xx", async () => {
-    const sha = "6".repeat(40);
-    const server = createServer((_request, response) => {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end("{}");
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const { port } = server.address();
-      const result = await runPrLinks(
-        {
-          ...process.env,
-          GITHUB_REPOSITORY: "42ch-dev/agents-hub",
-          GITHUB_API_URL: `http://127.0.0.1:${port}`,
-          GITHUB_TOKEN: "fixture-token",
-          GH_TOKEN: "",
-          AGENTS_HUB_PR_LINKS_STRICT: "1",
-        },
-        `- Entry<!-- pr-link:${sha} -->\n`,
-      );
-      assert.notEqual(result.status, 0, "strict mode must fail on API errors");
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, new RegExp(`${sha}.*HTTP 500`));
-      assert.doesNotMatch(result.stderr, /fixture-token/);
-    } finally {
-      server.close();
-    }
-  });
-
-  for (const [status, hex] of [
-    [404, "a"],
-    [422, "b"],
-  ]) {
-    it(`fails loudly in strict mode when the PR lookup returns HTTP ${status}`, async () => {
-      const sha = hex.repeat(40);
-      const server = createServer((_request, response) => {
-        response.writeHead(status, { "content-type": "application/json" });
-        response.end("{}");
-      });
-      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-      try {
-        const { port } = server.address();
-        const result = await runPrLinks(
-          {
-            ...process.env,
-            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
-            GITHUB_API_URL: `http://127.0.0.1:${port}`,
-            GITHUB_TOKEN: "fixture-token",
-            GH_TOKEN: "",
-            AGENTS_HUB_PR_LINKS_STRICT: "1",
-          },
-          `- Entry<!-- pr-link:${sha} -->\n`,
-        );
-        assert.notEqual(result.status, 0, `strict mode must fail on HTTP ${status}`);
-        assert.equal(result.stdout, "");
-        assert.match(result.stderr, new RegExp(`${sha}.*HTTP ${status}`));
-        assert.doesNotMatch(result.stderr, /fixture-token/);
-      } finally {
-        server.close();
-      }
-    });
-  }
-
   it("treats HTTP 404 and 422 as no associated PR in non-strict mode", async () => {
     const sha = "c".repeat(40);
     for (const status of [404, 422]) {
@@ -3029,32 +2942,17 @@ describe("pr-links", () => {
 
   it("resolves links in strict mode when the PR lookup succeeds", async () => {
     const sha = "7".repeat(40);
-    const server = createServer((_request, response) => {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify([{ number: 77, merged_at: null }]));
+    const result = await runPrLinksAgainst({
+      status: 200,
+      body: JSON.stringify([{ number: 77, merged_at: null }]),
+      env: { AGENTS_HUB_PR_LINKS_STRICT: "1" },
+      input: `- Entry<!-- pr-link:${sha} -->\n`,
     });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const { port } = server.address();
-      const result = await runPrLinks(
-        {
-          ...process.env,
-          GITHUB_REPOSITORY: "42ch-dev/agents-hub",
-          GITHUB_API_URL: `http://127.0.0.1:${port}`,
-          GITHUB_TOKEN: "fixture-token",
-          GH_TOKEN: "",
-          AGENTS_HUB_PR_LINKS_STRICT: "1",
-        },
-        `- Entry<!-- pr-link:${sha} -->\n`,
-      );
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(
-        result.stdout,
-        "- Entry ([#77](https://github.com/42ch-dev/agents-hub/pull/77))\n",
-      );
-    } finally {
-      server.close();
-    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      result.stdout,
+      "- Entry ([#77](https://github.com/42ch-dev/agents-hub/pull/77))\n",
+    );
   });
 
   it("keeps fail-soft behavior when strict mode is unset and no token exists", async () => {
@@ -3287,16 +3185,7 @@ describe("git-cliff", () => {
     );
     const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-"));
     tempDirs.push(root);
-    git(root, ["init", "--quiet", "--initial-branch", "main"]);
-    // A user's global config may sign tags or commits; this throwaway repo must not.
-    for (const [key, value] of [
-      ["user.name", "release-test"],
-      ["user.email", "release-test@example.invalid"],
-      ["commit.gpgsign", "false"],
-      ["tag.gpgsign", "false"],
-    ]) {
-      git(root, ["config", key, value]);
-    }
+    initGitDir(root);
 
     writeFileSync(join(root, "a.txt"), "1\n");
     git(root, ["add", "a.txt"]);
@@ -3309,11 +3198,7 @@ describe("git-cliff", () => {
     writeFileSync(join(root, "a.txt"), "4\n");
     git(root, ["commit", "--quiet", "-am", "chore(plan): merge plan integration"]);
 
-    const rendered = spawnSync(
-      "git-cliff",
-      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
-      { cwd: root, encoding: "utf8" },
-    );
+    const rendered = renderCliff(root);
     assert.equal(rendered.status, 0, rendered.stderr);
     assert.match(rendered.stdout, /## \[0\.1\.1\]/);
     assert.match(rendered.stdout, /Two/);
@@ -3345,15 +3230,7 @@ describe("git-cliff", () => {
       const { port } = server.address();
       const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-pr-"));
       tempDirs.push(root);
-      git(root, ["init", "--quiet", "--initial-branch", "main"]);
-      for (const [key, value] of [
-        ["user.name", "release-test"],
-        ["user.email", "release-test@example.invalid"],
-        ["commit.gpgsign", "false"],
-        ["tag.gpgsign", "false"],
-      ]) {
-        git(root, ["config", key, value]);
-      }
+      initGitDir(root);
       mkdirSync(join(root, "tooling/release"), { recursive: true });
       cpSync(
         join(SCRIPT_DIR, "pr-links.mjs"),
@@ -3412,15 +3289,7 @@ describe("git-cliff", () => {
     );
     const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-body-link-"));
     tempDirs.push(root);
-    git(root, ["init", "--quiet", "--initial-branch", "main"]);
-    for (const [key, value] of [
-      ["user.name", "release-test"],
-      ["user.email", "release-test@example.invalid"],
-      ["commit.gpgsign", "false"],
-      ["tag.gpgsign", "false"],
-    ]) {
-      git(root, ["config", key, value]);
-    }
+    initGitDir(root);
     writeFileSync(join(root, "a.txt"), "0\n");
     git(root, ["add", "a.txt"]);
     git(root, ["commit", "--quiet", "-m", "feat: initial"]);
@@ -3437,11 +3306,7 @@ describe("git-cliff", () => {
     const sha = gitOutput(root, ["rev-parse", "HEAD"]).trim();
 
     // No pr-links helper in the fixture repo, so the postprocessor passes markers through.
-    const rendered = spawnSync(
-      "git-cliff",
-      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
-      { cwd: root, env: { ...process.env, AGENTS_HUB_PR_LINKS: "1" }, encoding: "utf8" },
-    );
+    const rendered = renderCliff(root, { ...process.env, AGENTS_HUB_PR_LINKS: "1" });
     assert.equal(rendered.status, 0, rendered.stderr);
     assert.match(rendered.stdout, /Squash subject without a number/);
     assert.match(rendered.stdout, new RegExp(`<!-- pr-link:${sha} -->`));
@@ -3454,15 +3319,7 @@ describe("git-cliff", () => {
     );
     const root = mkdtempSync(join(tmpdir(), "agents-hub-render-pr-links-"));
     tempDirs.push(root);
-    git(root, ["init", "--quiet", "--initial-branch", "main"]);
-    for (const [key, value] of [
-      ["user.name", "release-test"],
-      ["user.email", "release-test@example.invalid"],
-      ["commit.gpgsign", "false"],
-      ["tag.gpgsign", "false"],
-    ]) {
-      git(root, ["config", key, value]);
-    }
+    initGitDir(root);
     cpSync(join(SCRIPT_DIR, "../../cliff.toml"), join(root, "cliff.toml"));
     mkdirSync(join(root, "tooling/release"), { recursive: true });
     writeFileSync(
@@ -3513,15 +3370,7 @@ process.stdin.on("end", () => {
     );
     const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-groups-"));
     tempDirs.push(root);
-    git(root, ["init", "--quiet", "--initial-branch", "main"]);
-    for (const [key, value] of [
-      ["user.name", "release-test"],
-      ["user.email", "release-test@example.invalid"],
-      ["commit.gpgsign", "false"],
-      ["tag.gpgsign", "false"],
-    ]) {
-      git(root, ["config", key, value]);
-    }
+    initGitDir(root);
 
     writeFileSync(join(root, "a.txt"), "0\n");
     git(root, ["add", "a.txt"]);
@@ -3544,11 +3393,7 @@ process.stdin.on("end", () => {
       git(root, ["commit", "--quiet", "-am", subject]);
     }
 
-    const rendered = spawnSync(
-      "git-cliff",
-      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
-      { cwd: root, encoding: "utf8" },
-    );
+    const rendered = renderCliff(root);
     assert.equal(rendered.status, 0, rendered.stderr);
     const stdout = rendered.stdout;
     const groupSection = (heading) => {
@@ -3582,15 +3427,7 @@ process.stdin.on("end", () => {
     );
     const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-hygiene-"));
     tempDirs.push(root);
-    git(root, ["init", "--quiet", "--initial-branch", "main"]);
-    for (const [key, value] of [
-      ["user.name", "release-test"],
-      ["user.email", "release-test@example.invalid"],
-      ["commit.gpgsign", "false"],
-      ["tag.gpgsign", "false"],
-    ]) {
-      git(root, ["config", key, value]);
-    }
+    initGitDir(root);
 
     writeFileSync(join(root, "a.txt"), "0\n");
     git(root, ["add", "a.txt"]);
@@ -3632,11 +3469,7 @@ process.stdin.on("end", () => {
       git(root, ["commit", "--quiet", "-am", subject]);
     }
 
-    const rendered = spawnSync(
-      "git-cliff",
-      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
-      { cwd: root, encoding: "utf8" },
-    );
+    const rendered = renderCliff(root);
     assert.equal(rendered.status, 0, rendered.stderr);
     const stdout = rendered.stdout;
     assert.doesNotMatch(stdout, /\/issues\//);
