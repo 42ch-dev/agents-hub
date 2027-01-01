@@ -328,17 +328,31 @@ impl AgentsHub {
             options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
-            let manifest = discover_hub.manifest()?;
-            let env = agents_hub::ProbeEnv::current();
-            let registry = discover_hub.registry();
-            let report = match (options.login_shell, options.extra_dirs.is_empty()) {
-                (false, true) => agents_hub::Discovery::run(&manifest, &env, registry).await,
-                (true, true) => {
-                    agents_hub::Discovery::run_with_login_shell(&manifest, &env, registry).await
+            match (options.login_shell, options.extra_dirs.is_empty()) {
+                (false, true) => {
+                    let manifest = discover_hub.manifest()?;
+                    let env = agents_hub::ProbeEnv::current();
+                    let report =
+                        agents_hub::Discovery::run(&manifest, &env, discover_hub.registry()).await;
+                    Ok::<_, Refused>((manifest, report))
                 }
-                _ => discover_hub.discover_with_options(options).await?,
-            };
-            Ok::<_, Refused>((manifest, report))
+                (true, true) => {
+                    let manifest = discover_hub.manifest()?;
+                    let env = agents_hub::ProbeEnv::current();
+                    let report = agents_hub::Discovery::run_with_login_shell(
+                        &manifest,
+                        &env,
+                        discover_hub.registry(),
+                    )
+                    .await;
+                    Ok::<_, Refused>((manifest, report))
+                }
+                _ => {
+                    let report = discover_hub.discover_with_options(options).await?;
+                    let manifest = discover_hub.manifest()?;
+                    Ok::<_, Refused>((manifest, report))
+                }
+            }
         })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
@@ -486,11 +500,9 @@ impl AgentsHub {
             Ok(report) => {
                 let mut view: DoctorReportView = report.into();
                 if filter.is_none() {
-                    view.entries.extend(
-                        extra_runtimes
-                            .iter()
-                            .map(|extra| extra_runtime_summary(&hub, extra).into()),
-                    );
+                    view.entries.extend(extra_runtimes.iter().map(|extra| {
+                        views::doctor_entry_view_from_summary(extra_runtime_summary(&hub, extra))
+                    }));
                 }
                 Ok(view)
             }
@@ -501,7 +513,9 @@ impl AgentsHub {
                         .find(|extra| extra_runtime_matches(extra, filter))
                 }) {
                     return Ok(DoctorReportView {
-                        entries: vec![extra_runtime_summary(&hub, extra).into()],
+                        entries: vec![views::doctor_entry_view_from_summary(
+                            extra_runtime_summary(&hub, extra),
+                        )],
                     });
                 }
                 Err(refusal_to_js_error(error))
