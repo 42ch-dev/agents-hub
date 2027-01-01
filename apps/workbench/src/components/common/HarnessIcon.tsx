@@ -9,6 +9,8 @@ export type HarnessIconColorMode = "monochrome" | "accent";
 export type HarnessColorScheme = "light" | "dark";
 
 const metaCache = new Map<string, HarnessCatalogEntryView | null>();
+const iconCache = new Map<string, HarnessIconView>();
+const pathCache = new Map<string, Path2D>();
 
 export function harnessMetaFor(entry: string): HarnessCatalogEntryView | null {
   const cached = metaCache.get(entry);
@@ -31,7 +33,13 @@ export function resolveHarnessPresentation(
   const meta = harnessMetaFor(entry);
   const fallbackLabel = displayName && displayName.length > 0 ? displayName : entry;
   const label = meta?.displayName ?? fallbackLabel;
-  const icon = AgentsHub.harnessIconOrFallback(entry, meta?.displayName ?? label);
+  const lookupName = meta?.displayName ?? label;
+  const iconKey = `${entry}\u0000${lookupName}`;
+  let icon = iconCache.get(iconKey);
+  if (icon === undefined) {
+    icon = AgentsHub.harnessIconOrFallback(entry, lookupName);
+    iconCache.set(iconKey, icon);
+  }
   return { meta, icon, label };
 }
 
@@ -101,7 +109,12 @@ export function drawHarnessIcon(
   ctx.fillStyle = paint;
   ctx.strokeStyle = paint;
   for (const pathEntry of icon.paths) {
-    const path = new Path2D(pathEntry.d);
+    const pathKey = `${pathEntry.d}\u0000${pathEntry.fillRule ?? ""}\u0000${pathEntry.stroke ? "stroke" : "fill"}`;
+    let path = pathCache.get(pathKey);
+    if (path === undefined) {
+      path = new Path2D(pathEntry.d);
+      pathCache.set(pathKey, path);
+    }
     if (pathEntry.stroke) {
       ctx.lineWidth = pathEntry.strokeWidth ?? 1.5;
       ctx.lineJoin = "round";
@@ -142,7 +155,6 @@ export function HarnessIcon(props: {
       </View>
     );
   }
-  const scheme: HarnessColorScheme = colorScheme() === "dark" ? "dark" : "light";
   return (
     <View
       testID={props.testID}
@@ -157,7 +169,10 @@ export function HarnessIcon(props: {
         testID={props.testID ? `${props.testID}-initials` : undefined}
         style={[
           styles.harnessIconText,
-          { fontSize: Math.round(size * 0.42), color: harnessIconPaint(meta, mode, scheme) },
+          {
+            fontSize: Math.round(size * 0.42),
+            color: harnessIconPaint(meta, mode, colorScheme() === "dark" ? "dark" : "light"),
+          },
         ]}
       >
         {icon.initials ?? ""}

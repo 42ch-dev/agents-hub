@@ -152,7 +152,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   let hub: AgentsHub | null = null, hubOpening: Promise<AgentsHub> | null = null, session: Session | null = null;
   let disposed = false, catalogToken = 0, probeToken = 0, discoverToken = 0;
-  let openToken = 0, turnToken = 0, closeToken = 0, sessionModelsToken = 0;
+  let openToken = 0, turnToken = 0, closeToken = 0, sessionModelsToken = 0, modelSwitchToken = 0;
   let approvalSettler: ((decision: ApprovalDecisionView) => void) | null = null;
 
   const busyTransition = () => sessionOpen() || opening() || closing();
@@ -392,11 +392,18 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   async function selectAdvertisedModel(model: ModelView) {
     if (disposed || closing()) return;
+    const token = ++modelSwitchToken;
     const effective = effectiveConsent(), modelProvider = model.provider?.trim() ?? "";
-    override.set(modelProvider !== "" ? { ...effective, modelId: model.modelId, provider: modelProvider } : { ...effective, modelId: model.modelId });
-    if (sending() || !session || !sessionOpen()) return;
+    const nextOverride = modelProvider !== "" ? { ...effective, modelId: model.modelId, provider: modelProvider } : { ...effective, modelId: model.modelId };
+    if (sending() || !session || !sessionOpen()) {
+      override.set(nextOverride);
+      return;
+    }
     const binding = sessionBinding() ?? consoleBinding();
-    if (binding?.supportsSetModel !== true) return;
+    if (binding?.supportsSetModel !== true) {
+      override.set(nextOverride);
+      return;
+    }
     const provider = (modelProvider || effective.provider).trim();
     const namedProvider = provider !== "" && provider !== "host_managed";
     const providerAware = binding.supportsModelProvider === true;
@@ -405,11 +412,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const activeSession = session;
     try {
       await activeSession.setModel(modelSelection);
-      if (!disposed && session === activeSession && sessionOpen()) {
-        sessionCurrentModel.set(model); turnRefusal.set(null);
-      }
+      if (disposed || token !== modelSwitchToken || session !== activeSession || !sessionOpen()) return;
+      override.set(nextOverride);
+      sessionCurrentModel.set(model); turnRefusal.set(null);
     } catch (error) {
-      if (disposed || session !== activeSession) return;
+      if (disposed || token !== modelSwitchToken || session !== activeSession) return;
       const next = toRefusal(error);
       if (providerAware && !namedProvider && next.code === "INVALID_INPUT"
         && /require/i.test(next.message) && /provider/i.test(next.message)) return;
@@ -484,7 +491,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         return;
       }
       const currentHandle = currentSelection?.handle ?? null;
-      selectRuntime(list.find((runtime) => runtime.handle === currentHandle) ?? list[0] ?? null, mode());
+      const currentEntry = currentSelection?.entry ?? null;
+      selectRuntime(list.find((runtime) => runtime.handle === currentHandle)
+        ?? list.find((runtime) => runtime.entry === currentEntry)
+        ?? list[0] ?? null, mode());
     } catch (error) {
       if (!disposed && token === discoverToken) discoveryError.set(toRefusal(error));
     } finally {
@@ -506,7 +516,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     try {
       const adaptation = adaptationFor(discovery(), runtime.entry);
       const targetProfile = resolveInspectorProfile(profileFilter(), supportedProfiles() ?? adaptation?.supportedProfiles ?? [], adaptation);
-      const result = await hub.probeFor(runtime, targetProfile);
+      const binding = selectedBinding();
+      const result = binding !== null
+        ? await hub.probeForBinding(runtime, binding, targetProfile)
+        : await hub.probeFor(runtime, targetProfile);
       if (!disposed && token === probeToken && selectedRuntime()?.handle === runtimeHandle) probe.set(result);
     } catch (error) {
       if (!disposed && token === probeToken && selectedRuntime()?.handle === runtimeHandle) probeRefusal.set(toRefusal(error));
@@ -706,6 +719,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       if (disposed || token !== closeToken) return;
       turnToken += 1; sending.set(false); cancelling.set(false);
       if (session === activeSession) session = null;
+      clearSessionModels();
       reclaim.set(proof); sessionOpen.set(false); sessionInfo.set(null);
     } catch (error) {
       if (!disposed && token === closeToken) closeRefusal.set(toRefusal(error));
@@ -719,11 +733,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     settlePendingApproval();
     hubOpening = null;
     discoverToken += 1; catalogToken += 1; probeToken += 1; openToken += 1;
-    turnToken += 1; closeToken += 1; sessionModelsToken += 1;
+    turnToken += 1; closeToken += 1; sessionModelsToken += 1; modelSwitchToken += 1;
     const activeSession = session, activeHub = hub;
     session = null; hub = null;
-    if (activeSession) void activeSession.close().catch(() => undefined);
-    if (activeHub) void activeHub.close().catch(() => undefined);
+    void (async () => {
+      if (activeSession) await activeSession.close().catch(() => undefined);
+      if (activeHub) await activeHub.close().catch(() => undefined);
+    })();
   }
 
   return {

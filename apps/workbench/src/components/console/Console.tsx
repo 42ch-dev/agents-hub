@@ -753,7 +753,7 @@ export function Console(props: { store: WorkbenchStore }) {
         <View testID="event-feed">
           <Each
             of={store.frames()}
-            key={(frame, index) => `${String(frame.seq)}-${frame.kind}-${String(index)}`}
+            key={(frame) => `${String(frame.seq)}-${frame.kind}`}
           >
             {(frame) => (
               <View testID="frame-row" style={styles.frameRow}>

@@ -1,7 +1,18 @@
 import { createServer } from "node:http";
 import type { IncomingMessage } from "node:http";
 
-const port = Number(process.env.PORT ?? process.argv[2] ?? "43117");
+const portInput = process.env.PORT ?? process.argv[2] ?? "43117";
+const trimmedPort = portInput.trim();
+if (!/^\d+$/.test(trimmedPort)) {
+  console.error(`LOOPBACK_ERROR invalid PORT ${JSON.stringify(portInput)}`);
+  process.exit(1);
+}
+const port = Number(trimmedPort);
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  console.error(`LOOPBACK_ERROR invalid PORT ${JSON.stringify(portInput)}`);
+  process.exit(1);
+}
+let actualPort = port;
 const host = "127.0.0.1";
 const defaultModel = process.env.AGENTS_HUB_LOOPBACK_MODEL || "synthetic-model";
 
@@ -146,76 +157,92 @@ async function readJson(request: IncomingMessage): Promise<Json> {
 }
 
 const server = createServer(async (request, response) => {
-  const method = request.method ?? "GET";
-  const path = (request.url ?? "/").split("?")[0];
-  if (method === "GET" && path === "/health") {
-    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
-    response.end(JSON.stringify({ ok: true, baseUrl: `http://${host}:${port}/v1`, model: defaultModel }));
-    return;
-  }
-  if (method === "GET" && path === "/v1/models") {
-    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
-    response.end(
-      JSON.stringify({
-        object: "list",
-        data: [{ id: defaultModel, object: "model", created: 0, owned_by: "loopback" }],
-      }),
-    );
-    return;
-  }
-  const generation =
-    method === "POST" &&
-    (path === "/v1/chat/completions" || path === "/v1/responses" || path === "/v1/messages");
-  if (!generation) {
-    response.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
-    response.end(JSON.stringify({ error: { message: "not found", type: "invalid_request_error" } }));
-    return;
-  }
-  let body: Json;
   try {
-    body = await readJson(request);
-  } catch (error) {
-    response.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
-    response.end(
-      JSON.stringify({
-        error: {
-          message: error instanceof Error ? error.message : "invalid JSON body",
-          type: "invalid_request_error",
-        },
-      }),
-    );
-    return;
-  }
-  const model = typeof body.model === "string" && body.model.length > 0 ? body.model : defaultModel;
-  const stream = body.stream === true;
-  let route = "messages";
-  if (path === "/v1/chat/completions") route = "chat-completions";
-  else if (path === "/v1/responses") route = "responses";
-  console.log(`LOOPBACK_REQUEST method=POST route=${route} stream=${String(stream)}`);
-  if (stream) {
-    const frames =
+    const method = request.method ?? "GET";
+    const path = (request.url ?? "/").split("?")[0];
+    if (method === "GET" && path === "/health") {
+      response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      response.end(JSON.stringify({ ok: true, baseUrl: `http://${host}:${actualPort}/v1`, model: defaultModel }));
+      return;
+    }
+    if (method === "GET" && path === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      response.end(
+        JSON.stringify({
+          object: "list",
+          data: [{ id: defaultModel, object: "model", created: 0, owned_by: "loopback" }],
+        }),
+      );
+      return;
+    }
+    const generation =
+      method === "POST" &&
+      (path === "/v1/chat/completions" || path === "/v1/responses" || path === "/v1/messages");
+    if (!generation) {
+      response.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      response.end(JSON.stringify({ error: { message: "not found", type: "invalid_request_error" } }));
+      return;
+    }
+    let body: Json;
+    try {
+      body = await readJson(request);
+    } catch (error) {
+      response.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      response.end(
+        JSON.stringify({
+          error: {
+            message: error instanceof Error ? error.message : "invalid JSON body",
+            type: "invalid_request_error",
+          },
+        }),
+      );
+      return;
+    }
+    const model = typeof body.model === "string" && body.model.length > 0 ? body.model : defaultModel;
+    const stream = body.stream === true;
+    let route = "messages";
+    if (path === "/v1/chat/completions") route = "chat-completions";
+    else if (path === "/v1/responses") route = "responses";
+    console.log(`LOOPBACK_REQUEST method=POST route=${route} stream=${String(stream)}`);
+    if (stream) {
+      const frames =
+        route === "chat-completions"
+          ? chatFrames(model)
+          : route === "responses"
+            ? responsesFrames(model)
+            : messagesFrames(model);
+      response.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "close",
+      });
+      for (const frame of frames) response.write(frame);
+      response.end();
+      return;
+    }
+    const payload =
       route === "chat-completions"
-        ? chatFrames(model)
+        ? chatJson(model)
         : route === "responses"
-          ? responsesFrames(model)
-          : messagesFrames(model);
-    response.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "close",
-    });
-    for (const frame of frames) response.write(frame);
-    response.end();
-    return;
+          ? responseJson(model, "completed")
+          : messageJson(model, "end_turn");
+    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+    response.end(JSON.stringify(payload));
+  } catch (error) {
+    if (!response.headersSent) {
+      response.writeHead(500, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
+      response.end(
+        JSON.stringify({
+          error: {
+            message: error instanceof Error ? error.message : "internal error",
+            type: "internal_error",
+          },
+        }),
+      );
+    } else if (!response.writableEnded) {
+      response.end();
+    }
   }
-  const payload =
-    route === "chat-completions"
-      ? chatJson(model)
-      : route === "responses"
-        ? responseJson(model, "completed")
-        : messageJson(model, "end_turn");
-  response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });
-  response.end(JSON.stringify(payload));
 });
 
 server.on("error", (error) => {
@@ -224,11 +251,14 @@ server.on("error", (error) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`LOOPBACK_READY http://${host}:${port}/v1 model=${defaultModel}`);
+  const address = server.address();
+  actualPort = typeof address === "object" && address !== null ? address.port : port;
+  console.log(`LOOPBACK_READY http://${host}:${actualPort}/v1 model=${defaultModel}`);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    server.closeAllConnections();
     server.close(() => process.exit(0));
   });
 }
