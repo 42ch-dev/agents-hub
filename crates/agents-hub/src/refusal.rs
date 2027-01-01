@@ -1496,14 +1496,6 @@ mod tests {
             refusal.message,
             "upstream failed: 429 Too Many Requests for [redacted] [redacted] [redacted] Bearer [redacted]"
         );
-        for forbidden in [
-            "sk-live-secret-token",
-            concat!("alice", "@", "example.invalid"),
-            "/Users/alice",
-            "abc123",
-        ] {
-            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
-        }
         assert!(!refusal.prompt_dispatched);
     }
 
@@ -1521,16 +1513,6 @@ mod tests {
             refusal.message,
             "upstream failed: 429 Too Many Requests: [redacted] [redacted] [redacted] [redacted] [redacted] (retry later)"
         );
-        for secret in [
-            concat!("xoxb", "-demo-token"),
-            "AKIADEMOEXAMPLEKEY",
-            "ghp_demo-token",
-            "eyJhbGciOiJIUzI1NiJ9",
-            "sk-demo-token",
-        ] {
-            assert!(!refusal.message.contains(secret), "leaked {secret}");
-        }
-        assert!(refusal.message.ends_with("(retry later)"));
     }
 
     #[test]
@@ -1553,10 +1535,6 @@ mod tests {
                 "[redacted] [redacted] Bearer [redacted] (retry later)"
             )
         );
-        for secret in ["hunter2", "hunter3", "hunter4", "hunter5"] {
-            assert!(!refusal.message.contains(secret), "leaked {secret}");
-        }
-        assert!(refusal.message.ends_with("(retry later)"));
     }
 
     #[test]
@@ -1586,9 +1564,6 @@ mod tests {
                 "x-api-key [redacted] token [redacted] missing api key [redacted]"
             )
         );
-        for secret in ["abc123", "hunter2"] {
-            assert!(!refusal.message.contains(secret), "leaked {secret}");
-        }
         assert_eq!(
             sanitize_upstream_detail("the token expired"),
             Some("the token [redacted]".to_owned())
@@ -1623,11 +1598,6 @@ mod tests {
             let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
             assert_eq!(refusal.code, Refusal::RateLimited);
             assert_eq!(refusal.message, format!("upstream failed: {expected}"));
-            assert!(
-                !refusal.message.contains("opaqueTok123456"),
-                "leaked opaque token in {}",
-                refusal.message
-            );
         }
     }
 
@@ -1646,9 +1616,6 @@ mod tests {
                 "[redacted] [redacted] [redacted] (retry later)"
             )
         );
-        for secret in ["alpha", "bravo"] {
-            assert!(!refusal.message.contains(secret), "leaked {secret}");
-        }
         assert_eq!(
             sanitize_upstream_detail("failed password: \"alpha bravo\""),
             Some("failed [redacted] [redacted] [redacted]".to_owned())
@@ -1679,13 +1646,6 @@ mod tests {
             let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
             assert_eq!(refusal.code, Refusal::RateLimited);
             assert_eq!(refusal.message, format!("upstream failed: {expected}"));
-            for secret in ["alpha", "bravo"] {
-                assert!(
-                    !refusal.message.contains(secret),
-                    "leaked {secret} in {}",
-                    refusal.message
-                );
-            }
         }
     }
 
@@ -1708,15 +1668,6 @@ mod tests {
                 "[redacted] [redacted] [redacted] [redacted] (retry later)"
             )
         );
-        for secret in [
-            "AKIADEMOEXAMPLEKEY",
-            concat!("xoxb", "-demo-token"),
-            "sk-demo-token",
-            "ghp_demo-token",
-        ] {
-            assert!(!refusal.message.contains(secret), "leaked {secret}");
-        }
-        assert!(refusal.message.ends_with("(retry later)"));
     }
 
     #[test]

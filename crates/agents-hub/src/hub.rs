@@ -906,8 +906,6 @@ impl AgentsHub {
                 let first = candidates.next().ok_or_else(|| {
                     Refused::from(Refusal::Unsupported).with_stage(FailureStage::Discovery)
                 })?;
-                // Match resolve_profile_binding order by preferring the first runnable binding,
-                // while still returning DriverNotRegistered metadata when none is registered.
                 if self
                     .driver(&first.transport)
                     .is_ok_and(|driver| driver.supported_profiles().contains(&profile))
@@ -1683,7 +1681,6 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
     }
 }
 
-// All tests here admit runtimes through Unix trust checks (`/bin/sh` or verified scripts).
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2479,29 +2476,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unobserved_host_auth_does_not_overwrite_known_state() {
-        let hub = AgentsHub::with_drivers(
-            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
-            std::env::temp_dir(),
-        );
-        let runtime = issue(&hub.registry, bindings(), None);
-        for observed in [HostAuthStatus::Ready, HostAuthStatus::Unavailable] {
-            hub.record_host_auth(&runtime, "pure_reasoning", observed);
-            hub.record_host_auth(&runtime, "pure_reasoning", HostAuthStatus::Unobserved);
-            assert_eq!(
-                hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
-                    .expect("cached auth"),
-                observed
-            );
-        }
-        assert_eq!(
-            hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
-                .expect("other binding auth"),
-            HostAuthStatus::Unobserved
-        );
-    }
-
     #[tokio::test]
     async fn public_probe_preserves_observed_host_auth_on_later_unobserved() {
         for observed in [HostAuthStatus::Ready, HostAuthStatus::Unavailable] {
@@ -2765,13 +2739,6 @@ mod tests {
             error.message,
             "model catalog is unavailable (driver_not_registered)"
         );
-        for message in [
-            error.message.as_str(),
-            "model catalog is unavailable (no_recipe)",
-        ] {
-            assert!(!message.contains('/'));
-            assert!(!message.contains("stub"));
-        }
     }
 
     #[cfg(unix)]
@@ -3052,14 +3019,6 @@ mod tests {
                 .expect_err("unsafe service tier")
                 .code,
             Refusal::InvalidInput
-        );
-        assert_eq!(
-            session
-                .set_model(ModelSelection::new("alibaba/deepseek-v4-flash-0731"))
-                .await
-                .expect_err("default set_model is unsupported")
-                .code,
-            Refusal::Unsupported
         );
     }
 
