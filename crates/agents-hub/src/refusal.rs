@@ -1219,8 +1219,7 @@ fn scheme_redaction(token: &str) -> Option<SchemeRedaction> {
     if token.contains(is_compact_delimiter) {
         let last = token
             .split(is_compact_delimiter)
-            .filter(|sub| !sub.is_empty())
-            .next_back()?;
+            .rfind(|sub| !sub.is_empty())?;
         if token_ends_with_auth_scheme(last) {
             return Some(match unclosed_auth_scheme_quote(last) {
                 Some(quote) => SchemeRedaction::Quote(quote),

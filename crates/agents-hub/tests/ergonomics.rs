@@ -797,6 +797,205 @@ mod fixtures {
         assert_eq!(error.code, Refusal::ReclaimUnverified);
         assert_eq!(error.stage(), Some(agents_hub::FailureStage::Reclaim));
     }
+
+    #[tokio::test]
+    async fn find_runtime_with_options_scans_only_requested_entry() {
+        let (_dir, bin) = bin_dir();
+        let (hub, _, _) = hub_with_driver();
+        let options = DiscoveryOptions::new().with_extra_dirs(vec![bin]);
+        let found = hub
+            .find_runtime_with_options("  FX ", options.clone())
+            .await
+            .expect("find runtime")
+            .expect("alias verified");
+        assert_eq!(
+            hub.registry()
+                .resolve(&found)
+                .expect("resolve handle")
+                .entry_id,
+            "fixture"
+        );
+        assert!(
+            hub.find_runtime_with_options("no-such-entry", options)
+                .await
+                .expect("unknown entry")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_entry_filter_probes_only_the_selected_entry() {
+        let (_dir, bin) = bin_dir();
+        let (hub, probe_calls, _) = hub_with_driver();
+        let report = hub
+            .doctor(
+                DoctorOptions::new()
+                    .with_discovery(DiscoveryOptions::new().with_extra_dirs(vec![bin]))
+                    .with_probe(true)
+                    .with_entry(Some("FX".to_owned())),
+            )
+            .await
+            .expect("filtered doctor report");
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].entry, "fixture");
+        assert_eq!(
+            report.entries[0].probe_host_auth,
+            Some(HostAuthStatus::Ready)
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct BarrierDriver {
+        barrier: Arc<tokio::sync::Barrier>,
+        probe_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for BarrierDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            acp_transport()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            self.barrier.wait().await;
+            let support = self.support();
+            Ok(ProbeReport::new(
+                runtime.clone(),
+                self.id(),
+                profile,
+                support.to_capabilities(),
+                support,
+                self.supported_profiles(),
+                PureReasoningSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported),
+                StructuredShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported),
+                HostAuthStatus::Ready,
+                Duration::from_millis(1),
+            ))
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    fn two_entry_manifest() -> Manifest {
+        Manifest::parse(
+            r#"{
+                "version": 2,
+                "entries": [
+                    {
+                        "id": "alpha",
+                        "command": "fixture-alpha",
+                        "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}]
+                    },
+                    {
+                        "id": "beta",
+                        "command": "fixture-beta",
+                        "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}]
+                    },
+                    {
+                        "id": "missing",
+                        "command": "fixture-missing",
+                        "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}]
+                    }
+                ]
+            }"#,
+        )
+        .expect("two-entry manifest")
+    }
+
+    #[tokio::test]
+    async fn doctor_probe_runs_concurrently_and_preserves_entry_order_and_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        executable(dir.path(), "fixture-alpha", 0o755);
+        executable(dir.path(), "fixture-beta", 0o755);
+        let extra_dirs = vec![dir.path().to_path_buf()];
+        let concurrent_calls = Arc::new(AtomicUsize::new(0));
+        let serial_calls = Arc::new(AtomicUsize::new(0));
+        let concurrent_hub = AgentsHub::with_drivers(
+            vec![Arc::new(BarrierDriver {
+                barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                probe_calls: Arc::clone(&concurrent_calls),
+            })],
+            std::env::temp_dir(),
+        )
+        .with_manifest(two_entry_manifest());
+        let serial_hub = AgentsHub::with_drivers(
+            vec![Arc::new(BarrierDriver {
+                barrier: Arc::new(tokio::sync::Barrier::new(1)),
+                probe_calls: Arc::clone(&serial_calls),
+            })],
+            std::env::temp_dir(),
+        )
+        .with_manifest(two_entry_manifest());
+        let options = || {
+            DoctorOptions::new()
+                .with_discovery(DiscoveryOptions::new().with_extra_dirs(extra_dirs.clone()))
+                .with_probe(true)
+        };
+        let concurrent =
+            tokio::time::timeout(Duration::from_secs(5), concurrent_hub.doctor(options()))
+                .await
+                .expect("concurrent probes complete within timeout")
+                .expect("concurrent doctor report");
+        let serial = serial_hub
+            .doctor(options())
+            .await
+            .expect("serial doctor report");
+        assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(serial_calls.load(Ordering::SeqCst), 2);
+        let ids: Vec<&str> = concurrent
+            .entries
+            .iter()
+            .map(|entry| entry.entry.as_str())
+            .collect();
+        assert_eq!(ids, ["alpha", "beta", "missing"]);
+        for entry in &concurrent.entries[..2] {
+            assert_eq!(entry.probe_profile, Some(SessionProfile::Agentic));
+            assert_eq!(entry.probe_host_auth, Some(HostAuthStatus::Ready));
+            assert_eq!(entry.host_auth, HostAuthStatus::Ready);
+            assert!(entry.probe_latency_ms.is_some());
+            assert_eq!(entry.probe_failure_stage, None);
+            assert_eq!(entry.probe_refusal, None);
+        }
+        assert_eq!(concurrent.entries[2].probe_profile, None);
+        let strip = |report: agents_hub::DoctorReport| {
+            let mut entries = report.entries;
+            for entry in &mut entries {
+                entry.probe_latency_ms = None;
+                entry.runtime = None;
+            }
+            entries
+        };
+        assert_eq!(strip(concurrent), strip(serial));
+    }
 }
 
 #[test]

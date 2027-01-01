@@ -1161,6 +1161,18 @@ pub enum StopReason {
     Cancelled,
 }
 
+impl StopReason {
+    /// Returns the stable snake_case literal for this stop reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTurns => "max_turns",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Token usage reported for a completed turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
@@ -1872,6 +1884,22 @@ pub enum DriverId {
     PiRpc,
 }
 
+impl DriverId {
+    /// Returns the stable snake_case literal for this driver id.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+            Self::OmpRpc => "omp_rpc",
+            Self::OmpStructuredShot => "omp_structured_shot",
+            Self::PiRpc => "pi_rpc",
+        }
+    }
+}
+
 /// Native SDK implementations supported by the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1883,6 +1911,18 @@ pub enum Sdk {
     Codex,
     /// DeepSeek Harness native SDK.
     Dsh,
+}
+
+impl Sdk {
+    /// Returns the stable snake_case literal for this native SDK.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+        }
+    }
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.
@@ -3289,6 +3329,9 @@ pub trait Driver: Send + Sync {
         self.declared().permission_policy
     }
     /// Lists the models a runtime reports, without sending a prompt.
+    ///
+    /// Implementations must sanitize any external harness data in the returned
+    /// catalog, for example by calling [`ModelCatalog::sanitized`].
     ///
     /// # Errors
     ///

@@ -13,7 +13,7 @@ use agents_hub::{
     McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
     ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
-    SessionSeal, StructuredShotTask, ToolCallStatus, Transport, TurnFrame, TurnOutcome,
+    SessionSeal, StopReason, StructuredShotTask, ToolCallStatus, Transport, TurnFrame, TurnOutcome,
     TurnRequest, Usage, UsageFrame, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
@@ -1176,6 +1176,47 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
         .expect("codex recipe"),
         json!({"native_sdk": {"sdk": "codex", "args": []}})
     );
+}
+
+#[test]
+fn core_enum_as_str_matches_serde_snake_case_literals() {
+    for (driver, literal) in [
+        (DriverId::Acp, "acp"),
+        (DriverId::Claude, "claude"),
+        (DriverId::Codex, "codex"),
+        (DriverId::Dsh, "dsh"),
+        (DriverId::OmpRpc, "omp_rpc"),
+        (DriverId::OmpStructuredShot, "omp_structured_shot"),
+        (DriverId::PiRpc, "pi_rpc"),
+    ] {
+        assert_eq!(driver.as_str(), literal);
+        assert_eq!(
+            serde_json::to_value(driver).expect("serialize driver id"),
+            json!(literal)
+        );
+    }
+    for (reason, literal) in [
+        (StopReason::EndTurn, "end_turn"),
+        (StopReason::MaxTurns, "max_turns"),
+        (StopReason::Cancelled, "cancelled"),
+    ] {
+        assert_eq!(reason.as_str(), literal);
+        assert_eq!(
+            serde_json::to_value(reason).expect("serialize stop reason"),
+            json!(literal)
+        );
+    }
+    for (sdk, literal) in [
+        (Sdk::Claude, "claude"),
+        (Sdk::Codex, "codex"),
+        (Sdk::Dsh, "dsh"),
+    ] {
+        assert_eq!(sdk.as_str(), literal);
+        assert_eq!(
+            serde_json::to_value(sdk).expect("serialize sdk"),
+            json!(literal)
+        );
+    }
 }
 
 #[test]

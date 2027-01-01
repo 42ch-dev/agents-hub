@@ -304,9 +304,11 @@ impl AgentsHub {
         let result = match manifest {
             Ok(manifest) => {
                 let env = ProbeEnv::current();
+                let scan =
+                    single_entry_manifest(&manifest, canonical_entry_id(&manifest, entry_id));
                 let report =
-                    Discovery::run_with_options(&manifest, &env, &self.registry, &options).await;
-                Ok(report.verified(&manifest, entry_id))
+                    Discovery::run_with_options(&scan, &env, &self.registry, &options).await;
+                Ok(report.verified(&scan, entry_id))
             }
             Err(error) => Err(error),
         };
@@ -785,7 +787,7 @@ impl AgentsHub {
         .await
         .map_err(|error: Refused| error.with_default_stage(FailureStage::Catalog))?;
         models.harness_id = verified.entry_id.clone();
-        Ok(models.sanitized())
+        Ok(models)
     }
 
     fn unbound_catalog_tier(&self, verified: &VerifiedRuntime) -> (CatalogTier, CatalogReason) {
@@ -1631,7 +1633,6 @@ impl BoundedSession {
     }
 }
 
-#[cfg(feature = "tracing")]
 fn canonical_entry_id(manifest: &Manifest, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let wanted = trimmed.to_lowercase();
@@ -1641,6 +1642,16 @@ fn canonical_entry_id(manifest: &Manifest, raw: &str) -> Option<String> {
         .find(|entry| entry.id.trim().to_lowercase() == wanted)
         .or_else(|| manifest.normalize(trimmed))
         .map(|entry| entry.id.clone())
+}
+
+fn single_entry_manifest(manifest: &Manifest, entry_id: Option<String>) -> Manifest {
+    let entries = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry_id.as_deref().is_some_and(|id| entry.id == id))
+        .cloned()
+        .collect();
+    Manifest::new(manifest.version, entries)
 }
 
 /// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.
@@ -1760,8 +1771,17 @@ mod tests {
         bindings: Vec<ProfileBinding>,
         catalog: Option<CatalogBinding>,
     ) -> RuntimeHandle {
+        issue_for(registry, "host", bindings, catalog)
+    }
+
+    fn issue_for(
+        registry: &RuntimeRegistry,
+        entry_id: &str,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+    ) -> RuntimeHandle {
         let verified =
-            VerifiedRuntime::verify("host".to_owned(), bindings, catalog, Path::new("/bin/sh"))
+            VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, Path::new("/bin/sh"))
                 .expect("verify fixture host");
         registry.issue(verified)
     }
@@ -2600,7 +2620,7 @@ mod tests {
         driver.probe_auth = HostAuthStatus::Ready;
         let hub = AgentsHub::with_drivers(vec![Arc::new(driver)], std::env::temp_dir());
         let runtime = issue(&hub.registry, bindings(), None);
-        let other_runtime = issue(&hub.registry, bindings(), None);
+        let other_runtime = issue_for(&hub.registry, "other-host", bindings(), None);
         let entry = Entry {
             id: "omp".to_owned(),
             display_name: None,
@@ -3121,7 +3141,7 @@ mod tests {
     fn invalidate_clears_matching_host_auth_entries() {
         let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
         let runtime = issue(&hub.registry, bindings(), None);
-        let other = issue(&hub.registry, bindings(), None);
+        let other = issue_for(&hub.registry, "other-host", bindings(), None);
         hub.record_host_auth(&runtime, "acp", HostAuthStatus::Unavailable);
         hub.record_host_auth(&runtime, "pure_reasoning", HostAuthStatus::Ready);
         hub.record_host_auth(&other, "acp", HostAuthStatus::Ready);

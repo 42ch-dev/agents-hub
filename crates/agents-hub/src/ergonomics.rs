@@ -17,9 +17,11 @@ use crate::manifest::{Entry, Manifest};
 use crate::refusal::{FailureStage, Refusal, Refused};
 use crate::supervise::{Cleanup, ReclaimProof, TreeExit};
 use crate::{
-    AdaptationReason, AgentsHub, CatalogTier, FrameSink, HostAuthStatus, RuntimeHandle,
-    SessionOptions, SessionProfile, TurnFrame, TurnOutcome, TurnRequest,
+    AdaptationReason, AgentsHub, CatalogTier, FrameSink, HostAuthStatus, ProbeReport,
+    RuntimeHandle, SessionOptions, SessionProfile, TurnFrame, TurnOutcome, TurnRequest,
 };
+
+const DOCTOR_PROBE_CONCURRENCY: usize = 4;
 
 /// Sanitized discovery verdict category for one manifest entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,40 +376,95 @@ impl AgentsHub {
             {
                 trace_entry = wanted.clone();
             }
+            let filtered = wanted.as_deref().map(|wanted| {
+                Manifest::new(
+                    manifest.version,
+                    manifest
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.id == wanted)
+                        .cloned()
+                        .collect(),
+                )
+            });
+            let scan_manifest = filtered.as_ref().unwrap_or(&manifest);
             let env = ProbeEnv::current();
-            let report =
-                Discovery::run_with_options(&manifest, &env, self.registry(), &options.discovery)
-                    .await;
-            let mut summaries = summaries_from_report(self, &manifest, &report);
-            if let Some(wanted) = wanted {
-                summaries.retain(|summary| summary.entry == wanted);
-            }
-            let mut entries = Vec::with_capacity(summaries.len());
-            for summary in summaries {
-                let mut entry = DoctorEntry::from_summary(&summary);
-                if options.probe
-                    && let (Some(handle), Some(profile)) = (
-                        summary.runtime.as_ref(),
-                        summary.adaptation.supported_profiles.first().copied(),
-                    )
-                {
-                    let started = Instant::now();
-                    let result = self.probe_for(handle, profile).await;
+            let report = Discovery::run_with_options(
+                scan_manifest,
+                &env,
+                self.registry(),
+                &options.discovery,
+            )
+            .await;
+            let summaries = summaries_from_report(self, scan_manifest, &report);
+            let mut entries: Vec<DoctorEntry> =
+                summaries.iter().map(DoctorEntry::from_summary).collect();
+            if options.probe {
+                let jobs: Vec<(usize, RuntimeHandle, SessionProfile)> = summaries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, summary)| {
+                        let handle = summary.runtime.as_ref()?;
+                        let profile = summary.adaptation.supported_profiles.first().copied()?;
+                        Some((index, handle.clone(), profile))
+                    })
+                    .collect();
+                let mut probes: Vec<Option<(u64, Result<ProbeReport, Refused>)>> =
+                    (0..entries.len()).map(|_| None).collect();
+                let mut join_set: tokio::task::JoinSet<(usize, u64, Result<ProbeReport, Refused>)> =
+                    tokio::task::JoinSet::new();
+                let mut next = 0;
+                while next < jobs.len() || !join_set.is_empty() {
+                    while next < jobs.len() && join_set.len() < DOCTOR_PROBE_CONCURRENCY {
+                        let (index, handle, profile) = jobs[next].clone();
+                        next += 1;
+                        let hub = self.clone();
+                        join_set.spawn(async move {
+                            let started = Instant::now();
+                            let result = hub.probe_for(&handle, profile).await;
+                            let latency_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            (index, latency_ms, result)
+                        });
+                    }
+                    let Some(joined) = join_set.join_next().await else {
+                        break;
+                    };
+                    match joined {
+                        Ok((index, latency_ms, result)) => {
+                            probes[index] = Some((latency_ms, result));
+                        }
+                        Err(error) => {
+                            if error.is_panic() {
+                                std::panic::resume_unwind(error.into_panic());
+                            }
+                            return Err(Refused::new(
+                                Refusal::Internal,
+                                "doctor probe task was cancelled",
+                            )
+                            .with_stage(FailureStage::Discovery));
+                        }
+                    }
+                }
+                for (index, handle, profile) in jobs {
+                    let Some((latency_ms, result)) = probes[index].take() else {
+                        continue;
+                    };
+                    let entry = &mut entries[index];
                     entry.probe_profile = Some(profile);
-                    entry.probe_latency_ms =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    entry.probe_latency_ms = Some(latency_ms);
                     match result {
                         Ok(probe) => {
                             entry.probe_host_auth = Some(probe.host_auth);
                             entry.host_auth = self
-                                .host_auth_status_for(handle, profile)
+                                .host_auth_status_for(&handle, profile)
                                 .unwrap_or(probe.host_auth);
                         }
                         Err(error) => {
                             entry.probe_failure_stage = error.stage();
                             entry.probe_refusal = Some(error.code);
                             entry.probe_host_auth =
-                                Some(self.host_auth_status_for(handle, profile).unwrap_or(
+                                Some(self.host_auth_status_for(&handle, profile).unwrap_or(
                                     if error.code == Refusal::HostAuthUnavailable {
                                         HostAuthStatus::Unavailable
                                     } else {
@@ -419,12 +476,17 @@ impl AgentsHub {
                             }
                         }
                     }
-                    refresh_binding_host_auth(self, handle, &mut entry.profile_bindings);
-                    refresh_binding_host_auth(self, handle, &mut entry.adaptation.profile_bindings);
+                    refresh_binding_host_auth(self, &handle, &mut entry.profile_bindings);
+                    refresh_binding_host_auth(
+                        self,
+                        &handle,
+                        &mut entry.adaptation.profile_bindings,
+                    );
                     entry.host_auth = aggregate_host_auth(&entry.profile_bindings);
                 }
-                entry.fix_hint = doctor_fix_hint(&entry);
-                entries.push(entry);
+            }
+            for entry in &mut entries {
+                entry.fix_hint = doctor_fix_hint(entry);
             }
             Ok(DoctorReport { entries })
         }
