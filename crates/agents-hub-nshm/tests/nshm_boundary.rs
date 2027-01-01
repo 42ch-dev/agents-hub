@@ -6036,7 +6036,11 @@ mod reclaim_and_abort_boundary {
         )
         .await
         .expect("first turn succeeds");
-        assert!(state.prompt_dispatched.load(Ordering::SeqCst), "{}", case.name);
+        assert!(
+            state.prompt_dispatched.load(Ordering::SeqCst),
+            "{}",
+            case.name
+        );
         state.turn_dropped.notified().await;
         if matches!(
             case.timing,
@@ -6045,16 +6049,34 @@ mod reclaim_and_abort_boundary {
             state.turn_entered.notified().await;
         }
 
-        state.gate_dispatch.store(case.gate_dispatch, Ordering::SeqCst);
-        state.burst_dispatch.store(case.burst_dispatch, Ordering::SeqCst);
+        state
+            .gate_dispatch
+            .store(case.gate_dispatch, Ordering::SeqCst);
+        state
+            .burst_dispatch
+            .store(case.burst_dispatch, Ordering::SeqCst);
         state.hang.store(case.hang, Ordering::SeqCst);
-        state.cancel_settles_turn.store(case.cancel_settles_turn, Ordering::SeqCst);
-        state.cancel_settles_with_ok.store(case.cancel_settles_with_ok, Ordering::SeqCst);
-        state.cancel_refused_dispatched.store(case.cancel_refused_dispatched, Ordering::SeqCst);
-        state.cancel_invalid_input.store(case.cancel_invalid_input, Ordering::SeqCst);
-        state.cancel_refused_not_dispatched.store(case.cancel_refused_not_dispatched, Ordering::SeqCst);
-        state.gate_before_reset.store(case.gate_before_reset, Ordering::SeqCst);
-        state.before_reset_settles_error.store(case.before_reset_settles_error, Ordering::SeqCst);
+        state
+            .cancel_settles_turn
+            .store(case.cancel_settles_turn, Ordering::SeqCst);
+        state
+            .cancel_settles_with_ok
+            .store(case.cancel_settles_with_ok, Ordering::SeqCst);
+        state
+            .cancel_refused_dispatched
+            .store(case.cancel_refused_dispatched, Ordering::SeqCst);
+        state
+            .cancel_invalid_input
+            .store(case.cancel_invalid_input, Ordering::SeqCst);
+        state
+            .cancel_refused_not_dispatched
+            .store(case.cancel_refused_not_dispatched, Ordering::SeqCst);
+        state
+            .gate_before_reset
+            .store(case.gate_before_reset, Ordering::SeqCst);
+        state
+            .before_reset_settles_error
+            .store(case.before_reset_settles_error, Ordering::SeqCst);
 
         let signal = AbortSignal::default();
         let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
@@ -6104,7 +6126,11 @@ mod reclaim_and_abort_boundary {
             case.name
         );
         if case.expect_session_prompt_dispatched {
-            assert!(state.prompt_dispatched.load(Ordering::SeqCst), "{}", case.name);
+            assert!(
+                state.prompt_dispatched.load(Ordering::SeqCst),
+                "{}",
+                case.name
+            );
         }
         assert_eq!(state.turns.load(Ordering::SeqCst), 2, "{}", case.name);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1, "{}", case.name);
@@ -6142,7 +6168,11 @@ mod reclaim_and_abort_boundary {
             },
             ReusedAbortCase {
                 gate_before_reset: true,
-                ..base("abort_while_blocked_before_dispatch_reset", BeforeReset, false)
+                ..base(
+                    "abort_while_blocked_before_dispatch_reset",
+                    BeforeReset,
+                    false,
+                )
             },
             ReusedAbortCase {
                 gate_dispatch: true,
@@ -6168,7 +6198,11 @@ mod reclaim_and_abort_boundary {
                 before_reset_settles_error: true,
                 cancel_settles_turn: true,
                 expect_session_prompt_dispatched: true,
-                ..base("abort_pre_reset_settled_error", BeforeResetThenReleaseReset, false)
+                ..base(
+                    "abort_pre_reset_settled_error",
+                    BeforeResetThenReleaseReset,
+                    false,
+                )
             },
             ReusedAbortCase {
                 gate_before_reset: true,
