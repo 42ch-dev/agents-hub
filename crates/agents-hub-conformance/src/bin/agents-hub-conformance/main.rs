@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use agents_hub::DriverId;
-use agents_hub_conformance::{CheckStatus, ConformanceConfig, FixtureKind, run};
+use agents_hub_conformance::{ConformanceConfig, FixtureKind, run};
 
 #[cfg(feature = "real-binaries")]
 #[derive(Default)]
@@ -325,11 +325,7 @@ fn main() {
         eprintln!("failed to serialize conformance report");
         std::process::exit(2);
     }
-    let failed = report
-        .results
-        .iter()
-        .any(|result| matches!(result.status, CheckStatus::Fail { .. }));
-    if failed {
+    if report.has_failures() {
         std::process::exit(1);
     }
 }

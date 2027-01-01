@@ -281,6 +281,34 @@ impl DevAgentsHub {
         }
     }
 
+    /// Returns the sanitized failure stage attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_stage(
+        error: agents_hub_nshm::RefusalDiagnosticProbe,
+    ) -> Option<agents_hub_nshm::FailureStage> {
+        AgentsHub::refusal_stage(error)
+    }
+
+    /// Returns the process exit code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_exit_code(error: agents_hub_nshm::RefusalDiagnosticProbe) -> Option<i32> {
+        AgentsHub::refusal_exit_code(error)
+    }
+
+    /// Returns the protocol error code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_protocol_code(error: agents_hub_nshm::RefusalDiagnosticProbe) -> Option<i64> {
+        AgentsHub::refusal_protocol_code(error)
+    }
+
+    /// Validates a JSON Schema against the portable strict-object subset.
+    ///
+    /// # Errors
+    /// Returns `INVALID_INPUT` naming the JSON pointer when the schema leaves the subset.
+    pub fn validate_output_schema(schema: serde_json::Value) -> Result<(), JsError> {
+        AgentsHub::validate_output_schema(schema)
+    }
+
     /// Rust-only test hook for an explicitly built latency helper.
     pub async fn open_with_latency_fixture(
         options: Option<OpenOptions>,
@@ -607,15 +635,15 @@ impl DevAgentsHub {
         AgentsHub::close_all(hub).await
     }
 
-    /// Releases this development hub boundary.
+    /// Releases this development hub boundary, disposing the handle even when reclaim refuses.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
-        AgentsHub::close(hub).await?;
+        let result = AgentsHub::close(hub).await;
         this.dispose();
-        Ok(())
+        result
     }
 }
 
@@ -770,9 +798,9 @@ impl DevSession {
             return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
-        let proof = Session::close(session).await?;
+        let result = Session::close(session).await;
         this.dispose();
-        Ok(proof)
+        result
     }
 }
 

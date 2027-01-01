@@ -4,8 +4,7 @@ use agents_hub_dev::{DevAgentsHub, DevSession, HubFake};
 use agents_hub_nshm::{
     AdaptationReason, AdaptationStatus, CatalogSource, ContractView, DestinationView,
     DiscoveryOptionsView, DiscoveryView, DriverId, HostAuthStatus, ModelSelectionView,
-    ReclaimClass, RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TreeExit,
-    TurnRequestView,
+    RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TurnRequestView,
 };
 use nsh_core::element::Instance;
 use nsh_core::fake::Fake;
@@ -183,11 +182,14 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     .await
     .expect("run fixture turn");
     assert_eq!(outcome.stop.reason, StopReason::EndTurn);
-    let proof = DevSession::close(session)
+    let error = DevSession::close(session)
         .await
-        .expect("close fixture session");
-    assert_eq!(proof.class, ReclaimClass::Unverified);
-    DevAgentsHub::close(hub).await.expect("close dev hub");
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+    let error = DevAgentsHub::close(hub)
+        .await
+        .expect_err("close hub must refuse failed reclaims");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
 }
 
 #[tokio::test]
@@ -206,8 +208,14 @@ async fn structured_shot_refuses_missing_plan_and_times_out() {
             .await
             .expect_err("structured shot refusal");
         assert_eq!(error.code(), Some(expected_code), "plan={plan:?}");
-        DevSession::close(session).await.expect("close session");
-        DevAgentsHub::close(hub).await.expect("close hub");
+        let error = DevSession::close(session)
+            .await
+            .expect_err("close without reclaim must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        let error = DevAgentsHub::close(hub)
+            .await
+            .expect_err("close hub must refuse failed reclaims");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     }
 }
 
@@ -300,13 +308,16 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             while HubFake.call("prompt_count", &[]).expect("prompt count") != json!(1) {
                 tokio::task::yield_now().await;
             }
-            let proof = DevSession::close(session)
+            let error = DevSession::close(session)
                 .await
-                .expect("close during stream");
-            assert_eq!(proof.class, ReclaimClass::Unverified);
+                .expect_err("close without reclaim must refuse");
+            assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
             let outcome = turn.await.expect("turn task").expect("turn settles");
             assert_eq!(outcome.stop.reason, StopReason::EndTurn);
-            DevAgentsHub::close(hub).await.expect("close hub");
+            let error = DevAgentsHub::close(hub)
+                .await
+                .expect_err("close hub must refuse failed reclaims");
+            assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
         })
         .await;
 }
@@ -442,7 +453,7 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     HubFake
         .call("script", &[json!("usage 11 22")])
         .expect("usage plan");
-    let result = DevAgentsHub::run_once(
+    let error = DevAgentsHub::run_once(
         hub.clone(),
         scripted.clone(),
         agentic_contract().with_binding(Some("fixture-fallback".to_owned())),
@@ -451,21 +462,42 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         None,
     )
     .await
-    .expect("run_once usage");
-    assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
-    let usage = result.outcome.usage.expect("usage view");
-    assert_eq!(usage.input_tokens, 11);
-    assert_eq!(usage.output_tokens, 22);
-    assert_eq!(result.proof.tree_exit, TreeExit::Gone);
+    .expect_err("run_once without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     assert_eq!(
         HubFake.call("last_binding", &[]).expect("last binding"),
         json!("fixture-fallback")
     );
+    let session = Instance::new(
+        DevAgentsHub::open_session(
+            hub.clone(),
+            scripted.clone(),
+            agentic_contract().with_binding(Some("fixture-fallback".to_owned())),
+        )
+        .await
+        .expect("open usage session"),
+    );
+    let outcome = DevSession::turn(
+        session.clone(),
+        TurnRequestView::new("usage".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
+        None,
+        None,
+    )
+    .await
+    .expect("usage turn");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+    let usage = outcome.usage.expect("usage view");
+    assert_eq!(usage.input_tokens, 11);
+    assert_eq!(usage.output_tokens, 22);
+    let error = DevSession::close(session)
+        .await
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
 
     HubFake
         .call("script", &[json!("permission")])
         .expect("permission plan");
-    let result = DevAgentsHub::run_once(
+    let error = DevAgentsHub::run_once(
         hub.clone(),
         scripted.clone(),
         agentic_contract().with_permission_mode(Some(agents_hub_nshm::PermissionMode::Default)),
@@ -475,8 +507,8 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         None,
     )
     .await
-    .expect("run_once default permission");
-    assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
+    .expect_err("run_once without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     assert_eq!(
         HubFake
             .call("last_permission_mode", &[])
@@ -487,14 +519,41 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         HubFake.call("last_binding", &[]).expect("primary binding"),
         json!("fixture")
     );
+    let session = Instance::new(
+        DevAgentsHub::open_session(
+            hub.clone(),
+            scripted.clone(),
+            agentic_contract()
+                .with_permission_mode(Some(agents_hub_nshm::PermissionMode::Default)),
+        )
+        .await
+        .expect("open permission session"),
+    );
+    let outcome = DevSession::turn(
+        session.clone(),
+        TurnRequestView::new("permission".to_owned())
+            .with_profile(Some(SessionProfileView::Agentic)),
+        None,
+        None,
+    )
+    .await
+    .expect("default permission turn");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+    let error = DevSession::close(session)
+        .await
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
 
     HubFake
         .call("script", &[json!("host-auth-unavailable")])
         .expect("host auth unavailable plan");
-    let err = DevAgentsHub::run_once(
-        hub.clone(),
-        scripted.clone(),
-        agentic_contract(),
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), scripted.clone(), agentic_contract())
+            .await
+            .expect("open auth session"),
+    );
+    let err = DevSession::turn(
+        session.clone(),
         TurnRequestView::new("auth".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
         None,
         None,
@@ -502,6 +561,10 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     .await
     .expect_err("host auth unavailable");
     assert_eq!(err.code(), Some("HOST_AUTH_UNAVAILABLE"));
+    let error = DevSession::close(session)
+        .await
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     let unavailable =
         DevAgentsHub::inspect_profile(hub.clone(), scripted, SessionProfileView::Agentic)
             .expect("inspect unavailable");
@@ -510,7 +573,10 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         agents_hub_nshm::HostAuthStatus::Unavailable
     );
 
-    DevAgentsHub::close(hub).await.expect("close hub");
+    let error = DevAgentsHub::close(hub)
+        .await
+        .expect_err("close hub must refuse failed reclaims");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
 }
 
 #[tokio::test]
@@ -573,18 +639,20 @@ async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
     .await
     .expect_err("scripted session does not switch models");
     assert_eq!(error.code(), Some("UNSUPPORTED"));
-    DevSession::close(session.clone())
+    let error = DevSession::close(session.clone())
         .await
-        .expect("close fixture session");
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     let error = DevSession::id(session.clone()).expect_err("disposed dev session id");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
     let error =
         DevSession::capabilities(session.clone()).expect_err("disposed dev session capabilities");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
 
-    DevAgentsHub::close(hub.clone())
+    let error = DevAgentsHub::close(hub.clone())
         .await
-        .expect("close dev hub");
+        .expect_err("close hub must refuse failed reclaims");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     let error = DevAgentsHub::discover(hub, None)
         .await
         .expect_err("disposed dev hub discover");
@@ -1240,4 +1308,138 @@ mod approval_passthrough {
         assert_eq!(host.requests().len(), 1);
         DevAgentsHub::close(hub).await.expect("close dev hub");
     }
+}
+
+#[tokio::test]
+async fn close_refuses_scripted_session_that_never_ran_reclaim() {
+    let _guard = TEST_LOCK.lock().await;
+    let (hub, scripted, _fake) = open_scripted_hub(None).await;
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), scripted, agentic_contract())
+            .await
+            .expect("open scripted session"),
+    );
+    let error = DevSession::close(session)
+        .await
+        .expect_err("close without reclaim must refuse");
+    assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn latency_session_uses_the_session_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use agents_hub::{Driver, ProfileBinding, SessionProfile, VerifiedRuntime, manifest::Entry};
+    use agents_hub_dev::LatencyDriver;
+    use agents_hub_nshm::{AgentsHub, ExtraRuntime};
+
+    let _guard = TEST_LOCK.lock().await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let expected = std::fs::canonicalize(directory.path()).expect("canonical cwd");
+    let script = directory.path().join("cwd-check-fixture");
+    let body = format!(
+        "#!/bin/sh\nif [ \"$PWD\" != '{}' ]; then exit 3; fi\nIFS= read -r _line\necho '{{\"type\":\"frame\",\"delta\":\"ok\"}}'\n",
+        expected.display()
+    );
+    std::fs::write(&script, body).expect("write cwd fixture");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod cwd fixture");
+    let transport = LatencyDriver::new().transport();
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport,
+    )];
+    let entry = Entry::new(
+        "fixture-latency-process".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        bindings.clone(),
+        None,
+    );
+    let verified = VerifiedRuntime::verify(entry.id.clone(), bindings, None, &script)
+        .expect("verified cwd fixture");
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(LatencyDriver::new().with_fixture(&script)) as Arc<dyn Driver>],
+        directory.path(),
+        vec![ExtraRuntime::new(entry, verified)],
+    );
+    let hub = Instance::new(DevAgentsHub::with_nshm_hub(hub));
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover cwd fixture");
+    let latency = runtime(&discovery, "fixture-latency-process");
+    let contract = agentic_contract().with_cwd(Some(expected.display().to_string()));
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), latency, contract)
+            .await
+            .expect("open cwd latency session"),
+    );
+    let outcome = DevSession::turn(
+        session.clone(),
+        TurnRequestView::new(r#"{"frames":1}"#.to_owned())
+            .with_profile(Some(SessionProfileView::Agentic))
+            .with_consent(None)
+            .with_output_schema(None),
+        None,
+        None,
+    )
+    .await
+    .expect("turn in session cwd");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+    DevSession::close(session)
+        .await
+        .expect("close cwd latency session");
+    DevAgentsHub::close(hub).await.expect("close cwd hub");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn latency_cancel_does_not_wait_on_a_timer_poll() {
+    use std::time::{Duration, Instant};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (hub, latency) = open_latency_hub().await;
+            let session = Instance::new(
+                DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
+                    .await
+                    .expect("open latency session"),
+            );
+            let mut fastest = Duration::MAX;
+            for _ in 0..10 {
+                let turn_session = session.clone();
+                let turn = tokio::task::spawn_local(async move {
+                    DevSession::turn(
+                        turn_session,
+                        TurnRequestView::new(r#"{"hang":true}"#.to_owned())
+                            .with_profile(Some(SessionProfileView::Agentic))
+                            .with_consent(None)
+                            .with_output_schema(None),
+                        None,
+                        None,
+                    )
+                    .await
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let started = Instant::now();
+                DevSession::cancel(session.clone())
+                    .await
+                    .expect("cancel hanging latency turn");
+                fastest = fastest.min(started.elapsed());
+                let outcome = turn.await.expect("turn task").expect("turn settles");
+                assert_eq!(outcome.stop.reason, StopReason::Cancelled);
+            }
+            assert!(
+                fastest < Duration::from_micros(500),
+                "fastest cancel took {fastest:?}, expected prompt notification"
+            );
+            DevSession::close(session)
+                .await
+                .expect("close latency session");
+            DevAgentsHub::close(hub).await.expect("close latency hub");
+        })
+        .await;
 }

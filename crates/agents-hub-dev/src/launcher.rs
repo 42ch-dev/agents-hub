@@ -4,9 +4,9 @@ use std::path::Path;
 
 use agents_hub::ReclaimProof;
 use agents_hub::{
-    Attestation, Capabilities, CatalogBinding, FrameSink, ProfileBinding, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    Attestation, Capabilities, CatalogBinding, FrameSink, ModelInfo, ModelSelection,
+    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionHandle, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use tempfile::TempDir;
@@ -110,6 +110,30 @@ impl Session for GuardedSession {
         self.inner.capabilities()
     }
 
+    fn resume_token(&self) -> Option<String> {
+        self.inner.resume_token()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.inner.prompt_dispatched()
+    }
+
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        self.inner.advertised_models().await
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        self.inner.current_model().await
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        self.inner.set_model(selection).await
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        self.inner.steer(prompt).await
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         self.inner.pure_reasoning_support()
     }
@@ -137,3 +161,7 @@ impl Session for GuardedSession {
         self.inner.close().await
     }
 }
+
+#[cfg(test)]
+#[path = "guarded_forwarding_tests.rs"]
+mod guarded_forwarding_tests;

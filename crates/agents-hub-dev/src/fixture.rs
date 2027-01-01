@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::{
-    AbortObservation, Attestation, Capabilities, CapabilitySupport, CatalogSource, Cleanup,
-    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, PermissionMode,
-    ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotSupport, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage,
+    Attestation, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
+    FrameSink, HostAuthStatus, ModelCatalog, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage,
 };
 use async_trait::async_trait;
 use nsh_core::fake::Fake;
@@ -651,16 +651,7 @@ impl Session for ScriptedSession {
     }
 
     async fn close(&self) -> Result<agents_hub::ReclaimProof, Refused> {
-        Ok(agents_hub::ReclaimProof::new(
-            None,
-            agents_hub::ReclaimReason::Shutdown,
-            agents_hub::LeaderExit::Gone,
-            agents_hub::TreeExit::Gone,
-            AbortObservation::NotRequested,
-            Cleanup::Failed {
-                detail: "session did not run reclaim".to_owned(),
-            },
-        ))
+        Err(Refusal::DescendantsAlive.into())
     }
 }
 
@@ -735,7 +726,11 @@ mod tests {
             .expect("structured events turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
         assert_eq!(sink.0.lock().expect("sink lock").len(), 8);
-        session.close().await.expect("close structured session");
+        let error = session
+            .close()
+            .await
+            .expect_err("close without reclaim must refuse");
+        assert_eq!(error.code, Refusal::DescendantsAlive);
 
         HubFake
             .call("script", &[json!("permission")])
@@ -760,7 +755,11 @@ mod tests {
                 .await
                 .expect("permission turn");
             assert_eq!(outcome.stop, expected);
-            session.close().await.expect("close session");
+            let error = session
+                .close()
+                .await
+                .expect_err("close without reclaim must refuse");
+            assert_eq!(error.code, Refusal::DescendantsAlive);
         }
         HubFake.install();
     }

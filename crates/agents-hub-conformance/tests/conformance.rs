@@ -842,3 +842,88 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
     }
     assert!(claude.status.success());
 }
+
+fn report_with(
+    result_status: impl Fn(CheckName) -> CheckStatus,
+    contract_status: impl Fn(ContractName) -> CheckStatus,
+) -> ConformanceReport {
+    use agents_hub::{AbortObservation, LeaderExit, ReclaimReason};
+    use agents_hub_conformance::{
+        CheckResult, ContractResult, CleanupReport, ReclaimProofReport, TreeExitReport,
+    };
+
+    ConformanceReport {
+        results: CheckName::ALL
+            .iter()
+            .copied()
+            .map(|name| CheckResult {
+                name,
+                status: result_status(name),
+                evidence: Vec::new(),
+            })
+            .collect(),
+        contracts: ContractName::ALL
+            .iter()
+            .copied()
+            .map(|name| ContractResult {
+                name,
+                status: contract_status(name),
+                evidence: Vec::new(),
+            })
+            .collect(),
+        reclaim: ReclaimProofReport {
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExitReport::Gone,
+            survivors: 0,
+            abort: AbortObservation::NotRequested,
+            cleanup: CleanupReport::Done,
+            escalated_to_kill: Some(false),
+            class: ReclaimClass::Reclaimed,
+        },
+    }
+}
+
+#[test]
+fn report_has_failures_when_only_a_contract_fails() {
+    let report = report_with(
+        |_| CheckStatus::Pass,
+        |name| {
+            if name == ContractName::Steer {
+                CheckStatus::Fail {
+                    code: agents_hub::Refusal::ProtocolError,
+                }
+            } else {
+                CheckStatus::Skip {
+                    reason: "driver feature disabled".to_owned(),
+                }
+            }
+        },
+    );
+    assert!(report.has_failures());
+}
+
+#[test]
+fn report_has_no_failures_when_results_and_contracts_are_clean() {
+    let report = report_with(
+        |name| {
+            if name == CheckName::Cancel {
+                CheckStatus::Skip {
+                    reason: "driver feature disabled".to_owned(),
+                }
+            } else {
+                CheckStatus::Pass
+            }
+        },
+        |_| CheckStatus::Pass,
+    );
+    assert!(!report.has_failures());
+}
+
+#[test]
+fn fixture_binary_name_uses_platform_exe_suffix() {
+    assert_eq!(
+        agents_hub_conformance::fixture_binary_name(),
+        format!("agents-hub-conformance{}", std::env::consts::EXE_SUFFIX)
+    );
+}
