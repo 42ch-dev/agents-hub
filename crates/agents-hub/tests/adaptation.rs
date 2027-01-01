@@ -254,7 +254,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         );
     };
 
-    // Row 1: probe failed payload is never forwarded and outranks a missing driver.
     check(
         &empty,
         &Discovered::ProbeFailed(leak.to_owned()),
@@ -272,7 +271,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
         StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
-    // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
         &empty,
         &Discovered::UntrustedFile(leak.to_owned()),
@@ -290,7 +288,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
         StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
-    // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
         check(
             &empty,
@@ -310,7 +307,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
         );
     }
-    // Row 4: registered driver without an installed runtime.
     check(
         &registered,
         &Discovered::NotInstalled,
@@ -325,7 +321,6 @@ fn adaptation_classify_precedence_covers_five_rows() {
         stub_pure_reasoning,
         stub_structured_shot,
     );
-    // Row 5: a registered driver with an installed runtime is ready.
     check(
         &registered,
         &verified(),
