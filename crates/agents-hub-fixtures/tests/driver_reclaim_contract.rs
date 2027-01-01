@@ -416,6 +416,66 @@ async fn pi_rpc_auth_vocabulary_covers_invalid_missing_and_failed_phrases() {
     }
 }
 
+#[tokio::test]
+async fn pi_rpc_concurrent_close_calls_share_one_reclaim_proof() {
+    let _lock = lock_env();
+    let fixture = PiFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (first, second) = tokio::join!(session.close(), session.close());
+    let first = first.expect("first concurrent close");
+    let second = second.expect("second concurrent close");
+    assert_clean_proof(&first);
+    assert_eq!(first, second, "concurrent closes must share one proof");
+    assert!(first.pgid.is_some());
+}
+
+#[tokio::test]
+async fn pi_rpc_non_auth_rpc_error_stays_protocol_error() {
+    let _lock = lock_env();
+    let fixture = PiFixture::new();
+    install_pi_script(
+        &fixture,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"internal error"}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("non-auth RPC error frame must refuse turn");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_ne!(
+        error.code,
+        Refusal::HostAuthUnavailable,
+        "non-auth RPC error must not classify as missing host auth"
+    );
+    let proof = session.close().await.expect("close after refused turn");
+    assert_clean_proof(&proof);
+}
+
 // ---------------------------------------------------------------------------
 // Claude
 // ---------------------------------------------------------------------------
