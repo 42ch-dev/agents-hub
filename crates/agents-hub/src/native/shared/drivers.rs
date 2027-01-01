@@ -12,6 +12,15 @@ pub(crate) mod omp_structured_shot;
 pub(crate) mod pi_rpc;
 
 /// Returns whether bounded driver text reports a host authentication failure.
+#[cfg_attr(
+    not(any(
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn is_auth_failure_text(text: &str) -> bool {
     let bounded = text
         .char_indices()

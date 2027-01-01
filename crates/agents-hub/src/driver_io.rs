@@ -22,29 +22,54 @@ use tokio::process::ChildStdout;
 const DEFAULT_STDERR_TAIL_BYTES: usize = 4096;
 
 /// Aborts a spawned task when dropped unless it is disarmed or taken.
+#[cfg_attr(
+    not(any(
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
 impl AbortOnDrop {
+    #[cfg_attr(
+        not(any(
+            feature = "dsh",
+            feature = "omp-rpc",
+            feature = "omp-structured-shot",
+            feature = "pi-rpc"
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
         Self(Some(handle))
     }
 
     /// Detaches the task without aborting it.
+    #[cfg_attr(not(feature = "pi-rpc"), allow(dead_code))]
     pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 
     /// Takes the handle so the caller can flush or await the task explicitly.
+    #[cfg_attr(not(any(feature = "omp-rpc", feature = "pi-rpc")), allow(dead_code))]
     pub(crate) fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.0.take()
     }
 
     /// Takes the handle so the caller can flush or await the task explicitly.
+    #[cfg_attr(
+        not(any(feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot")),
+        allow(dead_code)
+    )]
     pub(crate) fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.0.take()
     }
 
     /// Borrows the task handle for bounded waiting.
+    #[cfg_attr(not(feature = "pi-rpc"), allow(dead_code))]
     pub(crate) fn handle_mut(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
         self.0.as_mut()
     }
@@ -93,6 +118,10 @@ impl StderrTail {
         self.bytes.iter().copied().collect()
     }
 
+    #[cfg_attr(
+        not(any(feature = "omp-rpc", feature = "omp-structured-shot")),
+        allow(dead_code)
+    )]
     pub(crate) fn total_bytes(&self) -> u64 {
         self.total
     }

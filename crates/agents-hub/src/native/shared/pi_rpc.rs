@@ -1140,7 +1140,6 @@ async fn send_prompt(
                                 .with_default_stage(FailureStage::PromptDispatch))
                         };
                         if let Some(waiter) = pending_steer.lock().await.remove(steer_id) {
-                            retired.lock().await.insert(steer_id.to_owned());
                             let _ = waiter.send(result);
                         } else if !retired.lock().await.remove(steer_id) {
                             // Unknown steer replies without a pending waiter are ignored.
@@ -3212,6 +3211,10 @@ done
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
         assert_eq!(error.protocol_code(), Some(-32088));
+        assert!(
+            retired.lock().await.is_empty(),
+            "delivered steer responses must not retire their ids"
+        );
     }
 
     #[tokio::test]

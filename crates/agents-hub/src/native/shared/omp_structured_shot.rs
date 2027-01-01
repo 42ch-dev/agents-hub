@@ -1018,42 +1018,49 @@ impl OmpStructuredShotSession {
         if let Some(proof) = self.reclaim.proof() {
             return proof;
         }
-        let tree = {
-            let mut process = self.process.lock().await;
-            if self.reclaim.claimed() {
-                drop(process);
-                return self.reclaim.wait().await;
-            }
-            process.take()
-        };
         #[cfg(all(test, unix))]
         let barrier = self.reclaim_barrier();
-        // Reclaim runs in a detached task so cancelling a caller can never
-        // leave the claim inflight without a proof.
-        self.reclaim.claim(async move {
-            #[cfg(all(test, unix))]
-            if let Some(barrier) = barrier {
-                barrier.notified().await;
+        // Hold the process lock across take and claim (mirroring
+        // `DshSession::reclaim_tree_and_wait`): `reset` and `claim` only run
+        // under this lock, so no concurrent caller can claim first and let a
+        // synthetic `pgid: None` proof win over a live tree.
+        let started = {
+            let mut process = self.process.lock().await;
+            if self.reclaim.claimed() {
+                false
+            } else {
+                let tree = process.take();
+                // Reclaim runs in a detached task so cancelling a caller can
+                // never leave the claim inflight without a proof.
+                self.reclaim.claim(async move {
+                    #[cfg(all(test, unix))]
+                    if let Some(barrier) = barrier {
+                        barrier.notified().await;
+                    }
+                    match tree {
+                        Some(tree) => {
+                            tree.reclaim(ReclaimRequest {
+                                reason,
+                                abort,
+                                budget: ReclaimCoordinator::default_budget(),
+                            })
+                            .await
+                        }
+                        None => ReclaimProof {
+                            pgid: None,
+                            reason,
+                            leader_exit: LeaderExit::NotObserved,
+                            tree_exit: TreeExit::Gone,
+                            abort,
+                            cleanup: Cleanup::NotNeeded,
+                        },
+                    }
+                })
             }
-            match tree {
-                Some(tree) => {
-                    tree.reclaim(ReclaimRequest {
-                        reason,
-                        abort,
-                        budget: ReclaimCoordinator::default_budget(),
-                    })
-                    .await
-                }
-                None => ReclaimProof {
-                    pgid: None,
-                    reason,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort,
-                    cleanup: Cleanup::NotNeeded,
-                },
-            }
-        });
+        };
+        // A losing claim already has an owner waiting on the shared proof;
+        // waiting here returns that proof without taking a live tree.
+        debug_assert!(started || self.reclaim.claimed());
         self.reclaim.wait().await
     }
 

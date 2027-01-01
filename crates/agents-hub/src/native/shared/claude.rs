@@ -1871,11 +1871,21 @@ impl Session for ClaudeSession {
         };
         if let Some(schema_json) = schema_json.as_deref() {
             // Each StructuredShot round owns its own tree and reclaim proof.
+            let tree_guard = self.tree.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                drop(tree_guard);
+                drop_guard.armed = false;
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
+            }
             if let Err(error) = self.registry.revalidate(&self.runtime) {
+                drop(tree_guard);
                 drop_guard.armed = false;
                 return Err(error.with_default_stage(FailureStage::PromptDispatch));
             }
             self.reclaim.reset();
+            drop(tree_guard);
             let connected = match spawn_connected(
                 LaunchConfig {
                     executable: &self.executable,
@@ -2063,14 +2073,13 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         self.close_notify.notify_one();
-        if let Some(proof) = self.reclaim.proof() {
-            ensure_reclaimed(&proof)?;
-            return Ok(proof);
-        }
         let turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .ok();
-        if let Some(proof) = self.reclaim.proof() {
+        // A StructuredShot round may reset the coordinator and spawn a new
+        // tree, so its cached proof is only trustworthy once `turning` is ours.
+        let round_in_flight = self.profile == SessionProfile::StructuredShot && turning.is_none();
+        if !round_in_flight && let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
@@ -2110,7 +2119,7 @@ impl Session for ClaudeSession {
                 }
             }
         }
-        if !self.reclaim.claimed() {
+        if !self.reclaim.claimed() || round_in_flight {
             // A turn still holding `turning` may be inside a structured-shot
             // spawn that has not published its tree yet. Returning a synthetic
             // success here would hide a live process; fail honestly and let a
@@ -2805,6 +2814,107 @@ exec sleep 15
     }
 
     #[tokio::test(start_paused = true)]
+    async fn structured_shot_close_refuses_cached_proof_while_round_in_flight() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            runtime: RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            effort: None,
+            env: Vec::new(),
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Notify::new(),
+            close_notify: Arc::new(Notify::new()),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
+        };
+        let cached = ReclaimProof {
+            pgid: Some(7),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        let proof = cached.clone();
+        session.reclaim.claim(async move { proof });
+        session.reclaim.wait().await;
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must not return a cached proof while a round holds turning");
+        assert_eq!(error.code, Refusal::Timeout);
+        drop(in_flight);
+        let proof = session.close().await.expect("close after round settles");
+        assert_eq!(proof, cached);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_turn_rechecks_closed_under_tree_lock_before_spawn() {
+        let (root, session) =
+            structured_shot_session("#!/bin/sh\ntouch spawn-marker\nexec sleep 15\n").await;
+        let held_tree = session.tree.lock().await;
+        let turn_session = Arc::clone(&session);
+        let turn = tokio::spawn(async move {
+            let mut sink = RecordingSink;
+            turn_session
+                .turn(
+                    TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                        "hello",
+                        serde_json::json!({"type": "object"}),
+                    )),
+                    &mut sink,
+                )
+                .await
+        });
+        for _ in 0..200 {
+            if session.turning.try_lock().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            session.turning.try_lock().is_err(),
+            "turn must be waiting on the tree lock"
+        );
+        session.closed.store(true, Ordering::Release);
+        drop(held_tree);
+        let error = tokio::time::timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect_err("closed session must not spawn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(
+            !root.path().join("spawn-marker").exists(),
+            "turn must re-check closed before spawning"
+        );
+        assert!(lock_pending(&session.pending_tree).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
@@ -3011,8 +3121,15 @@ exec sleep 15
     #[cfg(unix)]
     #[tokio::test]
     async fn structured_shot_dropped_turn_during_publish_closes_session() {
-        let (_root, session) = structured_shot_session(HANDSHAKE_THEN_HANG).await;
-        let _held_tree = session.tree.lock().await;
+        const PUBLISH_HOLD_SCRIPT: &str = r#"#!/bin/sh
+IFS= read -r line
+printf 'ready\n' > ready
+while [ ! -f proceed ]; do sleep 0.005; done
+id=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]+)".*/\1/')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+exec sleep 15
+"#;
+        let (root, session) = structured_shot_session(PUBLISH_HOLD_SCRIPT).await;
         let mut sink = RecordingSink;
         {
             let turn = session.turn(
@@ -3025,10 +3142,26 @@ exec sleep 15
             tokio::pin!(turn);
             tokio::select! {
                 _ = &mut turn => panic!("turn must stay pending until dropped"),
-                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                () = async {
+                    while !root.path().join("ready").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
             }
+            let held_tree = session.tree.lock().await;
+            fs::write(root.path().join("proceed"), b"go").expect("release handshake");
+            for _ in 0..1000 {
+                if lock_pending(&session.pending_tree).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(
+                lock_pending(&session.pending_tree).is_some(),
+                "spawned tree must wait for tree publication"
+            );
+            drop(held_tree);
         }
-        drop(_held_tree);
         assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active_turn.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));

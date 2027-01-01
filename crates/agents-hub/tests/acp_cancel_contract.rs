@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, feature = "acp"))]
 // Tests serialize fixture processes with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
 
