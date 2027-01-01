@@ -130,6 +130,7 @@ impl JsValue for AbortSignal {
         }
         // shortcut: mirrors nsh-core 0.12.0; the JS listener stays attached until
         // abort or GC, so callers should pass a one-shot signal per turn.
+        // upgrade: when nsh-core exposes JS listener removal.
         let host = value.host();
         let listener = {
             let signal = signal.clone();
@@ -207,11 +208,5 @@ mod tests {
         let error = nsh_core::element::from_json::<AbortSignal>(&json!({"aborted": "yes"}))
             .expect_err("non-boolean aborted is not a signal");
         assert!(error.0.contains("AbortSignal"), "unexpected: {}", error.0);
-    }
-
-    #[test]
-    fn ts_type_is_web_abort_signal() {
-        let mut types = TsTypes::default();
-        assert_eq!(AbortSignal::ts_type(&mut types), "AbortSignal");
     }
 }

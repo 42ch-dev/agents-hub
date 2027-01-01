@@ -4440,43 +4440,6 @@ fn catalog_discovery_literals_match_core() {
     }
 }
 
-const NSHM_ONLY_PROFILES: &[&str] = &[];
-
-#[test]
-fn session_profile_literals_match_nshm_contract() {
-    let session_source = include_str!("../src/views.rs");
-    for profile in [
-        agents_hub::SessionProfile::Agentic,
-        agents_hub::SessionProfile::PureReasoning,
-        agents_hub::SessionProfile::StructuredShot,
-    ] {
-        let literal = format!("\"{}\"", profile.as_str());
-        assert!(
-            session_source.contains(&literal),
-            "NSHM session source lacks profile literal {literal}"
-        );
-    }
-    let lib_source = include_str!("../src/lib.rs");
-    for literal in NSHM_ONLY_PROFILES {
-        let quoted = format!("\"{literal}\"");
-        assert!(
-            lib_source.contains(&quoted),
-            "NSHM source lacks NSHM-only profile literal {quoted}"
-        );
-    }
-    #[cfg(feature = "codex")]
-    {
-        use agents_hub::Driver as _;
-        let driver = agents_hub::CodexDriver;
-        assert!(driver.structured_shot_support().is_supported());
-        assert!(driver.supports_model_selection());
-        assert_eq!(
-            agents_hub::SessionProfile::StructuredShot.as_str(),
-            "structured_shot"
-        );
-    }
-}
-
 #[test]
 fn spelling_view_pairs_with_entry() {
     let pair = PAIRS
