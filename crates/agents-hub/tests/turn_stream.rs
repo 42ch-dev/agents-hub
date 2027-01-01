@@ -344,6 +344,82 @@ async fn wait_for_turn_dropped(session: &MockSession) {
     assert!(!session.turn_active.load(Ordering::SeqCst));
 }
 
+fn text_frame(index: usize) -> TurnFrame {
+    TurnFrame::Text {
+        delta: format!("frame-{index}"),
+    }
+}
+
+fn expected_frames_with_steer(total: usize, steer_after: usize) -> Vec<TurnFrame> {
+    let mut frames: Vec<TurnFrame> = (0..=steer_after).map(text_frame).collect();
+    frames.push(TurnFrame::Text {
+        delta: "steered".to_owned(),
+    });
+    frames.extend((steer_after + 1..total).map(text_frame));
+    frames
+}
+
+async fn drain_frames(stream: &mut TurnStream, label: &str) -> Vec<TurnFrame> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+            .await
+            .expect(label)
+            .expect("frame stream");
+        assert!(stream.buffered_frames() <= stream.capacity());
+        match frame {
+            Some(frame) => frames.push(frame),
+            None => break,
+        }
+    }
+    frames
+}
+
+async fn assert_pre_first_frame_controls_settle() {
+    let session = MockSession::delayed();
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
+        .await
+        .expect("steer before first frame")
+        .expect("steer");
+    let mut stream = stream;
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("steered frame"),
+        TurnFrame::Text {
+            delta: "steered".to_owned()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("sequential cancel")
+        .expect("cancel");
+    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+async fn assert_external_cancel_before_first_frame_settles() {
+    let session = MockSession::delayed();
+    let session_handle = Arc::clone(&session) as Arc<dyn Session>;
+    let mut stream = TurnStream::from_arc(Arc::clone(&session_handle), agentic());
+    wait_for_active(&session).await;
+    tokio::time::timeout(Duration::from_secs(2), session_handle.cancel())
+        .await
+        .expect("external cancel must settle while the consumer is idle")
+        .expect("cancel");
+    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
 #[tokio::test]
 async fn turn_stream_delivers_frames_in_order_and_finishes_with_outcome() {
     let session = MockSession::streaming(3);
@@ -606,31 +682,7 @@ async fn turn_stream_cancel_before_first_frame_observes_active_turn() {
 
 #[tokio::test]
 async fn turn_stream_steer_before_first_frame_delivers_steer() {
-    let session = MockSession::delayed();
-    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
-    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
-        .await
-        .expect("steer before first frame")
-        .expect("steer");
-    let mut stream = stream;
-    assert_eq!(
-        stream
-            .next_frame()
-            .await
-            .expect("frame")
-            .expect("steered frame"),
-        TurnFrame::Text {
-            delta: "steered".to_owned()
-        }
-    );
-    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
-        .await
-        .expect("cancel")
-        .expect("cancel");
-    assert_eq!(
-        stream.finish().await.expect("cancelled outcome").stop,
-        StopReason::Cancelled
-    );
+    assert_pre_first_frame_controls_settle().await;
 }
 
 #[tokio::test]
@@ -723,20 +775,7 @@ async fn turn_stream_supports_concurrent_steer_and_cancel() {
 
 #[tokio::test]
 async fn turn_stream_external_cancel_before_first_frame_with_idle_consumer_settles() {
-    let session = MockSession::delayed();
-    let session_handle = Arc::clone(&session) as Arc<dyn Session>;
-    let mut stream = TurnStream::from_arc(Arc::clone(&session_handle), agentic());
-    wait_for_active(&session).await;
-    // The consumer is idle and no frame has been pushed yet.
-    tokio::time::timeout(Duration::from_secs(2), session_handle.cancel())
-        .await
-        .expect("external cancel must settle while the consumer is idle")
-        .expect("cancel");
-    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
-    assert_eq!(
-        stream.finish().await.expect("cancelled outcome").stop,
-        StopReason::Cancelled
-    );
+    assert_external_cancel_before_first_frame_settles().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -794,49 +833,12 @@ async fn forgotten_turn_stream_keeps_owned_session_alive_until_turn_finishes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_stream_pre_first_frame_controls_settle_on_multi_thread_runtime() {
-    let session = MockSession::delayed();
-    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
-    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
-        .await
-        .expect("steer before first frame")
-        .expect("steer");
-    let mut stream = stream;
-    assert_eq!(
-        stream
-            .next_frame()
-            .await
-            .expect("frame")
-            .expect("steered frame"),
-        TurnFrame::Text {
-            delta: "steered".to_owned()
-        }
-    );
-    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
-        .await
-        .expect("sequential cancel")
-        .expect("cancel");
-    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
-    assert_eq!(
-        stream.finish().await.expect("cancelled outcome").stop,
-        StopReason::Cancelled
-    );
+    assert_pre_first_frame_controls_settle().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_stream_external_cancel_with_idle_consumer_on_multi_thread_runtime() {
-    let session = MockSession::delayed();
-    let session_handle = Arc::clone(&session) as Arc<dyn Session>;
-    let mut stream = TurnStream::from_arc(Arc::clone(&session_handle), agentic());
-    wait_for_active(&session).await;
-    tokio::time::timeout(Duration::from_secs(2), session_handle.cancel())
-        .await
-        .expect("external cancel must settle while the consumer is idle")
-        .expect("cancel");
-    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
-    assert_eq!(
-        stream.finish().await.expect("cancelled outcome").stop,
-        StopReason::Cancelled
-    );
+    assert_external_cancel_before_first_frame_settles().await;
 }
 
 #[tokio::test]
@@ -868,36 +870,20 @@ async fn turn_stream_full_buffer_steer_preserves_frames_under_backpressure() {
     wait_for_buffered(&stream, stream.capacity()).await;
     let session_handle = stream.session_arc();
     let steer = async move { session_handle.steer("redirect".to_owned()).await };
-    let drain = async {
-        let mut frames = Vec::new();
-        loop {
-            let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
-                .await
-                .expect("full-buffer steer must not stall frame delivery")
-                .expect("frame stream");
-            assert!(stream.buffered_frames() <= stream.capacity());
-            match frame {
-                Some(frame) => frames.push(frame),
-                None => break,
-            }
-        }
-        frames
-    };
-    let (steer_result, frames) = tokio::join!(steer, drain);
+    let (steer_result, frames) = tokio::join!(
+        steer,
+        drain_frames(
+            &mut stream,
+            "full-buffer steer must not stall frame delivery"
+        )
+    );
     steer_result.expect("steer");
     assert_eq!(session.steer_delivered.load(Ordering::SeqCst), 1);
-    let mut expected: Vec<TurnFrame> = (0..=16)
-        .map(|index| TurnFrame::Text {
-            delta: format!("frame-{index}"),
-        })
-        .collect();
-    expected.push(TurnFrame::Text {
-        delta: "steered".to_owned(),
-    });
-    expected.extend((17..64).map(|index| TurnFrame::Text {
-        delta: format!("frame-{index}"),
-    }));
-    assert_eq!(frames, expected, "steer must not discard any turn frames");
+    assert_eq!(
+        frames,
+        expected_frames_with_steer(64, 16),
+        "steer must not discard any turn frames"
+    );
     assert!(!session.turn_dropped.load(Ordering::SeqCst));
     assert_eq!(
         stream.finish().await.expect("outcome").stop,
@@ -919,31 +905,10 @@ async fn turn_stream_timed_out_steer_future_preserves_lossless_bounded_delivery(
         timed_out.is_err(),
         "full-buffer steer must wait under backpressure"
     );
-    let mut frames = Vec::new();
-    loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
-            .await
-            .expect("dropped steer future must not stall frames")
-            .expect("frame stream");
-        assert!(stream.buffered_frames() <= stream.capacity());
-        match frame {
-            Some(frame) => frames.push(frame),
-            None => break,
-        }
-    }
-    let mut expected: Vec<TurnFrame> = (0..=16)
-        .map(|index| TurnFrame::Text {
-            delta: format!("frame-{index}"),
-        })
-        .collect();
-    expected.push(TurnFrame::Text {
-        delta: "steered".to_owned(),
-    });
-    expected.extend((17..64).map(|index| TurnFrame::Text {
-        delta: format!("frame-{index}"),
-    }));
+    let frames = drain_frames(&mut stream, "dropped steer future must not stall frames").await;
     assert_eq!(
-        frames, expected,
+        frames,
+        expected_frames_with_steer(64, 16),
         "a dropped steer future must not leave a frame-drop mode"
     );
     assert_eq!(session.steer_delivered.load(Ordering::SeqCst), 1);
@@ -965,23 +930,12 @@ async fn turn_stream_timed_out_cancel_future_restores_lossless_bounded_delivery(
     assert!(session.cancel_entered.load(Ordering::SeqCst));
     assert!(stream.buffered_frames() <= stream.capacity());
     gate.notify_one();
-    let mut frames = Vec::new();
-    loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
-            .await
-            .expect("dropped cancel future must restore frame delivery")
-            .expect("frame stream");
-        assert!(stream.buffered_frames() <= stream.capacity());
-        match frame {
-            Some(frame) => frames.push(frame),
-            None => break,
-        }
-    }
-    let expected: Vec<TurnFrame> = (0..32)
-        .map(|index| TurnFrame::Text {
-            delta: format!("frame-{index}"),
-        })
-        .collect();
+    let frames = drain_frames(
+        &mut stream,
+        "dropped cancel future must restore frame delivery",
+    )
+    .await;
+    let expected: Vec<TurnFrame> = (0..32).map(text_frame).collect();
     assert_eq!(
         frames, expected,
         "a dropped cancel future must not leave a frame-drop mode"

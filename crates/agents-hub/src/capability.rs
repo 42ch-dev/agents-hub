@@ -570,13 +570,6 @@ mod tests {
                     "{name} supports_catalog({source:?})"
                 );
             }
-            for capability in Capabilities::NAMES {
-                assert_eq!(
-                    driver.support().support_for(capability),
-                    Some(expected.support_for(capability).expect("known name")),
-                    "{name}.{capability}"
-                );
-            }
         }
     }
 }

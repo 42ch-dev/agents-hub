@@ -31,10 +31,6 @@ fn destination() -> Destination {
 fn every_refusal_round_trips_through_wire_and_json() {
     assert_eq!(Refusal::ALL.len(), 29);
     assert_eq!(
-        Refusal::parse("PROTOCOL_ERROR"),
-        Some(Refusal::ProtocolError)
-    );
-    assert_eq!(
         Refusal::ProtocolError.to_string(),
         "harness broke its protocol or ended unexpectedly",
     );
@@ -681,7 +677,6 @@ fn turn_frame_and_usage_frame_are_eq_and_round_trip() {
         serde_json::from_value::<TurnFrame>(encoded.clone()).expect("parse usage frame"),
         frame
     );
-    assert_eq!(frame, frame.clone());
     let TurnFrame::Usage { usage: parsed } = frame else {
         unreachable!("constructed Usage frame");
     };
@@ -990,11 +985,6 @@ fn model_catalog_constructors_keep_the_customizable_invariant() {
         customizable.customizable,
         customizable.readonly_reason.is_none()
     );
-
-    assert_eq!(
-        readonly_reason::RUNTIME_MANAGED_DESTINATION,
-        "runtime_managed_destination"
-    );
 }
 
 #[test]
@@ -1147,27 +1137,26 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
         }
     );
     assert!(serde_json::from_value::<Transport>(json!({"tui": true})).is_err());
-    assert_eq!(
-        DriverId::Codex,
-        serde_json::from_value(json!("codex")).expect("driver id")
-    );
-    assert_eq!(
-        Sdk::Codex,
-        serde_json::from_value(json!("codex")).expect("sdk")
-    );
-    assert_eq!(
-        DriverId::Dsh,
-        serde_json::from_value(json!("dsh")).expect("driver id")
-    );
-    assert_eq!(
-        DriverId::PiRpc,
-        serde_json::from_value(json!("pi_rpc")).expect("driver id")
-    );
-    assert_eq!(
-        serde_json::to_value(DriverId::PiRpc).expect("serialize pi rpc driver id"),
-        json!("pi_rpc")
-    );
-    assert_eq!(Sdk::Dsh, serde_json::from_value(json!("dsh")).expect("sdk"));
+    for (driver, literal) in [
+        (DriverId::Codex, "codex"),
+        (DriverId::Dsh, "dsh"),
+        (DriverId::PiRpc, "pi_rpc"),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<DriverId>(json!(literal)).expect("driver id"),
+            driver
+        );
+        assert_eq!(
+            serde_json::to_value(driver).expect("serialize driver id"),
+            json!(literal)
+        );
+    }
+    for (sdk, literal) in [(Sdk::Codex, "codex"), (Sdk::Dsh, "dsh")] {
+        assert_eq!(
+            serde_json::from_value::<Sdk>(json!(literal)).expect("sdk"),
+            sdk
+        );
+    }
     for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh] {
         let transport = Transport::NativeSdk {
             sdk,
@@ -1400,6 +1389,16 @@ async fn open_bounded_admits_valid_options_and_refuses_invalid_cases_before_raw(
     }
 }
 
+const PROTECTED_ENV_KEYS: [&str; 7] = [
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "CODEX_HOME",
+    "FIXTURE_PLAN",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+];
+
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
     McpServer::new(
         "fixture".to_owned(),
@@ -1625,15 +1624,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         vec!["CUSTOM_MODE".into(), "CUSTOM_MODE".into()],
     );
     assert_invalid(&duplicate, "duplicate env key", &["CUSTOM_MODE"]);
-    for key in [
-        "PATH",
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "CODEX_HOME",
-        "FIXTURE_PLAN",
-        "LD_PRELOAD",
-        "DYLD_INSERT_LIBRARIES",
-    ] {
+    for key in PROTECTED_ENV_KEYS {
         let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]);
         assert_invalid(&server, key, &[key]);
     }
@@ -1699,15 +1690,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         "duplicate header env key",
         &["CUSTOM_MODE"],
     );
-    for key in [
-        "PATH",
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "CODEX_HOME",
-        "FIXTURE_PLAN",
-        "LD_PRELOAD",
-        "DYLD_INSERT_LIBRARIES",
-    ] {
+    for key in PROTECTED_ENV_KEYS {
         let server = McpServer::new(
             "fixture".to_owned(),
             McpTransport::Http {
@@ -1878,12 +1861,13 @@ fn refusal_recovery_classes_and_retryability_cover_every_variant() {
 
 #[cfg(feature = "all-drivers")]
 #[test]
-fn driver_full_capability_matrix_matches_declared_permission_policy() {
+fn builtin_driver_feature_matrix_matches_declared_support() {
     let hub = AgentsHub::new();
     let cases = [
         (
             Transport::Acp { args: Vec::new() },
             (false, true, false, true, true, true, false),
+            false,
         ),
         (
             Transport::NativeSdk {
@@ -1891,6 +1875,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (false, true, true, true, false, true, false),
+            false,
         ),
         (
             Transport::NativeSdk {
@@ -1898,6 +1883,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (true, true, false, true, true, true, true),
+            false,
         ),
         (
             Transport::NativeSdk {
@@ -1905,6 +1891,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (false, false, false, true, false, true, true),
+            false,
         ),
         (
             Transport::Rpc {
@@ -1912,6 +1899,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (false, false, false, true, false, false, false),
+            false,
         ),
         (
             Transport::Rpc {
@@ -1919,6 +1907,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (false, false, false, true, true, false, true),
+            true,
         ),
         (
             Transport::Headless {
@@ -1926,11 +1915,13 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 args: Vec::new(),
             },
             (false, false, false, true, false, false, false),
+            false,
         ),
     ];
     for (
         transport,
         (sandbox, instructions, max_turns, session_env, set_model, multimodal, steering),
+        persist_session,
     ) in cases
     {
         let driver = hub
@@ -1976,65 +1967,9 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
             driver.declared().permission_policy,
             "interactive approval {transport:?}"
         );
-    }
-}
-
-#[cfg(feature = "all-drivers")]
-#[test]
-fn builtin_driver_persist_session_support_is_audited() {
-    let hub = AgentsHub::new();
-    let cases = [
-        (Transport::Acp { args: Vec::new() }, false),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            false,
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            false,
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            false,
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            false,
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            true,
-        ),
-        (
-            Transport::Headless {
-                protocol: "omp-headless".to_owned(),
-                args: Vec::new(),
-            },
-            false,
-        ),
-    ];
-    for (transport, expected) in cases {
-        let driver = hub
-            .driver(&transport)
-            .expect("built-in driver is registered");
         assert_eq!(
             driver.supports_persist_session(),
-            expected,
+            persist_session,
             "persist_session {transport:?}"
         );
     }

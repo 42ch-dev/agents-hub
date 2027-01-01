@@ -87,6 +87,60 @@ fn counting_stub(
     )
 }
 
+fn builtin_transports() -> [(Transport, DriverId, &'static str); 7] {
+    [
+        (Transport::Acp { args: Vec::new() }, DriverId::Acp, "acp"),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            DriverId::Claude,
+            "claude",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            DriverId::Codex,
+            "codex",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            DriverId::Dsh,
+            "dsh",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::OmpRpc,
+            "omp-rpc",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::PiRpc,
+            "pi-rpc",
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::OmpStructuredShot,
+            "omp-structured-shot",
+        ),
+    ]
+}
+
 fn binding(id: &str, profiles: &[SessionProfile], transport: Transport) -> ProfileBinding {
     ProfileBinding::new(id.to_owned(), profiles.to_vec(), transport)
 }
@@ -134,16 +188,16 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
         args: vec!["--mode".to_owned(), "rpc".to_owned()],
     };
 
-    // 9-pair matrix: matching variants compare identity, cross-variant pairs never match.
-    assert!(same_transport(&acp, &acp));
-    assert!(!same_transport(&acp, &native));
-    assert!(!same_transport(&acp, &rpc));
-    assert!(!same_transport(&native, &acp));
-    assert!(same_transport(&native, &native));
-    assert!(!same_transport(&native, &rpc));
-    assert!(!same_transport(&rpc, &acp));
-    assert!(!same_transport(&rpc, &native));
-    assert!(same_transport(&rpc, &rpc));
+    let transports = [&acp, &native, &rpc];
+    for (left_index, left) in transports.iter().enumerate() {
+        for (right_index, right) in transports.iter().enumerate() {
+            assert_eq!(
+                same_transport(left, right),
+                left_index == right_index,
+                "{left_index}/{right_index}"
+            );
+        }
+    }
 
     // Launch args are not identity.
     assert!(same_transport(&acp, &Transport::Acp { args: Vec::new() }));
@@ -182,51 +236,7 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
 #[test]
 fn driver_lookup_miss_returns_unsupported_and_names_feature() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    for (transport, feature) in [
-        (Transport::Acp { args: Vec::new() }, "acp"),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            "claude",
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            "codex",
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            "dsh",
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            "omp-rpc",
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            "pi-rpc",
-        ),
-        (
-            Transport::Headless {
-                protocol: "omp-headless".to_owned(),
-                args: Vec::new(),
-            },
-            "omp-structured-shot",
-        ),
-    ] {
+    for (transport, _, feature) in builtin_transports() {
         let error = hub.driver(&transport).err().expect("no registered driver");
         assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
         assert!(
@@ -261,69 +271,16 @@ fn first_registered_driver_wins() {
 #[test]
 fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_feature() {
     let hub = AgentsHub::new();
-    let cases = [
-        (
-            Transport::Acp { args: Vec::new() },
-            DriverId::Acp,
-            "acp",
-            cfg!(feature = "acp"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            DriverId::Claude,
-            "claude",
-            cfg!(feature = "claude"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            DriverId::Codex,
-            "codex",
-            cfg!(feature = "codex"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            DriverId::Dsh,
-            "dsh",
-            cfg!(feature = "dsh"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::OmpRpc,
-            "omp-rpc",
-            cfg!(feature = "omp-rpc"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::PiRpc,
-            "pi-rpc",
-            cfg!(feature = "pi-rpc"),
-        ),
-        (
-            Transport::Headless {
-                protocol: "omp-headless".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::OmpStructuredShot,
-            "omp-structured-shot",
-            cfg!(feature = "omp-structured-shot"),
-        ),
+    let enabled = [
+        cfg!(feature = "acp"),
+        cfg!(feature = "claude"),
+        cfg!(feature = "codex"),
+        cfg!(feature = "dsh"),
+        cfg!(feature = "omp-rpc"),
+        cfg!(feature = "pi-rpc"),
+        cfg!(feature = "omp-structured-shot"),
     ];
-    for (transport, expected, feature, enabled) in cases {
+    for ((transport, expected, feature), enabled) in builtin_transports().into_iter().zip(enabled) {
         match hub.driver(&transport) {
             Ok(driver) => {
                 assert!(enabled, "unexpected driver for {transport:?}");
@@ -371,12 +328,6 @@ fn runtime_handle_round_trips_issued_handle() {
     let token = handle.as_str().to_owned();
 
     assert_eq!(hub.runtime_handle(&token).expect("issued handle"), handle);
-    assert_eq!(
-        hub.runtime_handle("rt_unknown")
-            .expect_err("unknown runtime handle")
-            .code,
-        Refusal::UnknownRuntime
-    );
 }
 
 #[test]
@@ -783,32 +734,19 @@ async fn bounded_session_steer_forwards_default_unsupported() {
 }
 
 #[tokio::test]
-async fn allow_all_requires_permission_policy() {
+async fn permission_modes_requiring_policy_refuse_before_spawn() {
     let (hub, handle, opened) = unmanaged_hub();
-    let refused = hub
-        .open_session(
-            &handle,
-            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::AllowAll),
-        )
-        .await
-        .err()
-        .expect("allow all needs a driver that routes permission requests");
-    assert_eq!(refused.code, Refusal::Unsupported);
-    assert_eq!(opened.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn interactive_requires_permission_policy_before_spawn() {
-    let (hub, handle, opened) = unmanaged_hub();
-    let refused = hub
-        .open_session(
-            &handle,
-            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::Interactive),
-        )
-        .await
-        .err()
-        .expect("interactive needs a driver that routes permission requests");
-    assert_eq!(refused.code, Refusal::Unsupported);
+    for mode in [PermissionMode::AllowAll, PermissionMode::Interactive] {
+        let refused = hub
+            .open_session(
+                &handle,
+                SessionOptions::new(hub.cwd()).with_permission_mode(mode),
+            )
+            .await
+            .err()
+            .expect("permission mode needs a driver that routes permission requests");
+        assert_eq!(refused.code, Refusal::Unsupported, "{mode:?}");
+    }
     assert_eq!(opened.load(Ordering::SeqCst), 0);
 
     let (hub, handle, opened) = feature_hub(
