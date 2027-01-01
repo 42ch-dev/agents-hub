@@ -24,7 +24,9 @@ use agents_hub::{
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
     SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
+};
 use tempfile::TempDir;
 
 const SECRET_ENV: [(&str, &str); 6] = [
@@ -1057,7 +1059,8 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
         "ignore-cancel fixture must not settle protocol cancel"
     );
     let proof = session.close().await.expect("close ignore-cancel session");
-    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert_eq!(proof.reason, ReclaimReason::Cancelled);
+    assert_eq!(proof.abort, AbortObservation::Requested);
     assert!(matches!(
         proof.leader_exit,
         LeaderExit::Exited | LeaderExit::Gone
@@ -3252,7 +3255,11 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
     let frames = sink.take();
     assert_eq!(frames.len(), 3, "default fixture plan emits three frames");
     assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "f0:xxxxx"));
-    session.cancel().await.expect("cancel idle session");
+    let idle = session
+        .cancel()
+        .await
+        .expect_err("idle cancel must be refused");
+    assert_eq!(idle.code, Refusal::InvalidInput);
     let proof = session.close().await.expect("close and reclaim");
     assert!(matches!(
         proof.class(),
@@ -3689,6 +3696,8 @@ async fn idle_and_duplicate_cancel_return_invalid_input() {
         .expect_err("cancel between turns must be refused");
     assert_eq!(between.code, Refusal::InvalidInput);
     session.close().await.expect("close echo session");
+    drop(session);
+    drop(harness);
 
     let timeouts = AcpTimeouts::new()
         .with_startup(Duration::from_secs(2))

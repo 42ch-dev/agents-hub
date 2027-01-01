@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
-    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    AbortObservation, LeaderState, ProcessTree, ReclaimCoordinator, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, ensure_reclaimed,
 };
 use crate::{
@@ -47,11 +47,6 @@ const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const MAX_RETAINED_NOTIFICATIONS: usize = 1024;
@@ -1180,7 +1175,7 @@ async fn reclaim_tree(
     tree.reclaim(ReclaimRequest {
         reason,
         abort,
-        budget: RECLAIM_BUDGET,
+        budget: ReclaimCoordinator::default_budget(),
     })
     .await
 }
@@ -1510,7 +1505,7 @@ impl DshDriver {
             turning: AsyncMutex::new(()),
             closed_tx,
             closed_rx,
-            close_proof: AsyncMutex::new(None),
+            reclaim: ReclaimCoordinator::new(),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -1825,7 +1820,7 @@ pub struct DshSession {
     turning: AsyncMutex<()>,
     closed_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
-    close_proof: AsyncMutex<Option<ReclaimProof>>,
+    reclaim: Arc<ReclaimCoordinator>,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
     cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
@@ -1863,7 +1858,32 @@ impl Drop for TurnDropGuard<'_> {
 impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
-        self.close_proof.lock().await.clone()
+        self.reclaim.proof()
+    }
+
+    /// Claims the single reclaim slot with the owned tree and waits for its proof.
+    async fn reclaim_tree_and_wait(
+        &self,
+        reason: ReclaimReason,
+        abort: AbortObservation,
+    ) -> Option<ReclaimProof> {
+        let mut slot = self.tree.lock().await;
+        if !self.reclaim.claimed()
+            && let Some(tree) = slot.take()
+        {
+            // No await points between take and claim: cancelling a caller cannot
+            // leak a claimed slot without a proof.
+            self.reclaim
+                .claim(async move { reclaim_tree(tree, reason, abort).await });
+        }
+        let started = self.reclaim.claimed();
+        drop(slot);
+        if !started {
+            return None;
+        }
+        let proof = self.reclaim.wait().await;
+        self.client.lock().await.stop_stderr().await;
+        Some(proof)
     }
 
     async fn fail_pending_steers(&self) {
@@ -2013,10 +2033,7 @@ impl Session for DshSession {
             } else {
                 AbortObservation::NotRequested
             };
-            if let Some(tree) = self.tree.lock().await.take() {
-                let proof = reclaim_tree(tree, reason, abort).await;
-                self.client.lock().await.stop_stderr().await;
-                *self.close_proof.lock().await = Some(proof.clone());
+            if let Some(proof) = self.reclaim_tree_and_wait(reason, abort).await {
                 let reclaim = ensure_reclaimed(&proof);
                 if let Err(error) = reclaim {
                     turn_result = Err(error.with_prompt_dispatched(prompt_dispatched));
@@ -2130,7 +2147,7 @@ impl Session for DshSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             return ensure_reclaimed(&proof).map(|()| proof);
         }
         let active = self.active_turn.load(Ordering::Acquire)
@@ -2140,23 +2157,21 @@ impl Session for DshSession {
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim))?;
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             return ensure_reclaimed(&proof).map(|()| proof);
         }
-        let tree = self.tree.lock().await.take();
-        let Some(tree) = tree else {
-            return Err(Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim));
-        };
         let (reason, abort) = if active {
             (ReclaimReason::Cancelled, AbortObservation::Requested)
         } else {
             (ReclaimReason::Shutdown, AbortObservation::NotRequested)
         };
-        let proof = reclaim_tree(tree, reason, abort).await;
-        self.client.lock().await.stop_stderr().await;
-        *self.close_proof.lock().await = Some(proof.clone());
-        let reclaim = ensure_reclaimed(&proof);
-        reclaim?;
+        let proof = self
+            .reclaim_tree_and_wait(reason, abort)
+            .await
+            .ok_or_else(|| {
+                Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim)
+            })?;
+        ensure_reclaimed(&proof)?;
         Ok(proof)
     }
 }
@@ -2822,7 +2837,13 @@ EOF
             turning: AsyncMutex::new(()),
             closed_tx,
             closed_rx,
-            close_proof: AsyncMutex::new(Some(failed.clone())),
+            reclaim: {
+                let reclaim = ReclaimCoordinator::new();
+                let proof = failed.clone();
+                reclaim.claim(async move { proof });
+                reclaim.wait().await;
+                reclaim
+            },
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -2939,7 +2960,7 @@ for line in sys.stdin:
             turning: AsyncMutex::new(()),
             closed_tx,
             closed_rx,
-            close_proof: AsyncMutex::new(None),
+            reclaim: ReclaimCoordinator::new(),
             active_turn: AtomicBool::new(true),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -3281,7 +3302,7 @@ for line in sys.stdin:
             turning: AsyncMutex::new(()),
             closed_tx,
             closed_rx,
-            close_proof: AsyncMutex::new(None),
+            reclaim: ReclaimCoordinator::new(),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),

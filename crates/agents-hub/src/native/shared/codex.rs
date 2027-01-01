@@ -10,7 +10,7 @@ use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::{FailureStage, upstream_refusal_for};
 use crate::supervise::{
-    AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
+    AbortObservation, ReclaimCoordinator, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard, classify_reclaim, ensure_reclaimed,
 };
 #[cfg(feature = "codex")]
@@ -51,11 +51,6 @@ const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const STEER_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment";
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 
 fn timeout_refusal(stage: FailureStage) -> Refused {
     Refused::from(Refusal::Timeout).with_stage(stage)
@@ -435,7 +430,7 @@ impl Driver for CodexDriver {
                     .reclaim(ReclaimRequest {
                         reason: ReclaimReason::Shutdown,
                         abort: AbortObservation::NotRequested,
-                        budget: RECLAIM_BUDGET,
+                        budget: ReclaimCoordinator::default_budget(),
                     })
                     .await;
                 drop(client);
@@ -553,7 +548,7 @@ impl Driver for CodexDriver {
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(None),
+            reclaim: ReclaimCoordinator::new(),
             pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
         }) as Box<dyn Session>)
@@ -1066,7 +1061,7 @@ async fn list_codex_models(
         .reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
+            budget: ReclaimCoordinator::default_budget(),
         })
         .await;
     drop(client);
@@ -1095,7 +1090,7 @@ async fn reclaim_handshake_failure(
         .reclaim(ReclaimRequest {
             reason,
             abort,
-            budget: RECLAIM_BUDGET,
+            budget: ReclaimCoordinator::default_budget(),
         })
         .await;
     before_drop();
@@ -1141,7 +1136,7 @@ pub struct CodexSession {
     turning: AsyncMutex<()>,
     close_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
-    close_proof: AsyncMutex<Option<ReclaimProof>>,
+    reclaim: Arc<ReclaimCoordinator>,
     pending_steer: StdMutex<Vec<SteerRequest>>,
     steer_notify: Arc<Notify>,
 }
@@ -1268,7 +1263,7 @@ async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
 impl CodexSession {
     /// Returns the final reclaim proof after [`Session::close`].
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
-        self.close_proof.lock().await.clone()
+        self.reclaim.proof()
     }
 
     async fn fail_pending_steers(&self) {
@@ -1304,26 +1299,36 @@ impl CodexSession {
         reason: ReclaimReason,
         abort: AbortObservation,
     ) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             self.release_client_now();
+            ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        let tree = match self.tree.lock().await.take() {
-            Some(tree) => tree,
-            None => {
-                return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim));
-            }
+        let mut tree_guard = self.tree.lock().await;
+        if self.reclaim.claimed() {
+            drop(tree_guard);
+            let proof = self.reclaim.wait().await;
+            self.release_client_now();
+            ensure_reclaimed(&proof)?;
+            return Ok(proof);
+        }
+        let Some(tree) = tree_guard.take() else {
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim));
         };
-        let proof = tree
-            .reclaim(ReclaimRequest {
+        // No await points between ownership take and claim: cancelling a caller
+        // cannot drop the tree from the detached reclaim task.
+        self.reclaim.claim(async move {
+            tree.reclaim(ReclaimRequest {
                 reason,
                 abort,
-                budget: RECLAIM_BUDGET,
+                budget: ReclaimCoordinator::default_budget(),
             })
-            .await;
-        *self.close_proof.lock().await = Some(proof.clone());
+            .await
+        });
+        drop(tree_guard);
+        let proof = self.reclaim.wait().await;
         self.release_client_now();
-        ensure_reclaimed(proof.clone())?;
+        ensure_reclaimed(&proof)?;
         Ok(proof)
     }
 }
@@ -1763,7 +1768,7 @@ impl Session for CodexSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             self.release_client_now();
             ensure_reclaimed(&proof)?;
             return Ok(proof);
@@ -1777,7 +1782,7 @@ impl Session for CodexSession {
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
             .await
             .ok();
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             self.release_client_now();
             ensure_reclaimed(&proof)?;
             return Ok(proof);
@@ -3617,7 +3622,12 @@ mod tests {
         assert_eq!(error.code, Refusal::Unsupported);
     }
 
-    fn test_session(tree: Option<TreeGuard>, proof: Option<ReclaimProof>) -> CodexSession {
+    async fn test_session(tree: Option<TreeGuard>, proof: Option<ReclaimProof>) -> CodexSession {
+        let reclaim = ReclaimCoordinator::new();
+        if let Some(proof) = proof {
+            reclaim.claim(async move { proof });
+            reclaim.wait().await;
+        }
         CodexSession {
             client: AsyncMutex::new(None),
             thread_id: "thread-fixture".to_owned(),
@@ -3643,7 +3653,7 @@ mod tests {
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(proof),
+            reclaim,
             client_release_requested: AtomicBool::new(false),
             pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
@@ -3662,12 +3672,15 @@ mod tests {
                 detail: "fixture".to_owned(),
             },
         };
-        let session = test_session(None, Some(invalid));
-        let error = session
-            .close()
-            .await
-            .expect_err("repeated close must validate the cached proof");
-        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        let session = test_session(None, Some(invalid.clone())).await;
+        for _ in 0..2 {
+            let error = session
+                .close()
+                .await
+                .expect_err("cached failed proof must refuse every close");
+            assert_eq!(error.code, Refusal::ReclaimUnverified);
+            assert_eq!(session.reclaim_proof().await, Some(invalid.clone()));
+        }
     }
 
     #[cfg(unix)]
@@ -3712,7 +3725,7 @@ mod tests {
             .expect("spawn sleep tree");
         let (child, tree) = spawned.hand_over();
         drop(child);
-        let mut session = test_session(Some(tree), None);
+        let mut session = test_session(Some(tree), None).await;
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let proof = session
             .reclaim_tree(ReclaimReason::Shutdown, AbortObservation::NotRequested)
@@ -3725,7 +3738,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cached_close_releases_the_sdk_client() {
-        let mut session = test_session(None, Some(clean_proof()));
+        let mut session = test_session(None, Some(clean_proof())).await;
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let proof = session.close().await.expect("cached close");
         assert!(ensure_reclaimed(proof).is_ok());
@@ -3747,7 +3760,7 @@ mod tests {
             .expect("spawn sleep tree");
         let (child, tree) = spawned.hand_over();
         drop(child);
-        let mut session = test_session(Some(tree), None);
+        let mut session = test_session(Some(tree), None).await;
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let client_guard = session.client.lock().await;
         assert!(client_guard.is_some());
@@ -3780,7 +3793,7 @@ mod tests {
             .expect("spawn sleep tree");
         let (child, tree) = spawned.hand_over();
         drop(child);
-        let session = test_session(Some(tree), None);
+        let session = test_session(Some(tree), None).await;
         session.closed.store(true, Ordering::Release);
         session.startup.store(true, Ordering::Release);
         let proof = session.close().await.expect("active close reclaims");
@@ -3792,7 +3805,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_turn_future_closes_session_and_reclaims() {
-        let mut session = test_session(None, Some(clean_proof()));
+        let mut session = test_session(None, Some(clean_proof())).await;
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let mut sink = ();
         {
@@ -3851,7 +3864,7 @@ mod tests {
             .expect("spawn sleep tree");
         let (child, tree) = spawned.hand_over();
         drop(child);
-        let mut session = test_session(Some(tree), None);
+        let mut session = test_session(Some(tree), None).await;
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let mut sink = ();
         {
@@ -3888,7 +3901,7 @@ mod tests {
     }
     #[tokio::test]
     async fn public_preconditions_carry_prompt_cancel_and_catalog_stages() {
-        let session = test_session(None, None);
+        let session = test_session(None, None).await;
         session.closed.store(true, Ordering::Release);
         let mut sink = ();
         let error = session
@@ -3921,7 +3934,7 @@ mod tests {
         assert_eq!(error.code, Refusal::HandleClosed);
         assert_eq!(error.stage(), Some(FailureStage::Catalog));
 
-        let session = test_session(None, None);
+        let session = test_session(None, None).await;
         let error = session
             .steer("hello".to_owned())
             .await

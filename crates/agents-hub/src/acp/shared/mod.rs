@@ -14,8 +14,8 @@ use tokio::process::ChildStdout;
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::refusal::{FailureStage, upstream_refusal};
 use crate::supervise::{
-    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest,
-    SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
+    AbortObservation, LeaderState, ProcessTree, ReclaimCoordinator, ReclaimProof, ReclaimRequest,
+    SpawnSpec, StdioMode, Supervisor, TreeStdio, classify_reclaim, ensure_reclaimed,
 };
 use crate::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
@@ -195,16 +195,14 @@ impl Deadlines {
         ReclaimRequest {
             reason: crate::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
-            budget: ReclaimBudget::default(),
+            budget: ReclaimCoordinator::default_budget(),
         }
     }
 
-    fn cleanup_error(&self, mut primary: Refused, proof: &ReclaimProof) -> Refused {
-        use crate::supervise::{Cleanup, TreeExit};
-        let reclaimed = matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
-            && matches!(proof.cleanup, Cleanup::Done { .. });
+    fn cleanup_error(&self, primary: Refused, proof: &ReclaimProof) -> Refused {
         let timed_out = Instant::now() >= self.total_deadline();
-        if reclaimed {
+        if ensure_reclaimed(proof).is_ok() {
+            let mut primary = primary;
             if timed_out {
                 primary.message = format!("{}; TIMEOUT:shutdown", primary.message);
                 primary.code = Refusal::Timeout;
@@ -212,23 +210,13 @@ impl Deadlines {
             }
             return primary;
         }
-        let mut message = if timed_out {
-            format!("{}; TIMEOUT:shutdown", primary.message)
-        } else {
-            format!("{}; reclaim={:?}", primary.message, proof.class())
-        };
+        let mut message = format!("{}; reclaim={:?}", primary.message, proof.class());
         if timed_out {
-            message.push_str("; reclaim not verified");
+            message.push_str("; TIMEOUT:shutdown; reclaim not verified");
         }
-        primary.code = if timed_out {
-            Refusal::Timeout
-        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
-            Refusal::DescendantsAlive
-        } else {
-            Refusal::ReclaimUnverified
-        };
-        primary.message = message;
-        primary.with_stage(FailureStage::Reclaim)
+        let mut classified = classify_reclaim(proof.clone(), primary);
+        classified.message = message;
+        classified.with_stage(FailureStage::Reclaim)
     }
 }
 
@@ -1046,6 +1034,7 @@ struct SessionShared {
     switch: tokio::sync::Mutex<()>,
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
+    cancel_requested: AtomicBool,
     models: Mutex<ModelSnapshot>,
     /// Set while `session/load` is in flight so replayed history is retained.
     replaying: AtomicBool,
@@ -1141,6 +1130,7 @@ async fn finish_turn(
         if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
             *slot = None;
             shared.active.send_replace(false);
+            shared.cancel_requested.store(false, Ordering::Release);
         }
     }
     let _ = tx.send(TurnEvent::Done(result)).await;
@@ -1266,7 +1256,6 @@ fn acp_response_for_decision(
 ) -> RequestPermissionResponse {
     match decision {
         ApprovalDecision::AllowOnce => acp_select(request, PermissionOptionKind::AllowOnce)
-            .or_else(|| acp_select(request, PermissionOptionKind::AllowAlways))
             .unwrap_or_else(|| acp_denied(request)),
         ApprovalDecision::AllowAlways => acp_select(request, PermissionOptionKind::AllowAlways)
             .or_else(|| acp_select(request, PermissionOptionKind::AllowOnce))
@@ -1364,6 +1353,7 @@ impl AcpDriver {
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: active.clone(),
+            cancel_requested: AtomicBool::new(false),
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
@@ -1698,7 +1688,7 @@ impl AcpDriver {
                 runtime: runtime_handle,
                 timeouts: self.timeouts,
                 closed: AtomicBool::new(false),
-                close_proof: Mutex::new(None),
+                reclaim: ReclaimCoordinator::new(),
                 prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
             Err(refusal) => {
@@ -1956,7 +1946,7 @@ pub struct AcpSession {
     runtime: RuntimeHandle,
     timeouts: AcpTimeouts,
     closed: AtomicBool,
-    close_proof: Mutex<Option<ReclaimProof>>,
+    reclaim: Arc<ReclaimCoordinator>,
     prompt_dispatched: Arc<AtomicBool>,
 }
 
@@ -2146,23 +2136,32 @@ impl AcpSession {
             self.closed.store(true, Ordering::SeqCst);
             *slot = None;
             self.shared.active.send_replace(false);
+            self.shared.cancel_requested.store(false, Ordering::Release);
         }
-        if let Some(proof) = self.close_proof.lock().expect("close proof lock").as_ref() {
-            let proof = proof.clone();
+        if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        let tree = self.process.lock().expect("process lock").take();
-        let proof = match tree {
-            Some(tree) => tree.reclaim(request).await,
-            None => {
-                return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim));
+        {
+            let mut process_guard = self.process.lock().expect("process lock");
+            if !self.reclaim.claimed() && self.reclaim.proof().is_none() {
+                let Some(tree) = process_guard.take() else {
+                    return Err(
+                        Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim)
+                    );
+                };
+                let connection_task = self.connection_task.lock().expect("task lock").take();
+                // Detached reclaim: cancelling a caller cannot drop the tree or the proof.
+                self.reclaim.claim(async move {
+                    let proof = tree.reclaim(request).await;
+                    if let Some(handle) = connection_task {
+                        handle.abort();
+                    }
+                    proof
+                });
             }
-        };
-        *self.close_proof.lock().expect("close proof lock") = Some(proof.clone());
-        if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
-            handle.abort();
         }
+        let proof = self.reclaim.wait().await;
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
@@ -2212,6 +2211,7 @@ impl Drop for TurnGuard {
                 .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()));
             *slot = None;
             self.shared.active.send_replace(false);
+            self.shared.cancel_requested.store(false, Ordering::Release);
         }
     }
 }
@@ -2298,6 +2298,7 @@ impl Session for AcpSession {
             }
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
+            self.shared.cancel_requested.store(false, Ordering::Release);
             self.prompt_dispatched.store(false, Ordering::Release);
             *self
                 .shared
@@ -2374,6 +2375,12 @@ impl Session for AcpSession {
             return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         let mut active = self.shared.active.subscribe();
+        if !*active.borrow() {
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
+        }
+        if self.shared.cancel_requested.swap(true, Ordering::AcqRel) {
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
+        }
         self.connection
             .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
             .map_err(|error| {
@@ -2381,13 +2388,12 @@ impl Session for AcpSession {
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(*active.borrow())
             })?;
-        if *active.borrow()
-            && tokio::time::timeout(
-                self.timeouts.cancel_wait,
-                active.wait_for(|active| !*active),
-            )
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            self.timeouts.cancel_wait,
+            active.wait_for(|active| !*active),
+        )
+        .await
+        .is_err()
         {
             return Err(Refused::from(Refusal::Timeout)
                 .with_stage(FailureStage::Cancel)
@@ -2397,11 +2403,22 @@ impl Session for AcpSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        self.closed.store(true, Ordering::SeqCst);
+        let active = *self.shared.active.borrow();
+        let (reason, abort) = if active {
+            (
+                crate::supervise::ReclaimReason::Cancelled,
+                AbortObservation::Requested,
+            )
+        } else {
+            (
+                crate::supervise::ReclaimReason::Shutdown,
+                AbortObservation::NotRequested,
+            )
+        };
         self.reclaim(ReclaimRequest {
-            reason: crate::supervise::ReclaimReason::Shutdown,
-            abort: AbortObservation::NotRequested,
-            budget: crate::supervise::ReclaimBudget::default(),
+            reason,
+            abort,
+            budget: ReclaimCoordinator::default_budget(),
         })
         .await
     }
@@ -2426,6 +2443,7 @@ mod tests {
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: watch::channel(active).0,
+            cancel_requested: AtomicBool::new(false),
             models: Mutex::new(models),
             replaying: AtomicBool::new(replaying),
             replay: Mutex::new(Vec::new()),
@@ -2783,7 +2801,7 @@ mod tests {
             .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
             .expect("past instant");
         let request = deadlines.shutdown_request();
-        assert_eq!(request.budget, ReclaimBudget::default());
+        assert_eq!(request.budget, ReclaimCoordinator::default_budget());
         assert!(request.budget.term_grace > Duration::ZERO);
         assert!(request.budget.kill_grace > Duration::ZERO);
     }
@@ -2844,11 +2862,30 @@ mod tests {
         assert_eq!(non_surviving.code, Refusal::ReclaimUnverified);
         assert!(non_surviving.message.contains("reclaim=Unverified"));
 
+        let alive_expired = expired().cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof(TreeExit::Alive { survivors: vec![] }, done()),
+        );
+        assert_eq!(alive_expired.code, Refusal::DescendantsAlive);
+        assert!(
+            alive_expired
+                .message
+                .contains("ACP process exited unsuccessfully")
+        );
+        assert!(alive_expired.message.contains("reclaim=DescendantsAlive"));
+        assert!(alive_expired.message.contains("TIMEOUT:shutdown"));
+
         let timed_out = expired().cleanup_error(
             refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
             &proof(TreeExit::Unverified, failed()),
         );
-        assert_eq!(timed_out.code, Refusal::Timeout);
+        assert_eq!(timed_out.code, Refusal::ReclaimUnverified);
+        assert!(
+            timed_out
+                .message
+                .contains("ACP process exited unsuccessfully")
+        );
+        assert!(timed_out.message.contains("reclaim=Unverified"));
         assert!(timed_out.message.contains("TIMEOUT:shutdown"));
         assert!(timed_out.message.contains("reclaim not verified"));
     }
@@ -2995,7 +3032,7 @@ mod tests {
             runtime: RuntimeHandle::mint(),
             timeouts: AcpTimeouts::default(),
             closed: AtomicBool::new(false),
-            close_proof: Mutex::new(None),
+            reclaim: ReclaimCoordinator::new(),
             prompt_dispatched: Arc::new(AtomicBool::new(false)),
         };
         (session, cancel_rx)
@@ -3164,7 +3201,7 @@ mod tests {
             .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Shutdown,
                 abort: AbortObservation::NotRequested,
-                budget: ReclaimBudget::default(),
+                budget: ReclaimCoordinator::default_budget(),
             })
             .await
             .expect("reclaim");

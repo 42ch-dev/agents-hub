@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::{FailureStage, upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimCoordinator, ReclaimProof,
+    ReclaimReason, ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
@@ -67,11 +67,6 @@ const SEALED_OPTIONS: &[&str] = &[
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
-const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
-    term_grace: Duration::from_millis(500),
-    kill_grace: Duration::from_millis(500),
-    poll: Duration::from_millis(10),
-};
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "claude host authentication is unavailable; log in with claude or configure credentials in claude's own host configuration or the caller environment";
 
 /// Driver for the supervised Claude Code CLI stream protocol.
@@ -507,6 +502,7 @@ async fn spawn_connected(
                 tree,
                 ReclaimReason::Shutdown,
                 AbortObservation::NotRequested,
+                ReclaimCoordinator::default_budget(),
             )
             .await;
             let primary = sdk_error(error).with_default_stage(FailureStage::Initialize);
@@ -542,6 +538,7 @@ async fn spawn_connected(
                 tree,
                 reclaim_reason_for(&primary),
                 reclaim_abort_for(&primary),
+                ReclaimCoordinator::default_budget(),
             )
             .await;
             drop(client);
@@ -702,6 +699,7 @@ impl Driver for ClaudeDriver {
             connected.tree,
             ReclaimReason::Shutdown,
             AbortObservation::NotRequested,
+            ReclaimCoordinator::default_budget(),
         )
         .await;
         drop(connected.client);
@@ -869,7 +867,9 @@ impl Driver for ClaudeDriver {
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         }) as Box<dyn Session>)
     }
 }
@@ -1368,11 +1368,12 @@ async fn reclaim_tree(
     tree: TreeGuard,
     reason: ReclaimReason,
     abort: AbortObservation,
+    budget: ReclaimBudget,
 ) -> ReclaimProof {
     tree.reclaim(ReclaimRequest {
         reason,
         abort,
-        budget: RECLAIM_BUDGET,
+        budget,
     })
     .await
 }
@@ -1389,100 +1390,6 @@ fn reclaim_abort_for(error: &Refused) -> AbortObservation {
     match error.code {
         Refusal::Cancelled | Refusal::Timeout => AbortObservation::Requested,
         _ => AbortObservation::NotRequested,
-    }
-}
-
-struct ReclaimState {
-    proof: Option<ReclaimProof>,
-    started: bool,
-}
-
-/// Shared, cancel-safe reclaim state for one session.
-struct ReclaimShared {
-    state: StdMutex<ReclaimState>,
-    notify: Notify,
-    #[cfg(all(test, unix))]
-    barrier: StdMutex<Option<Arc<Notify>>>,
-}
-
-impl ReclaimShared {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(ReclaimState {
-                proof: None,
-                started: false,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: StdMutex::new(None),
-        })
-    }
-
-    #[cfg(all(test, unix))]
-    fn set_barrier(&self, barrier: Arc<Notify>) {
-        *self
-            .barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
-    }
-
-    #[cfg(all(test, unix))]
-    fn barrier(&self) -> Option<Arc<Notify>> {
-        self.barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    #[cfg(test)]
-    fn with_proof(proof: ReclaimProof) -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(ReclaimState {
-                proof: Some(proof),
-                started: true,
-            }),
-            notify: Notify::new(),
-            #[cfg(all(test, unix))]
-            barrier: StdMutex::new(None),
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ReclaimState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn proof(&self) -> Option<ReclaimProof> {
-        self.lock().proof.clone()
-    }
-
-    fn started(&self) -> bool {
-        self.lock().started
-    }
-
-    fn begin(&self) {
-        self.lock().started = true;
-    }
-
-    fn complete(&self, proof: ReclaimProof) {
-        let mut state = self.lock();
-        state.proof = Some(proof);
-        state.started = true;
-        drop(state);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> ReclaimProof {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            let _enabled = notified.as_mut().enable();
-            if let Some(proof) = self.proof() {
-                return proof;
-            }
-            notified.await;
-        }
     }
 }
 
@@ -1575,7 +1482,9 @@ pub struct ClaudeSession {
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
     close_notify: Arc<Notify>,
-    reclaim: Arc<ReclaimShared>,
+    reclaim: Arc<ReclaimCoordinator>,
+    #[cfg(all(test, unix))]
+    reclaim_barrier: StdMutex<Option<Arc<Notify>>>,
 }
 
 impl ClaudeSession {
@@ -1585,18 +1494,32 @@ impl ClaudeSession {
     }
 
     fn start_tree_reclaim(&self, tree: TreeGuard, reason: ReclaimReason, abort: AbortObservation) {
-        self.reclaim.begin();
-        let shared = Arc::clone(&self.reclaim);
         #[cfg(all(test, unix))]
-        let barrier = self.reclaim.barrier();
-        tokio::spawn(async move {
+        let barrier = self.reclaim_barrier();
+        let budget = self.reclaim.budget();
+        self.reclaim.claim(async move {
             #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }
-            let proof = reclaim_tree(tree, reason, abort).await;
-            shared.complete(proof);
+            reclaim_tree(tree, reason, abort, budget).await
         });
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_reclaim_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn reclaim_barrier(&self) -> Option<Arc<Notify>> {
+        self.reclaim_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn run_turn(
@@ -1724,17 +1647,23 @@ impl ClaudeSession {
         if let Some(proof) = self.reclaim.proof() {
             return Some(proof);
         }
-        let tree = self.tree.lock().await.take();
-        let proof = match tree {
-            Some(tree) => {
+        let started = {
+            let mut tree_guard = self.tree.lock().await;
+            if self.reclaim.claimed() || self.reclaim.proof().is_some() {
+                true
+            } else if let Some(tree) = tree_guard.take() {
                 self.start_tree_reclaim(tree, reason, abort);
-                Some(self.reclaim.wait().await)
+                true
+            } else {
+                false
             }
-            None if self.reclaim.started() => Some(self.reclaim.wait().await),
-            None => None,
         };
+        if !started {
+            return None;
+        }
+        let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
-        proof
+        Some(proof)
     }
 }
 
@@ -1903,6 +1832,8 @@ impl Session for ClaudeSession {
             armed: true,
         };
         if let Some(schema_json) = schema_json.as_deref() {
+            // Each StructuredShot round owns its own tree and reclaim proof.
+            self.reclaim.reset();
             let connected = match spawn_connected(
                 LaunchConfig {
                     executable: &self.executable,
@@ -1936,23 +1867,23 @@ impl Session for ClaudeSession {
             // while holding the tree lock so close cannot return ahead of us.
             let mut tree_guard = self.tree.lock().await;
             if self.closed.load(Ordering::Acquire) {
-                let pending = lock_pending(&self.pending_tree).take();
-                let proof = match pending {
-                    Some(tree) => {
-                        self.start_tree_reclaim(
-                            tree,
-                            ReclaimReason::Cancelled,
-                            AbortObservation::Requested,
-                        );
-                        Some(self.reclaim.wait().await)
-                    }
-                    None if self.reclaim.started() => Some(self.reclaim.wait().await),
-                    None => None,
+                let started = if self.reclaim.claimed() || self.reclaim.proof().is_some() {
+                    true
+                } else if let Some(tree) = lock_pending(&self.pending_tree).take() {
+                    self.start_tree_reclaim(
+                        tree,
+                        ReclaimReason::Cancelled,
+                        AbortObservation::Requested,
+                    );
+                    true
+                } else {
+                    false
                 };
                 drop(client);
                 drop(tree_guard);
                 drop_guard.armed = false;
-                if let Some(proof) = proof {
+                if started {
+                    let proof = self.reclaim.wait().await;
                     ensure_reclaimed(proof)?;
                 }
                 return Err(
@@ -2096,46 +2027,50 @@ impl Session for ClaudeSession {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        if !self.reclaim.started() {
-            let tree = match self.tree.lock().await.take() {
-                Some(tree) => Some(tree),
-                None if turning.is_some() => lock_pending(&self.pending_tree).take(),
-                None => None,
-            };
-            let abort = if active {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            };
-            let reason = if active {
-                ReclaimReason::Cancelled
-            } else {
-                ReclaimReason::Shutdown
-            };
-            if let Some(tree) = tree {
-                self.start_tree_reclaim(tree, reason, abort);
-            } else if turning.is_some() {
-                // The turning lock was acquired, so no tree was ever spawned
-                // and no turn is in flight: synthesize the never-spawned proof once.
-                self.reclaim.complete(ReclaimProof {
-                    pgid: None,
-                    reason,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort,
-                    cleanup: Cleanup::NotNeeded,
-                });
+        {
+            let mut tree_guard = self.tree.lock().await;
+            if !self.reclaim.claimed() && self.reclaim.proof().is_none() {
+                let tree = match tree_guard.take() {
+                    Some(tree) => Some(tree),
+                    None if turning.is_some() => lock_pending(&self.pending_tree).take(),
+                    None => None,
+                };
+                let abort = if active {
+                    AbortObservation::Requested
+                } else {
+                    AbortObservation::NotRequested
+                };
+                let reason = if active {
+                    ReclaimReason::Cancelled
+                } else {
+                    ReclaimReason::Shutdown
+                };
+                if let Some(tree) = tree {
+                    self.start_tree_reclaim(tree, reason, abort);
+                } else if turning.is_some() {
+                    // The turning lock was acquired, so no tree was ever spawned
+                    // and no turn is in flight: synthesize the never-spawned proof once.
+                    self.reclaim.claim(async move {
+                        ReclaimProof {
+                            pgid: None,
+                            reason,
+                            leader_exit: LeaderExit::NotObserved,
+                            tree_exit: TreeExit::Gone,
+                            abort,
+                            cleanup: Cleanup::NotNeeded,
+                        }
+                    });
+                }
             }
         }
-        let proof = if self.reclaim.started() {
-            self.reclaim.wait().await
-        } else {
+        if !self.reclaim.claimed() {
             // A turn still holding `turning` may be inside a structured-shot
             // spawn that has not published its tree yet. Returning a synthetic
             // success here would hide a live process; fail honestly and let a
             // repeat close return the proof that turn caches after it wakes.
             return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
-        };
+        }
+        let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
         let _ = self.mcp_config_guard.lock().await.take();
         ensure_reclaimed(proof.clone())?;
@@ -2380,7 +2315,9 @@ mod tests {
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let in_flight = session.turning.lock().await;
         let error = session
@@ -2494,7 +2431,9 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         (root, Arc::new(session))
     }
@@ -2546,7 +2485,9 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         (root, Arc::new(session))
     }
@@ -2587,7 +2528,13 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::with_proof(invalid),
+            reclaim: {
+                let reclaim = ReclaimCoordinator::new();
+                reclaim.claim(async move { invalid });
+                reclaim
+            },
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let error = session
             .close()
@@ -2706,7 +2653,9 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         });
         let turn_session = Arc::clone(&session);
         let turn = tokio::spawn(async move {
@@ -2769,7 +2718,9 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let proof = session
             .close()
@@ -2808,7 +2759,9 @@ exec sleep 15
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
-            reclaim: ReclaimShared::new(),
+            reclaim: ReclaimCoordinator::new(),
+            #[cfg(all(test, unix))]
+            reclaim_barrier: StdMutex::new(None),
         };
         let in_flight = session.turning.lock().await;
         let error = session
@@ -2829,7 +2782,9 @@ exec sleep 15
                 escalated_to_kill: false,
             },
         };
-        session.reclaim.complete(real.clone());
+        let cached = real.clone();
+        session.reclaim.claim(async move { cached });
+        session.reclaim.wait().await;
         let proof = session
             .close()
             .await
@@ -2842,7 +2797,7 @@ exec sleep 15
     async fn cancelled_close_retry_converges_to_real_proof() {
         let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
         let barrier = Arc::new(Notify::new());
-        session.reclaim.set_barrier(Arc::clone(&barrier));
+        session.set_reclaim_barrier(Arc::clone(&barrier));
         let mut close = Box::pin(session.close());
         std::future::poll_fn(|cx| {
             assert!(
@@ -2853,7 +2808,7 @@ exec sleep 15
         })
         .await;
         drop(close);
-        assert!(session.reclaim.started());
+        assert!(session.reclaim.claimed());
         assert_eq!(session.reclaim.proof(), None);
         barrier.notify_one();
         let proof = tokio::time::timeout(Duration::from_secs(8), session.close())

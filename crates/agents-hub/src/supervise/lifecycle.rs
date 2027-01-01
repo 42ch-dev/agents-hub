@@ -44,14 +44,12 @@ struct ReclaimState {
 /// The first caller to [`claim`](Self::claim) starts the reclaim future in a
 /// detached task so cancelling a caller's future does not cancel reclaim;
 /// every caller waits on the shared proof cache.
-#[allow(dead_code)]
 pub(crate) struct ReclaimCoordinator {
     state: StdMutex<ReclaimState>,
     notify: Notify,
     budget: ReclaimBudget,
 }
 
-#[allow(dead_code)]
 impl ReclaimCoordinator {
     pub(crate) fn new() -> Arc<Self> {
         Self::with_budget(Self::default_budget())
