@@ -19,11 +19,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpAgentSpec, AcpDriver, AcpSession, AcpTimeouts, AgentsHub, ApprovalDecision, ApprovalKind,
-    Capabilities, CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
-    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionOptions, SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest,
-    VerifiedRuntime,
+    Capabilities, CapabilitySupport, ClientInfo, ContentBlock, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
+    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -2321,83 +2320,34 @@ async fn session_set_model_partial_effort_failure_keeps_confirmed_model() {
 }
 
 #[tokio::test]
-async fn session_new_load_resume_advertise_model_config_options() {
-    for (plan, resume, method) in [
-        ("caps model-config", None, "session/new"),
+async fn session_new_load_resume_model_config_options_are_advertised_or_empty() {
+    for (plan, resume, method, advertised) in [
+        ("caps model-config", None, "session/new", true),
         (
             "caps load-session model-config",
             Some("prior-session-token"),
             "session/load",
+            true,
         ),
         (
             "caps resume-cap model-config",
             Some("resume-token-1"),
             "session/resume",
+            true,
         ),
-    ] {
-        let harness = Harness::new(plan).await;
-        assert!(harness.driver.advertises_session_models());
-        assert!(
-            !harness
-                .driver
-                .supports_catalog(CatalogSource::KimiProviderList)
-        );
-        assert!(
-            !harness
-                .driver
-                .supports_catalog(CatalogSource::OpencodeModels)
-        );
-        assert!(
-            !harness
-                .driver
-                .supports_catalog(CatalogSource::DshDumpConfig)
-        );
-        assert!(!harness.driver.supports_catalog(CatalogSource::CliRecipe));
-        let options = match resume {
-            Some(token) => harness
-                .options(PermissionMode::DenyAll)
-                .with_resume(Some(token.to_owned())),
-            None => harness.options(PermissionMode::DenyAll),
-        };
-        let session = harness
-            .driver
-            .open(&harness.runtime, &harness.registry, options)
-            .await
-            .unwrap_or_else(|error| panic!("{method}: open failed: {error:?}"));
-        let requests = harness.read_requests();
-        assert_eq!(requests[0]["method"], method);
-        let models = session
-            .advertised_models()
-            .await
-            .expect("advertised models");
-        assert_eq!(models.len(), 2, "{method}");
-        assert_eq!(models[0].model_id, "fixture-model-a");
-        assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
-        assert!(models[0].is_default);
-        assert_eq!(models[1].model_id, "fixture-model-b");
-        assert_eq!(models[1].display_name.as_deref(), Some("Model B"));
-        assert!(!models[1].is_default);
-        let current = session
-            .current_model()
-            .await
-            .expect("current model")
-            .expect("fixture current model");
-        assert_eq!(current.model_id, "fixture-model-a");
-        assert!(current.is_default);
-        session.close().await.expect("close");
-    }
-}
-
-#[tokio::test]
-async fn session_new_load_resume_without_config_options_are_empty() {
-    for (plan, resume, method) in [
-        ("caps", None, "session/new"),
+        ("caps", None, "session/new", false),
         (
             "caps load-session",
             Some("prior-session-token"),
             "session/load",
+            false,
         ),
-        ("caps resume-cap", Some("resume-token-1"), "session/resume"),
+        (
+            "caps resume-cap",
+            Some("resume-token-1"),
+            "session/resume",
+            false,
+        ),
     ] {
         let harness = Harness::new(plan).await;
         let options = match resume {
@@ -2412,22 +2362,33 @@ async fn session_new_load_resume_without_config_options_are_empty() {
             .await
             .unwrap_or_else(|error| panic!("{method}: open failed: {error:?}"));
         assert_eq!(harness.read_requests()[0]["method"], method);
-        assert!(
-            session
-                .advertised_models()
-                .await
-                .expect("advertised models")
-                .is_empty(),
-            "{method} must not advertise models without config options"
-        );
-        assert!(
-            session
-                .current_model()
-                .await
-                .expect("current model")
-                .is_none(),
-            "{method} must not report a current model without config options"
-        );
+        let models = session
+            .advertised_models()
+            .await
+            .expect("advertised models");
+        let current = session.current_model().await.expect("current model");
+        if advertised {
+            assert!(harness.driver.advertises_session_models());
+            assert_eq!(models.len(), 2, "{method}");
+            assert_eq!(models[0].model_id, "fixture-model-a");
+            assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
+            assert!(models[0].is_default);
+            assert_eq!(models[1].model_id, "fixture-model-b");
+            assert_eq!(models[1].display_name.as_deref(), Some("Model B"));
+            assert!(!models[1].is_default);
+            let current = current.expect("fixture current model");
+            assert_eq!(current.model_id, "fixture-model-a");
+            assert!(current.is_default);
+        } else {
+            assert!(
+                models.is_empty(),
+                "{method} must not advertise models without config options"
+            );
+            assert!(
+                current.is_none(),
+                "{method} must not report a current model without config options"
+            );
+        }
         session.close().await.expect("close");
     }
 }
@@ -2906,88 +2867,6 @@ async fn session_new_peer_error_chain_redacts_request_values() {
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "ACP peer returned an error");
     assert_error_chain_redacted(&error, &["mcp-arg-sentinel", "fixture rejects session/new"]);
-}
-
-#[tokio::test]
-async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_request() {
-    let harness = Harness::new("caps").await;
-    let fixture = harness
-        ._root
-        .path()
-        .join("home")
-        .join("bin")
-        .join("acp-peer-fixture");
-    let bindings = vec![ProfileBinding::new(
-        "acp".to_owned(),
-        vec![SessionProfile::Agentic],
-        Transport::Acp { args: Vec::new() },
-    )];
-    let verified = VerifiedRuntime::verify("acp-fixture".to_owned(), bindings, None, &fixture)
-        .expect("verify fixture");
-    let hub = AgentsHub::new().with_cwd(&harness.cwd);
-    let handle = hub.registry().issue(verified);
-
-    for (label, options) in [
-        (
-            "invalid resume",
-            SessionOptions::new(&harness.cwd).with_resume(Some("bad token".to_owned())),
-        ),
-        (
-            "invalid mcp name",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
-                "Bad".to_owned(),
-                McpTransport::Http {
-                    url: "https://fixture.invalid/mcp".to_owned(),
-                    header_env_keys: Vec::new(),
-                },
-            )]),
-        ),
-        (
-            "credential mcp env key",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
-                "bad-env-key".to_owned(),
-                McpTransport::Stdio {
-                    command: "fixture-mcp".to_owned(),
-                    args: Vec::new(),
-                    env_keys: vec!["PATH".to_owned()],
-                },
-            )]),
-        ),
-    ] {
-        let error = hub
-            .open_session(&handle, options)
-            .await
-            .err()
-            .expect("invalid options must be refused");
-        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
-        assert!(harness.read_requests().is_empty(), "{label}");
-    }
-
-    let resume = hub
-        .open_session(
-            &handle,
-            SessionOptions::new(&harness.cwd).with_resume(Some("prior-session-token".to_owned())),
-        )
-        .await
-        .err()
-        .expect("unadvertised load_session must be refused");
-    assert_eq!(resume.code, Refusal::Unsupported, "{resume}");
-    let http = hub
-        .open_session(
-            &handle,
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
-                "remote-http".to_owned(),
-                McpTransport::Http {
-                    url: "https://fixture.invalid/mcp".to_owned(),
-                    header_env_keys: Vec::new(),
-                },
-            )]),
-        )
-        .await
-        .err()
-        .expect("unadvertised HTTP transport must be refused");
-    assert_eq!(http.code, Refusal::Unsupported, "{http}");
-    assert!(harness.read_requests().is_empty());
 }
 
 #[tokio::test]

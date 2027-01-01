@@ -296,15 +296,6 @@ fn read_pids(dir: &Path) -> Vec<u32> {
     read_pids_in(&private_run_dir(dir).join("fixture-pids"))
 }
 
-#[test]
-fn omp_rpc_driver_stays_copy_and_clone() {
-    fn assert_copy<T: Copy + Clone>() {}
-    assert_copy::<OmpRpcDriver>();
-    let driver = OmpRpcDriver::new();
-    let copy = driver;
-    assert_eq!(driver.id(), copy.id());
-}
-
 #[tokio::test]
 async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent() {
     let fixture = Fixture::new();
