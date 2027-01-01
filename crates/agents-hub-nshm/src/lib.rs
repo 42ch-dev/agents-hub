@@ -1384,8 +1384,6 @@ mod tests {
                 );
                 assert!(!state.cancel_completed.load(Ordering::SeqCst));
 
-                // Complete cancellation while the same close future is parked on its
-                // proof gate, then make the close proof ready before resuming close.
                 release.wait().await;
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !state.cancel_completed.load(Ordering::SeqCst) {
