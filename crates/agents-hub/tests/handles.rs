@@ -6,8 +6,8 @@ use std::path::Path;
 
 use agents_hub::manifest::{CatalogParser, CliRecipe};
 use agents_hub::{
-    CatalogBinding, CatalogSource, ClientInfo, FailureStage, ProfileBinding, Refusal, Refused,
-    RuntimeRegistry, SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
+    CatalogBinding, CatalogSource, ClientInfo, FailureStage, FileId, ProfileBinding, Refusal,
+    Refused, RuntimeRegistry, SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
 };
 
 fn set_mode(path: &Path, mode: u32) {
@@ -130,6 +130,42 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
         .revalidate(&handle)
         .expect_err("tampered executable fails revalidation");
     assert_eq!(error.code, Refusal::UntrustedFile);
+}
+
+#[test]
+fn verify_validates_the_canonical_symlink_target_and_matches_the_opened_file_identity() {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let target = directory.path().join("target");
+    write(&target, "#!/bin/sh\nexit 0\n", 0o755);
+    let link = directory.path().join("link");
+    symlink(&target, &link).expect("runtime symlink");
+
+    let verified = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &link)
+        .expect("symlink target verifies");
+    let canonical = fs::canonicalize(&target).expect("canonical target");
+    assert_eq!(verified.canonical, canonical);
+    let metadata = fs::metadata(&canonical).expect("canonical metadata");
+    let expected = FileId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime_secs: metadata.mtime(),
+        mtime_nanos: u32::try_from(metadata.mtime_nsec()).expect("mtime nanoseconds"),
+    };
+    assert_eq!(verified.file_id, expected);
+
+    let world = directory.path().join("world");
+    write(&world, "#!/bin/sh\nexit 0\n", 0o777);
+    let world_link = directory.path().join("world-link");
+    symlink(&world, &world_link).expect("world-writable symlink");
+    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &world_link)
+        .expect_err("world-writable symlink target is untrusted");
+    assert_eq!(
+        trust_reason(&error),
+        Some(TrustFailureReason::WorldWritable)
+    );
 }
 
 #[test]
@@ -359,4 +395,109 @@ fn untrusted_file_refusals_retain_concrete_sanitized_trust_reason() {
         trust_reason(&error),
         Some(TrustFailureReason::IdentityChanged)
     );
+}
+
+#[test]
+fn verify_rejects_fifo_without_blocking() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let fifo = directory.path().join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &fifo)
+            .map(|_| ())
+            .map_err(|error| (error.code, trust_reason(&error)));
+        let _ = sender.send(outcome);
+    });
+    let outcome = receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("FIFO verification must not block");
+    assert_eq!(
+        outcome,
+        Err((
+            Refusal::UntrustedFile,
+            Some(TrustFailureReason::NotRegularFile)
+        ))
+    );
+}
+
+#[test]
+fn registry_issue_reuses_identical_runtime_and_issues_new_when_any_field_differs() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let program = shebang_chain(directory.path(), 0o755);
+    let registry = RuntimeRegistry::new();
+    let first = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    let second = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_eq!(first, second);
+    assert_eq!(registry.list(), vec![first.clone()]);
+
+    let other_entry = registry.issue(
+        VerifiedRuntime::verify("other".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_entry, first);
+
+    let other_bindings = registry.issue(
+        VerifiedRuntime::verify(
+            "custom".to_owned(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
+                    args: vec!["--acp".to_owned()],
+                },
+            )],
+            None,
+            &program,
+        )
+        .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_bindings, first);
+    assert_ne!(other_bindings, other_entry);
+
+    let other_catalog = registry.issue(
+        VerifiedRuntime::verify(
+            "custom".to_owned(),
+            bindings(),
+            Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            )),
+            &program,
+        )
+        .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(other_catalog, first);
+
+    let other_client = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies")
+            .with_launch(Some(ClientInfo::new(
+                "other-client".to_owned(),
+                "0.0.0-fixture".to_owned(),
+            ))),
+    );
+    assert_ne!(other_client, first);
+
+    fs::write(&program, "#!/bin/sh\nexit 3\n").expect("replace program");
+    set_mode(&program, 0o755);
+    let changed_file = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+            .expect("trusted shebang chain verifies"),
+    );
+    assert_ne!(changed_file, first);
+    assert_ne!(changed_file, other_entry);
+    assert_ne!(changed_file, other_bindings);
+    assert_eq!(registry.list().len(), 6);
 }
