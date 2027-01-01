@@ -551,7 +551,11 @@ fn serve_round_trips_all_session_methods() {
     }
 
     let cancel = serve.call("session/cancel", json!({"session": session_id}));
-    assert_eq!(cancel["result"], json!({}));
+    assert_eq!(error_code(&cancel), -32000, "{cancel}");
+    assert_eq!(
+        cancel["error"]["data"]["refusal"], "INVALID_INPUT",
+        "{cancel}"
+    );
 
     let close = serve.call("session/close", json!({"session": session_id}));
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");

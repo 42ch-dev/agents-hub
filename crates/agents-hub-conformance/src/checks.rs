@@ -3566,10 +3566,7 @@ async fn contract_set_model(
                 .await
                 .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
             let switched = session
-                .set_model(
-                    ModelSelection::new("fixture-model-b")
-                        .with_provider(Some("fixture".to_owned())),
-                )
+                .set_model(ModelSelection::new("fixture-model-b"))
                 .await;
             if let Err(error) = switched {
                 let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
