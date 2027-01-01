@@ -54,7 +54,7 @@ impl ClientInfo {
 pub struct AcpAgentSpec {
     /// Entry identifier; unique within one hub.
     pub id: String,
-    /// Bare executable name resolved on the login `PATH`, or a trusted absolute program path.
+    /// Bare executable name resolved on the caller `PATH`, or a trusted absolute program path.
     /// See docs/quickstart-rust.md.
     pub program: String,
     /// Argument vector passed to the agent process.
