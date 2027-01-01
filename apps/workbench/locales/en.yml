@@ -171,6 +171,7 @@ inspector:
   sandboxPolicy: "Sandbox policy"
   instructions: "Instructions"
   maxTurns: "Max turns"
+  persistSession: "Persistent session"
   sessionEnv: "Session environment overlay"
   setModel: "In-session model switch"
   interactiveApproval: "Interactive approval"

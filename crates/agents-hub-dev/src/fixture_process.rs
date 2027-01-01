@@ -11,10 +11,10 @@ use crate::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, HostAuthStatus, ProbeReport,
-    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    Capabilities, CapabilitySupport, Cleanup, Driver, DriverId, FrameSink, HostAuthStatus,
+    ProbeReport, ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -104,16 +104,25 @@ impl Driver for LatencyDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        agents_hub::open_bounded(self, options, |_options| async move {
+        agents_hub::open_bounded(self, options, |options| async move {
             registry.revalidate(runtime)?;
+            let cwd = if options.cwd.as_os_str().is_empty() {
+                std::env::temp_dir()
+            } else {
+                options.cwd
+            };
             Ok(Box::new(LatencySession {
                 id: SessionHandle::mint(),
                 process: Arc::new(Mutex::new(None)),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 cancel_notify: Arc::new(Notify::new()),
                 cancel_done: Arc::new(Mutex::new(None)),
+                cancel_done_notify: Arc::new(Notify::new()),
+                last_proof: Mutex::new(None),
+                reclaim_lock: Mutex::new(()),
                 turning: Mutex::new(()),
                 fixture: self.fixture.clone(),
+                cwd,
             }) as Box<dyn Session>)
         })
         .await
@@ -126,8 +135,19 @@ struct LatencySession {
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     cancel_done: Arc<Mutex<Option<Result<(), Refused>>>>,
+    cancel_done_notify: Arc<Notify>,
+    last_proof: Mutex<Option<ReclaimProof>>,
+    reclaim_lock: Mutex<()>,
     turning: Mutex<()>,
     fixture: Option<PathBuf>,
+    cwd: PathBuf,
+}
+
+impl LatencySession {
+    async fn finish_cancel(&self, result: Result<(), Refused>) {
+        *self.cancel_done.lock().await = Some(result);
+        self.cancel_done_notify.notify_one();
+    }
 }
 
 #[async_trait]
@@ -178,7 +198,7 @@ impl Session for LatencySession {
                     OsString::from(if hang { "hang" } else { "stream" }),
                     OsString::from(cancel_delay_ms.to_string()),
                 ],
-                cwd: Path::new("/"),
+                cwd: &self.cwd,
                 env: &[],
                 stdin: StdioMode::Piped,
                 stdout: StdioMode::Piped,
@@ -229,16 +249,13 @@ impl Session for LatencySession {
                 }
             }
             while !self.cancel_requested.load(Ordering::Acquire) {
-                tokio::select! {
-                    _ = self.cancel_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-                }
+                self.cancel_notify.notified().await;
             }
             let outcome = Ok(TurnOutcome {
                 stop: StopReason::Cancelled,
                 usage: None,
             });
-            *self.cancel_done.lock().await = Some(Ok(()));
+            self.finish_cancel(Ok(())).await;
             drop(stdio.stdin);
             if cancel_delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(cancel_delay_ms)).await;
@@ -291,12 +308,13 @@ impl Session for LatencySession {
         };
         drop(stdio.stdin);
         reclaim(self).await;
-        *self.cancel_done.lock().await = Some(
+        self.finish_cancel(
             result
                 .as_ref()
                 .map(|_| ())
                 .map_err(|error| Refused::from(error.code)),
-        );
+        )
+        .await;
         result
     }
 
@@ -305,48 +323,62 @@ impl Session for LatencySession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
+            let notified = self.cancel_done_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
             let result = self.cancel_done.lock().await.take();
             if let Some(result) = result {
                 return result;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Err(Refusal::Timeout.into());
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
-        let proof = reclaim(self).await;
-        if matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly) {
-            Ok(proof)
-        } else {
-            Err(Refusal::DescendantsAlive.into())
-        }
+        classify_close_proof(reclaim(self).await)
+    }
+}
+
+fn classify_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
+    if matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
+        && !matches!(proof.cleanup, Cleanup::Failed { .. })
+    {
+        Ok(proof)
+    } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
+        Err(Refusal::DescendantsAlive.into())
+    } else {
+        Err(Refusal::ReclaimUnverified.into())
     }
 }
 
 async fn reclaim(session: &LatencySession) -> ReclaimProof {
-    let Some(tree) = session.process.lock().await.take() else {
-        return ReclaimProof::new(
-            None,
-            ReclaimReason::Shutdown,
-            agents_hub::LeaderExit::NotObserved,
-            TreeExit::Gone,
-            AbortObservation::NotRequested,
-            agents_hub::Cleanup::Failed {
-                detail: "session did not run reclaim".to_owned(),
-            },
-        );
-    };
-    tree.reclaim(ReclaimRequest {
-        reason: ReclaimReason::Shutdown,
-        abort: AbortObservation::Requested,
-        budget: ReclaimBudget::default(),
-    })
-    .await
+    let _reclaim = session.reclaim_lock.lock().await;
+    if let Some(tree) = session.process.lock().await.take() {
+        let proof = tree
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::Requested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        *session.last_proof.lock().await = Some(proof.clone());
+        return proof;
+    }
+    if let Some(proof) = session.last_proof.lock().await.clone() {
+        return proof;
+    }
+    ReclaimProof::new(
+        None,
+        ReclaimReason::Shutdown,
+        agents_hub::LeaderExit::NotObserved,
+        TreeExit::Gone,
+        AbortObservation::NotRequested,
+        Cleanup::NotNeeded,
+    )
 }
 
 fn current_fixture(fixture: Option<&Path>) -> Result<VerifiedRuntime, Refused> {
@@ -431,5 +463,85 @@ mod tests {
             LatencyDriver::new().pure_reasoning_support(),
             PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
+    }
+
+    fn proof(tree_exit: TreeExit, cleanup: Cleanup) -> ReclaimProof {
+        ReclaimProof::new(
+            Some(42),
+            ReclaimReason::Shutdown,
+            agents_hub::LeaderExit::NotObserved,
+            tree_exit,
+            AbortObservation::NotRequested,
+            cleanup,
+        )
+    }
+
+    fn done() -> Cleanup {
+        Cleanup::Done {
+            escalated_to_kill: false,
+        }
+    }
+
+    #[test]
+    fn close_accepts_gone_tree_with_done_cleanup() {
+        let proof = proof(TreeExit::Gone, done());
+        let accepted = classify_close_proof(proof.clone()).expect("gone tree is reclaimed");
+        assert_eq!(accepted, proof);
+    }
+
+    #[test]
+    fn close_accepts_zombies_only_tree_with_done_cleanup() {
+        let proof = proof(TreeExit::ZombiesOnly, done());
+        let accepted = classify_close_proof(proof.clone()).expect("zombies-only tree is reclaimed");
+        assert_eq!(accepted, proof);
+    }
+
+    #[test]
+    fn close_rejects_failed_cleanup_as_reclaim_unverified() {
+        let proof = proof(
+            TreeExit::Gone,
+            Cleanup::Failed {
+                detail: "cleanup failed".to_owned(),
+            },
+        );
+        let error = classify_close_proof(proof).expect_err("failed cleanup must refuse");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+    }
+
+    #[test]
+    fn close_rejects_alive_tree_as_descendants_alive() {
+        let proof = proof(
+            TreeExit::Alive {
+                survivors: Vec::new(),
+            },
+            done(),
+        );
+        let error = classify_close_proof(proof).expect_err("alive tree must refuse");
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+    }
+
+    #[tokio::test]
+    async fn close_without_turns_returns_never_spawned_not_needed_proof() {
+        let session = LatencySession {
+            id: SessionHandle::mint(),
+            process: Arc::new(Mutex::new(None)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Arc::new(Mutex::new(None)),
+            cancel_done_notify: Arc::new(Notify::new()),
+            last_proof: Mutex::new(None),
+            reclaim_lock: Mutex::new(()),
+            turning: Mutex::new(()),
+            fixture: None,
+            cwd: std::env::temp_dir(),
+        };
+        let proof = session
+            .close()
+            .await
+            .expect("never-spawned session closes honestly");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
     }
 }

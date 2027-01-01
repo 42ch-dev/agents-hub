@@ -24,6 +24,9 @@ import { ReclaimCard } from "../common/ReclaimCard";
 import { RefusalCard } from "../common/RefusalCard";
 import { ToggleButton } from "../common/ToggleButton";
 
+const frameKeyIds = new WeakMap<FrameView, number>();
+let nextFrameKeyId = 0;
+
 export function Console(props: { store: WorkbenchStore }) {
   const store = props.store;
   const selected = () => store.selected();
@@ -753,7 +756,15 @@ export function Console(props: { store: WorkbenchStore }) {
         <View testID="event-feed">
           <Each
             of={store.frames()}
-            key={(frame, index) => `${String(frame.seq)}-${frame.kind}-${String(index)}`}
+            key={(frame) => {
+              let id = frameKeyIds.get(frame);
+              if (id === undefined) {
+                nextFrameKeyId += 1;
+                id = nextFrameKeyId;
+                frameKeyIds.set(frame, id);
+              }
+              return `${String(frame.seq)}-${frame.kind}-${String(id)}`;
+            }}
           >
             {(frame) => (
               <View testID="frame-row" style={styles.frameRow}>

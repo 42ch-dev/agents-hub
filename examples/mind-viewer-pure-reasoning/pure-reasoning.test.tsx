@@ -199,7 +199,7 @@ test("matching scripted attestation writes exactly one prompt", async () => {
     expect(frames).toEqual(['{"ok":true}']);
     expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
   } finally {
-    expect((await session.close()).cleanup).toBe("failed");
+    expect((await session.close()).cleanup).toBe("not_needed");
     await hub.close();
   }
 });

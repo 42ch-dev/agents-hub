@@ -654,12 +654,10 @@ impl Session for ScriptedSession {
         Ok(agents_hub::ReclaimProof::new(
             None,
             agents_hub::ReclaimReason::Shutdown,
-            agents_hub::LeaderExit::Gone,
+            agents_hub::LeaderExit::NotObserved,
             agents_hub::TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Failed {
-                detail: "session did not run reclaim".to_owned(),
-            },
+            Cleanup::NotNeeded,
         ))
     }
 }
@@ -735,7 +733,9 @@ mod tests {
             .expect("structured events turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
         assert_eq!(sink.0.lock().expect("sink lock").len(), 8);
-        session.close().await.expect("close structured session");
+        let proof = session.close().await.expect("close structured session");
+        assert_eq!(proof.cleanup, agents_hub::Cleanup::NotNeeded);
+        assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
 
         HubFake
             .call("script", &[json!("permission")])
@@ -760,7 +760,9 @@ mod tests {
                 .await
                 .expect("permission turn");
             assert_eq!(outcome.stop, expected);
-            session.close().await.expect("close session");
+            let proof = session.close().await.expect("close session");
+            assert_eq!(proof.cleanup, agents_hub::Cleanup::NotNeeded);
+            assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
         }
         HubFake.install();
     }

@@ -171,6 +171,7 @@ inspector:
   sandboxPolicy: "沙箱策略"
   instructions: "附加指令"
   maxTurns: "最大轮数"
+  persistSession: "持久会话"
   sessionEnv: "会话环境变量覆盖"
   setModel: "会话内切换模型"
   interactiveApproval: "交互式审批"

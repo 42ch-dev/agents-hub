@@ -281,6 +281,34 @@ impl DevAgentsHub {
         }
     }
 
+    /// Returns the sanitized failure stage attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_stage(
+        error: agents_hub_nshm::RefusalDiagnosticProbe,
+    ) -> Option<agents_hub_nshm::FailureStage> {
+        AgentsHub::refusal_stage(error)
+    }
+
+    /// Returns the process exit code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_exit_code(error: agents_hub_nshm::RefusalDiagnosticProbe) -> Option<i32> {
+        AgentsHub::refusal_exit_code(error)
+    }
+
+    /// Returns the protocol error code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_protocol_code(error: agents_hub_nshm::RefusalDiagnosticProbe) -> Option<i64> {
+        AgentsHub::refusal_protocol_code(error)
+    }
+
+    /// Validates a JSON Schema against the portable strict-object subset.
+    ///
+    /// # Errors
+    /// Returns `INVALID_INPUT` naming the JSON pointer when the schema leaves the subset.
+    pub fn validate_output_schema(schema: serde_json::Value) -> Result<(), JsError> {
+        AgentsHub::validate_output_schema(schema)
+    }
+
     /// Rust-only test hook for an explicitly built latency helper.
     pub async fn open_with_latency_fixture(
         options: Option<OpenOptions>,

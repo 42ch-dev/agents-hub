@@ -371,6 +371,7 @@ export const BINDING_FLAG_ROWS = [
   { flag: "supportsSandboxPolicy", testID: "sandbox-policy", labelKey: "inspector.sandboxPolicy" },
   { flag: "supportsInstructions", testID: "instructions", labelKey: "inspector.instructions" },
   { flag: "supportsMaxTurns", testID: "max-turns", labelKey: "inspector.maxTurns" },
+  { flag: "supportsPersistSession", testID: "persist-session", labelKey: "inspector.persistSession" },
   { flag: "supportsSessionEnv", testID: "session-env", labelKey: "inspector.sessionEnv" },
   { flag: "supportsSetModel", testID: "set-model", labelKey: "inspector.setModel" },
   { flag: "supportsInteractiveApproval", testID: "interactive-approval", labelKey: "inspector.interactiveApproval" },

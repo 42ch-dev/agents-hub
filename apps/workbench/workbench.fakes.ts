@@ -71,6 +71,7 @@ export const PARTIAL_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
 
 export function profilesForEntry(entry: string): SessionProfileView[] {
   if (entry === "codex") return ["agentic", "structured_shot"];
+  if (entry === "claude") return ["agentic", "structured_shot"];
   if (entry === "omp") return ["agentic", "pure_reasoning", "structured_shot"];
   if (entry === "partial-host") return ["pure_reasoning"];
   if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning", "structured_shot"];
@@ -84,6 +85,9 @@ export function driverForBinding(entry: string, profile: SessionProfileView): Dr
     return "acp";
   }
   if (entry === "codex") return "codex";
+  if (entry === "claude") return "claude";
+  if (entry === "dsh") return "dsh";
+  if (entry === "pi" || entry === "pi-rpc") return "pi_rpc";
   if (entry === "partial-host") return "omp_rpc";
   return "acp";
 }
@@ -102,30 +106,14 @@ export function makeBinding(
   overrides: Partial<ProfileBindingView> = {},
 ): ProfileBindingView {
   const driver = driverForBinding(entry, profile);
-  const supportsModelSelection =
-    driver === "acp" ||
-    entry === "acp" ||
-    entry === "codex" ||
-    entry === "dsh" ||
-    entry === "claude" ||
-    entry === "pi" ||
-    entry === "pi-rpc" ||
-    (entry === "omp" && profile === "structured_shot");
-  const supportsModelProvider =
-    entry === "codex" ||
-    entry === "dsh" ||
-    entry === "pi" ||
-    entry === "pi-rpc" ||
-    (entry === "omp" && profile === "structured_shot");
-  const supportsReasoningEffort =
-    entry === "claude" ||
-    entry === "codex" ||
-    entry === "dsh" ||
-    (entry === "omp" && profile === "structured_shot");
-  const supportsServiceTier = entry === "codex";
   const resolvedDriver = overrides.driver !== undefined ? overrides.driver : driver;
   const hasDriverFlag = (drivers: readonly DriverId[]) =>
     resolvedDriver !== null && drivers.includes(resolvedDriver);
+  const supportsModelSelection = hasDriverFlag(["acp", "codex", "claude", "dsh", "pi_rpc", "omp_structured_shot"]);
+  const acpAgentic = resolvedDriver === "acp" && profile === "agentic";
+  const supportsModelProvider = acpAgentic || hasDriverFlag(["codex", "dsh", "pi_rpc", "omp_structured_shot"]);
+  const supportsReasoningEffort = acpAgentic || hasDriverFlag(["codex", "claude", "dsh", "pi_rpc", "omp_structured_shot"]);
+  const supportsServiceTier = hasDriverFlag(["codex"]);
   const capabilities = overrides.capabilities ?? READY_CAPABILITIES;
   return {
     binding: profile,
@@ -143,7 +131,8 @@ export function makeBinding(
     supportsSandboxPolicy: hasDriverFlag(["codex"]),
     supportsInstructions: hasDriverFlag(["acp", "codex", "claude"]),
     supportsMaxTurns: hasDriverFlag(["claude"]),
-    supportsSessionEnv: hasDriverFlag(["acp", "codex", "claude", "dsh", "omp_rpc", "pi_rpc"]),
+    supportsPersistSession: hasDriverFlag(["pi_rpc"]),
+    supportsSessionEnv: hasDriverFlag(["acp", "codex", "claude", "dsh", "omp_rpc", "pi_rpc", "omp_structured_shot"]),
     supportsSetModel: hasDriverFlag(["acp", "codex", "pi_rpc"]),
     supportsInteractiveApproval: capabilities.permissionPolicy,
     support: READY_SUPPORT,
@@ -317,6 +306,9 @@ export function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}):
       ...options.inspectBinding?.(runtime, binding.binding, profile),
     };
   };
+  const probeFor = options.probeFor ?? (async () => {
+    throw new Error("probe not scripted");
+  });
   const hub = {
     discover: options.discover ?? (async () => discovery),
     inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) =>
@@ -324,11 +316,9 @@ export function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}):
     inspectProfileBinding: (runtime: RuntimeView, binding: string, profile: SessionProfileView) =>
       inspect(runtime, profile, binding),
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
-    probeFor:
-      options.probeFor ??
-      (async () => {
-        throw new Error("probe not scripted");
-      }),
+    probeFor,
+    probeForBinding: (runtime: RuntimeView, _binding: string, profile: SessionProfileView) =>
+      probeFor(runtime, profile),
     openSession:
       options.openSession ??
       (async () => {

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use agents_hub_dev::{DevAgentsHub, DevSession, HubFake};
 use agents_hub_nshm::{
-    AdaptationReason, AdaptationStatus, CatalogSource, ContractView, DestinationView,
+    AdaptationReason, AdaptationStatus, CatalogSource, Cleanup, ContractView, DestinationView,
     DiscoveryOptionsView, DiscoveryView, DriverId, HostAuthStatus, ModelSelectionView,
     ReclaimClass, RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TreeExit,
     TurnRequestView,
@@ -186,7 +186,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     let proof = DevSession::close(session)
         .await
         .expect("close fixture session");
-    assert_eq!(proof.class, ReclaimClass::Unverified);
+    assert_eq!(proof.class, ReclaimClass::Reclaimed);
     DevAgentsHub::close(hub).await.expect("close dev hub");
 }
 
@@ -303,7 +303,7 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             let proof = DevSession::close(session)
                 .await
                 .expect("close during stream");
-            assert_eq!(proof.class, ReclaimClass::Unverified);
+            assert_eq!(proof.class, ReclaimClass::Reclaimed);
             let outcome = turn.await.expect("turn task").expect("turn settles");
             assert_eq!(outcome.stop.reason, StopReason::EndTurn);
             DevAgentsHub::close(hub).await.expect("close hub");
@@ -1240,4 +1240,139 @@ mod approval_passthrough {
         assert_eq!(host.requests().len(), 1);
         DevAgentsHub::close(hub).await.expect("close dev hub");
     }
+}
+
+#[tokio::test]
+async fn close_returns_reclaimed_proof_for_never_spawned_scripted_session() {
+    let _guard = TEST_LOCK.lock().await;
+    let (hub, scripted, _fake) = open_scripted_hub(None).await;
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), scripted, agentic_contract())
+            .await
+            .expect("open scripted session"),
+    );
+    let proof = DevSession::close(session)
+        .await
+        .expect("never-spawned scripted session closes honestly");
+    assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+    assert_eq!(proof.class, ReclaimClass::Reclaimed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn latency_session_uses_the_session_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use agents_hub::{Driver, ProfileBinding, SessionProfile, VerifiedRuntime, manifest::Entry};
+    use agents_hub_dev::LatencyDriver;
+    use agents_hub_nshm::{AgentsHub, ExtraRuntime};
+
+    let _guard = TEST_LOCK.lock().await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let expected = std::fs::canonicalize(directory.path()).expect("canonical cwd");
+    let script = directory.path().join("cwd-check-fixture");
+    let body = format!(
+        "#!/bin/sh\nif [ \"$PWD\" != '{}' ]; then exit 3; fi\nIFS= read -r _line\necho '{{\"type\":\"frame\",\"delta\":\"ok\"}}'\n",
+        expected.display()
+    );
+    std::fs::write(&script, body).expect("write cwd fixture");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod cwd fixture");
+    let transport = LatencyDriver::new().transport();
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport,
+    )];
+    let entry = Entry::new(
+        "fixture-latency-process".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        bindings.clone(),
+        None,
+    );
+    let verified = VerifiedRuntime::verify(entry.id.clone(), bindings, None, &script)
+        .expect("verified cwd fixture");
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(LatencyDriver::new().with_fixture(&script)) as Arc<dyn Driver>],
+        directory.path(),
+        vec![ExtraRuntime::new(entry, verified)],
+    );
+    let hub = Instance::new(DevAgentsHub::with_nshm_hub(hub));
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover cwd fixture");
+    let latency = runtime(&discovery, "fixture-latency-process");
+    let contract = agentic_contract().with_cwd(Some(expected.display().to_string()));
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), latency, contract)
+            .await
+            .expect("open cwd latency session"),
+    );
+    let outcome = DevSession::turn(
+        session.clone(),
+        TurnRequestView::new(r#"{"frames":1}"#.to_owned())
+            .with_profile(Some(SessionProfileView::Agentic))
+            .with_consent(None)
+            .with_output_schema(None),
+        None,
+        None,
+    )
+    .await
+    .expect("turn in session cwd");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+    DevSession::close(session)
+        .await
+        .expect("close cwd latency session");
+    DevAgentsHub::close(hub).await.expect("close cwd hub");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn latency_cancel_does_not_wait_on_a_timer_poll() {
+    use std::time::{Duration, Instant};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (hub, latency) = open_latency_hub().await;
+            let session = Instance::new(
+                DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
+                    .await
+                    .expect("open latency session"),
+            );
+            let mut fastest = Duration::MAX;
+            for _ in 0..10 {
+                let turn_session = session.clone();
+                let turn = tokio::task::spawn_local(async move {
+                    DevSession::turn(
+                        turn_session,
+                        TurnRequestView::new(r#"{"hang":true}"#.to_owned())
+                            .with_profile(Some(SessionProfileView::Agentic))
+                            .with_consent(None)
+                            .with_output_schema(None),
+                        None,
+                        None,
+                    )
+                    .await
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let started = Instant::now();
+                DevSession::cancel(session.clone())
+                    .await
+                    .expect("cancel hanging latency turn");
+                fastest = fastest.min(started.elapsed());
+                let outcome = turn.await.expect("turn task").expect("turn settles");
+                assert_eq!(outcome.stop.reason, StopReason::Cancelled);
+            }
+            assert!(
+                fastest < Duration::from_micros(500),
+                "fastest cancel took {fastest:?}, expected prompt notification"
+            );
+            DevSession::close(session)
+                .await
+                .expect("close latency session");
+            DevAgentsHub::close(hub).await.expect("close latency hub");
+        })
+        .await;
 }

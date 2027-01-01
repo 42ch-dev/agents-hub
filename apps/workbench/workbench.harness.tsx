@@ -638,6 +638,7 @@ function createScenarioHub(): AgentsHub {
         supportsSandboxPolicy: enabled,
         supportsInstructions: enabled,
         supportsMaxTurns: enabled,
+        supportsPersistSession: enabled,
         supportsSessionEnv: enabled,
         supportsSetModel: enabled,
         supportsInteractiveApproval: enabled,
@@ -1671,6 +1672,7 @@ function createScenarioHub(): AgentsHub {
             makeModel({ modelId: "adv-model-2" }),
           ],
           currentModel: async () => makeModel({ modelId: "adv-model-1" }),
+          setModel: async () => {},
           close: async () => RECLAIM_PROOF,
         }),
       });

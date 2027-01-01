@@ -206,6 +206,20 @@ pub struct ConformanceReport {
     pub reclaim: ReclaimProofReport,
 }
 
+impl ConformanceReport {
+    /// Reports whether any check or governance contract result failed.
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        self.results
+            .iter()
+            .any(|result| matches!(result.status, CheckStatus::Fail { .. }))
+            || self
+                .contracts
+                .iter()
+                .any(|contract| matches!(contract.status, CheckStatus::Fail { .. }))
+    }
+}
+
 /// Real-binary conformance tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -440,7 +454,14 @@ enum Prepared {
     Invalid(&'static str),
 }
 
+/// Returns the conformance fixture binary name for the current platform.
+#[must_use]
+pub fn fixture_binary_name() -> String {
+    format!("agents-hub-conformance{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn fixture_binary_path() -> Result<PathBuf, ()> {
+    let binary_name = fixture_binary_name();
     if let Some(path) = std::env::var_os("AGENTS_HUB_CONFORMANCE_BIN")
         .or_else(|| std::env::var_os("CARGO_BIN_EXE_agents-hub-conformance"))
     {
@@ -450,11 +471,11 @@ fn fixture_binary_path() -> Result<PathBuf, ()> {
         }
     }
     let exe = std::env::current_exe().map_err(|_| ())?;
-    if exe.file_name().and_then(|name| name.to_str()) == Some("agents-hub-conformance") {
+    if exe.file_name().and_then(|name| name.to_str()) == Some(binary_name.as_str()) {
         return Ok(exe);
     }
     for ancestor in exe.ancestors().skip(1).take(3) {
-        let candidate = ancestor.join("agents-hub-conformance");
+        let candidate = ancestor.join(&binary_name);
         if candidate.is_file() {
             return Ok(candidate);
         }
