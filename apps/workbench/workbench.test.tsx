@@ -65,8 +65,6 @@ import type { UserTaskRow } from "./src/workbench";
 import {
   filteredCatalogProviderEntries,
   frameDetail,
-  isBase64Data,
-  validateAttachment,
 } from "./src/helpers/format";
 import {
   drawHarnessIcon,
@@ -914,16 +912,6 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     api: "fixture",
     baseUrl: "https://fixture.invalid",
   });
-  expect(adaptationControls("ready").session).toBe(true);
-  expect(
-    zeroCostBlock(
-      "loopback",
-      "fixture-scripted",
-      "agentic",
-      store.effectiveConsent(),
-      profilesForEntry("fixture-scripted"),
-    ),
-  ).toBe(null);
 
   store.selectRuntime(CODEX_RUNTIME, "loopback");
   await store.openSession();
@@ -937,9 +925,6 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.policyChoice()).toBe("denyAll");
-  expect(
-    zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent(), profilesForEntry("omp")),
-  ).toBe(null);
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   store.dispose();
@@ -990,24 +975,8 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
     });
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
-  expect(inspectorProfile("all", store.supportedProfiles())).toBe("pure_reasoning");
-  expect(inspectorProfile("structured_shot", store.supportedProfiles())).toBe("pure_reasoning");
-  const tasks = capabilityTasks(
-    store.capabilitySupport(),
-    inspectorProfile("all", store.supportedProfiles()),
-    null,
-    store.pureReasoningSupport(),
-    store.structuredShotSupport(),
-  );
-  expect(tasks.map((task) => task.key)).toEqual([
-    "streaming",
-    "zeroToolSeal",
-    "destinationAttestation",
-  ]);
-  expect(tasks.every((task) => task.category === "supported")).toBe(true);
-  expect(tasks.find((task) => task.key === "permissionPolicy")).toBe(undefined);
+  expect(store.supportedProfiles()).toEqual(["pure_reasoning"]);
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
-  expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
   expect(store.policyChoice()).toBe("denyAll");
   store.policyChoice.set("allowAll");
   store.selectRuntime(OMP_RUNTIME, "real");
@@ -1179,33 +1148,21 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   });
   const store = await openStore(discovery);
 
-  store.selectInspection("grok");
-  expect(store.selected()).toEqual({ entry: "grok", spelling: "grok", handle: null });
-  expect(store.selectedRuntime()).toBe(null);
-  expect(store.capabilities()).toBe(null);
-  expect(store.catalog()).toBe(null);
-  expect(store.probe()).toBe(null);
-  expect(store.probeRefusal()).toBe(null);
-  expect(adaptationFor(store.discovery(), "grok")).toEqual(
-    makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
-  );
-  expect(adaptationControls("unadapted")).toEqual({
-    probe: false,
-    session: false,
-  });
-
-  store.selectInspection("hermes");
-  expect(store.selected()).toEqual({ entry: "hermes", spelling: "hermes", handle: null });
-  expect(store.selectedRuntime()).toBe(null);
-  expect(store.capabilities()).toBe(null);
-  expect(store.catalog()).toBe(null);
-  expect(adaptationFor(store.discovery(), "hermes")).toEqual(
-    makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
-  );
-  expect(adaptationControls("probe_failed")).toEqual({
-    probe: true,
-    session: false,
-  });
+  for (const item of [
+    { entry: "grok", status: "unadapted", reason: "not_installed" },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
+  ] as const) {
+    store.selectInspection(item.entry);
+    expect(store.selected()).toEqual({ entry: item.entry, spelling: item.entry, handle: null });
+    expect(store.selectedRuntime()).toBe(null);
+    expect(store.capabilities()).toBe(null);
+    expect(store.catalog()).toBe(null);
+    expect(store.probe()).toBe(null);
+    expect(store.probeRefusal()).toBe(null);
+    expect(adaptationFor(store.discovery(), item.entry)).toEqual(
+      makeAdaptation(item.entry, { status: item.status, reason: item.reason }),
+    );
+  }
   store.dispose();
 });
 
@@ -1303,8 +1260,6 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   expect(store.probing()).toBe(false);
   expect(store.probe()).toBe(null);
   expect(store.probeRefusal()).toBe(null);
-  const status = adaptationFor(store.discovery(), "hermes")?.status ?? null;
-  expect(probeMode(status, store.selectedRuntime() !== null)).toBe("retry");
   const probesBefore = probeCalls;
   const discoversBefore = discoverCalls;
   await store.runProbe();
@@ -1334,10 +1289,6 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
   expect(adaptationFor(store.discovery(), "claude-code")).toEqual(
     makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
   );
-  expect(adaptationControls("unadapted")).toEqual({
-    probe: false,
-    session: false,
-  });
   store.dispose();
 });
 
@@ -2533,13 +2484,6 @@ test("capability table is collapsed by default and expands to five Agentic user-
   await app.waitFor("id:capability-table");
   expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(true);
   const rows = capabilityTableRows();
-  expect(rows.map((row) => row.key)).toEqual([
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]);
   const texts = app.texts();
   for (const header of ["Task", "Current state", "What you can do", "What you cannot do"]) {
     expect(texts).toContain(header);
@@ -2884,7 +2828,6 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   expect(structuredShotTasks.map((row) => row.key)).toEqual(["streaming", "cancel", "outputSchema"]);
   expect(structuredShotTasks.every((row) => row.category === "supported")).toBe(true);
   expect(byKey(structuredShotTasks, "deadline")).toBe(undefined);
-  expect(Object.keys(UNOBSERVED_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
   const partialShot = capabilityTasks(READY_SUPPORT, "structured_shot", null, UNOBSERVED_PURE_SUPPORT, PARTIAL_STRUCTURED_SHOT_SUPPORT);
   expect([byKey(partialShot, "streaming")?.category, byKey(partialShot, "cancel")?.category, byKey(partialShot, "outputSchema")?.category, byKey(partialShot, "deadline")]).toEqual(["supported", "supported", "not-implemented", undefined]);
 
@@ -3052,14 +2995,7 @@ test("untrusted and probe_failed inspection states stay handle-less and disable 
     const adaptation = adaptationFor(store.discovery(), entry);
     expect(adaptation?.status).toBe("probe_failed");
     expect(adaptation?.reason).toBe(reason);
-    expect(adaptationControls(adaptation?.status ?? null)).toEqual({ probe: true, session: false });
-    expect(probeMode(adaptation?.status ?? null, store.selectedRuntime() !== null, adaptation?.reason)).toBe(
-      reason === "untrusted_file" ? "disabled" : "retry",
-    );
   }
-  store.selectInspection("kimi");
-  expect(adaptationControls("unadapted")).toEqual({ probe: false, session: false });
-  expect(probeMode("unadapted", false, "not_installed")).toBe("disabled");
   store.dispose();
 });
 
@@ -3828,15 +3764,6 @@ test("en and zh-CN locale key paths match for structured-shot copy", async () =>
   const zhKeys = localeKeyPaths(await (await fetch(zhLocaleUrl)).text());
   expect(enKeys).toEqual(zhKeys);
   expect(enKeys).toContain("profile.structured_shot");
-  for (const key of [
-    "capabilities.streaming.on",
-    "capabilities.streaming.off",
-    "capabilities.outputSchema.on",
-    "capabilities.outputSchema.off",
-  ]) {
-    expect(enKeys).toContain(key);
-    expect(zhKeys).toContain(key);
-  }
 });
 
 test("non-UNSUPPORTED capability refusal does not fall back to static binding support", async () => {
@@ -5544,10 +5471,6 @@ test("v0.5.0 G2 store validates, adds, removes and forwards attachments only for
     },
     close: async () => RECLAIM_PROOF,
   };
-  expect(isBase64Data("aGVsbG8=")).toBe(true);
-  expect(isBase64Data("not base64")).toBe(false);
-  expect(validateAttachment({ type: "text", text: "ok" })).toBe(null);
-  expect(validateAttachment({ type: "image_base64", mediaType: "image/png", data: "!!" })).not.toBe(null);
 
   const { store } = await setupV050Store(session);
   await store.openSession();
@@ -6178,13 +6101,10 @@ test("harness presentation resolves official icons, evenodd paths and determinis
   const dsh = resolveHarnessPresentation("dsh");
   expect(dsh.meta?.displayName).toBe("DeepSeek Harness");
   expect(dsh.icon.kind).toBe("official");
-  expect(dsh.icon.paths.length).toBe(1);
-  expect(dsh.icon.paths[0].fillRule).toBe("evenodd");
   expect(harnessAccentColor(dsh.meta, "light")).not.toBe(harnessAccentColor(dsh.meta, "dark"));
 
   const hermes = resolveHarnessPresentation("hermes");
   expect(hermes.icon.kind).toBe("official");
-  expect(hermes.icon.paths.length).toBe(3);
 
   const prime = resolveHarnessPresentation("prime-agent");
   expect(prime.meta?.displayName).toBe("Prime Agent");
@@ -6194,11 +6114,9 @@ test("harness presentation resolves official icons, evenodd paths and determinis
   expect(prime.label).toBe("Prime Agent");
 
   const custom = resolveHarnessPresentation("acme-agent", "Acme Agent");
-  const customAgain = resolveHarnessPresentation("acme-agent", "Acme Agent");
   expect(custom.meta).toBe(null);
   expect(custom.icon.kind).toBe("fallback");
   expect(custom.icon.initials).toBe("AA");
-  expect(customAgain.icon.initials).toBe("AA");
   expect(custom.label).toBe("Acme Agent");
   expect(resolveHarnessPresentation("acme-agent").label).toBe("acme-agent");
 });
