@@ -132,6 +132,6 @@ test("real process driver stream/cancel latency", async () => {
   expect(streamStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);
   expect(cancelStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);
   const proof = await session.close();
-  expect(proof.class).toBe("unverified");
+  expect(proof.class).toBe("reclaimed");
   await hub.close();
 });
