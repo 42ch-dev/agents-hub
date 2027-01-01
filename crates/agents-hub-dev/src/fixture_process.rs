@@ -337,16 +337,19 @@ impl Session for LatencySession {
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
-        let proof = reclaim(self).await;
-        if matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
-            && !matches!(proof.cleanup, Cleanup::Failed { .. })
-        {
-            Ok(proof)
-        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
-            Err(Refusal::DescendantsAlive.into())
-        } else {
-            Err(Refusal::ReclaimUnverified.into())
-        }
+        classify_close_proof(reclaim(self).await)
+    }
+}
+
+fn classify_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
+    if matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
+        && !matches!(proof.cleanup, Cleanup::Failed { .. })
+    {
+        Ok(proof)
+    } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
+        Err(Refusal::DescendantsAlive.into())
+    } else {
+        Err(Refusal::ReclaimUnverified.into())
     }
 }
 
@@ -457,5 +460,84 @@ mod tests {
             LatencyDriver::new().pure_reasoning_support(),
             PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
+    }
+
+    fn proof(tree_exit: TreeExit, cleanup: Cleanup) -> ReclaimProof {
+        ReclaimProof::new(
+            Some(42),
+            ReclaimReason::Shutdown,
+            agents_hub::LeaderExit::NotObserved,
+            tree_exit,
+            AbortObservation::NotRequested,
+            cleanup,
+        )
+    }
+
+    fn done() -> Cleanup {
+        Cleanup::Done {
+            escalated_to_kill: false,
+        }
+    }
+
+    #[test]
+    fn close_accepts_gone_tree_with_done_cleanup() {
+        let proof = proof(TreeExit::Gone, done());
+        let accepted = classify_close_proof(proof.clone()).expect("gone tree is reclaimed");
+        assert_eq!(accepted, proof);
+    }
+
+    #[test]
+    fn close_accepts_zombies_only_tree_with_done_cleanup() {
+        let proof = proof(TreeExit::ZombiesOnly, done());
+        let accepted = classify_close_proof(proof.clone()).expect("zombies-only tree is reclaimed");
+        assert_eq!(accepted, proof);
+    }
+
+    #[test]
+    fn close_rejects_failed_cleanup_as_reclaim_unverified() {
+        let proof = proof(
+            TreeExit::Gone,
+            Cleanup::Failed {
+                detail: "cleanup failed".to_owned(),
+            },
+        );
+        let error = classify_close_proof(proof).expect_err("failed cleanup must refuse");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+    }
+
+    #[test]
+    fn close_rejects_alive_tree_as_descendants_alive() {
+        let proof = proof(
+            TreeExit::Alive {
+                survivors: Vec::new(),
+            },
+            done(),
+        );
+        let error = classify_close_proof(proof).expect_err("alive tree must refuse");
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+    }
+
+    #[tokio::test]
+    async fn close_without_turns_returns_never_spawned_not_needed_proof() {
+        let session = LatencySession {
+            id: SessionHandle::mint(),
+            process: Arc::new(Mutex::new(None)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Arc::new(Mutex::new(None)),
+            cancel_done_notify: Arc::new(Notify::new()),
+            last_proof: Mutex::new(None),
+            turning: Mutex::new(()),
+            fixture: None,
+            cwd: std::env::temp_dir(),
+        };
+        let proof = session
+            .close()
+            .await
+            .expect("never-spawned session closes honestly");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
     }
 }
