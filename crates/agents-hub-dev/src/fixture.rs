@@ -769,12 +769,6 @@ mod tests {
     async fn catalog_plans_remain_available_to_development_tests() {
         let _guard = TEST_LOCK.lock().await;
         HubFake.install();
-        let hub = agents_hub::AgentsHub::with_drivers(
-            vec![Arc::new(ScriptedDriver)],
-            std::env::temp_dir(),
-        );
-        let (_runtime, _directory) = verified_runtime(&hub);
-
         let catalog = ScriptedDriver::catalog_view().expect("default catalog");
         assert_eq!(
             catalog.source,
