@@ -8,7 +8,6 @@ const OFFICIAL_COUNT: usize = 25;
 const ASSET_BUDGET_BYTES: usize = 50 * 1024;
 const LOBE_ICONS_COMMIT: &str = "c71762f85b4eb965f369de91a1063cd5cebbd623";
 const OH_MY_PI_COMMIT: &str = "cc0344ea0a28";
-// Upstream paths for these two entries use a non-zero fill rule.
 const NON_EVENODD: &[&str] = &["muse", "omp"];
 
 fn crate_root() -> PathBuf {

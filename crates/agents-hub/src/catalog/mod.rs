@@ -1186,9 +1186,6 @@ mod tests {
         assert_eq!(sanitized.providers[0].id, "gateway");
         assert_eq!(sanitized.providers[0].models.len(), 1);
         assert_eq!(sanitized.providers[0].models[0].model_id, "good");
-        // Removed: invalid provider (1 + 2 models), bad model (1),
-        // reserved id on Real provider (1 + 1), HostManaged mismatch (1 + 1),
-        // empty provider (1) = 9.
         assert_eq!(sanitized.dropped_count, 9);
         let encoded = serde_json::to_string(&sanitized).expect("encode sanitized catalog");
         assert!(!encoded.contains("sk-proj-abcdef"));
