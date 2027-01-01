@@ -8,10 +8,11 @@ use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
     CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, ContentBlock, Driver, DriverId,
     FailureStage, FrameSink, HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog,
-    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport,
-    ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy,
-    Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    Transport, TreeExit, TurnOutcome, TurnRequest, VerifiedRuntime, same_transport,
+    ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProfileBinding, ProviderInfo,
+    PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
+    VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -2804,6 +2805,110 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     );
     assert_eq!(rpc_counters.catalog_calls.load(Ordering::SeqCst), 1);
     assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
+}
+
+struct UnsanitizedCatalogDriver;
+
+#[async_trait::async_trait]
+impl Driver for UnsanitizedCatalogDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        acp_transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        source == CatalogSource::CodexModelList
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn list_models(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        Ok(ModelCatalog::readonly(
+            CatalogSource::CodexModelList,
+            vec![ProviderInfo::new(
+                "gateway".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "safe-model".to_owned(),
+                        Some("bad api value".to_owned()),
+                        Some("https://user:pass@gateway.example/v1".to_owned()),
+                    )
+                    .with_display_name(Some("/Users/alice/.config/app".to_owned()))
+                    .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()]),
+                ],
+            )],
+            "fixture",
+        ))
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn hub_list_models_sanitizes_custom_driver_catalog_at_boundary() {
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(UnsanitizedCatalogDriver)],
+        std::env::temp_dir(),
+    );
+    let runtime = issued_runtime(
+        &hub,
+        vec![binding(
+            "agentic",
+            &[SessionProfile::Agentic],
+            acp_transport(),
+        )],
+        Some(CatalogBinding::new(
+            "agentic".to_owned(),
+            CatalogSource::CodexModelList,
+        )),
+    );
+    let models = hub.list_models(&runtime).await.expect("sanitized catalog");
+    assert_eq!(models.harness_id, "fixture");
+    assert_eq!(models.providers.len(), 1);
+    let model = &models.providers[0].models[0];
+    assert_eq!(model.model_id, "safe-model");
+    assert!(model.api.is_none());
+    assert!(model.base_url.is_none());
+    assert!(model.display_name.is_none());
+    assert_eq!(model.capabilities, vec!["chat"]);
+    let encoded = serde_json::to_string(&models).expect("serialize sanitized catalog");
+    assert!(!encoded.contains("bad api value"));
+    assert!(!encoded.contains("user:pass"));
+    assert!(!encoded.contains("/Users/alice"));
+    assert!(!encoded.contains("api_key"));
 }
 
 #[tokio::test]

@@ -787,7 +787,7 @@ impl AgentsHub {
         .await
         .map_err(|error: Refused| error.with_default_stage(FailureStage::Catalog))?;
         models.harness_id = verified.entry_id.clone();
-        Ok(models)
+        Ok(models.sanitized())
     }
 
     fn unbound_catalog_tier(&self, verified: &VerifiedRuntime) -> (CatalogTier, CatalogReason) {

@@ -3338,8 +3338,9 @@ pub trait Driver: Send + Sync {
     }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
-    /// Implementations must sanitize any external harness data in the returned
-    /// catalog, for example by calling [`ModelCatalog::sanitized`].
+    /// Implementations should sanitize any external harness data in the returned
+    /// catalog, for example by calling [`ModelCatalog::sanitized`]. The hub
+    /// sanitizes the final catalog at its boundary as defense in depth.
     ///
     /// # Errors
     ///
