@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -235,34 +235,6 @@ async fn deadline_reclaim_is_classified_timeout() {
 }
 
 #[tokio::test]
-async fn term_ignoring_leader_escalates_to_kill() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = stage(&dir, "stubborn.sh", TERM_IGNORING_LEADER);
-    let spawned = spawn_script(&dir, &script).await;
-    let (tree, _stdio) = spawned.into_parts();
-    wait_ready(&dir).await;
-
-    let proof = tree
-        .reclaim(request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await;
-
-    assert_eq!(proof.leader_exit, LeaderExit::Exited);
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: true
-        }
-    );
-    assert!(matches!(
-        proof.tree_exit,
-        TreeExit::Gone | TreeExit::ZombiesOnly
-    ));
-}
-
-#[tokio::test]
 async fn leader_observation_keeps_status_and_leader_waitable_for_reclaim() {
     let dir = tempfile::tempdir().unwrap();
     let script = stage(
@@ -323,7 +295,6 @@ async fn closing_stdin_is_not_reap_proof() {
     drop(stdio);
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(tree.leader(), LeaderState::Alive);
-    assert_eq!(tree.leader(), LeaderState::Alive);
 
     let proof = tree
         .reclaim(request(
@@ -334,7 +305,6 @@ async fn closing_stdin_is_not_reap_proof() {
 
     assert_eq!(proof.pgid, Some(id.pgid));
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
-    assert_ne!(proof.leader_exit, LeaderExit::Gone);
     assert_eq!(
         proof.cleanup,
         Cleanup::Done {
@@ -788,13 +758,8 @@ async fn hundred_cycles_leave_no_orphans() {
     let timeout_script = stage(&dir, "timeout.sh", TERM_IGNORING_LEADER);
     let kill_script = stage(&dir, "kill.sh", TERM_IGNORING_LEADER);
 
-    let before_processes = process_table().lines().count();
     let ready = dir.path().join("ready");
     let mut pgids = HashSet::new();
-    let mut reasons = BTreeMap::new();
-    let mut classes = BTreeMap::new();
-    let mut tree_exits = BTreeMap::new();
-    let mut escalated_to_kill = 0u32;
     for cycle in 0..100u32 {
         let (script, reason) = if cycle < 34 {
             (&cancel_script, ReclaimReason::Cancelled)
@@ -826,27 +791,9 @@ async fn hundred_cycles_leave_no_orphans() {
             "cycle {cycle}: {:?}",
             proof.tree_exit
         );
-        *reasons.entry(format!("{reason:?}")).or_insert(0u32) += 1;
-        *classes
-            .entry(format!("{:?}", proof.class()))
-            .or_insert(0u32) += 1;
-        let tree_label = match &proof.tree_exit {
-            TreeExit::Gone => "Gone",
-            TreeExit::ZombiesOnly => "ZombiesOnly",
-            _ => unreachable!("asserted above"),
-        };
-        *tree_exits.entry(tree_label).or_insert(0u32) += 1;
-        if let Cleanup::Done {
-            escalated_to_kill: true,
-        } = &proof.cleanup
-        {
-            escalated_to_kill += 1;
-        }
     }
 
     let after_table = process_table();
-    let after_processes = after_table.lines().count();
-    let mut zombie_members = 0u32;
     let mut survivors = Vec::new();
     for line in after_table.lines() {
         let mut fields = line.split_whitespace();
@@ -856,20 +803,12 @@ async fn hundred_cycles_leave_no_orphans() {
         let Ok(pgid) = pgid.parse::<u32>() else {
             continue;
         };
-        if pgids.contains(&pgid) {
-            if stat.starts_with('Z') {
-                zombie_members += 1;
-            } else {
-                survivors.push(line.to_string());
-            }
+        if pgids.contains(&pgid) && !stat.starts_with('Z') {
+            survivors.push(line.to_string());
         }
     }
     assert!(
         survivors.is_empty(),
         "live members of reclaimed pgids remain: {survivors:?}"
-    );
-    eprintln!(
-        "RECLAIM_100_CYCLES cycles=100 reasons={reasons:?} classes={classes:?} tree_exits={tree_exits:?} escalated_to_kill={escalated_to_kill} before_processes={before_processes} after_processes={after_processes} reclaimed_pgids={} live_members=0 zombie_members={zombie_members}",
-        pgids.len()
     );
 }

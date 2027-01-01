@@ -606,27 +606,24 @@ mod drop_tests {
     use super::drop_should_kill;
 
     #[test]
-    fn drop_cleanup_decision_preserves_unix_pgid_reuse_guard() {
-        assert!(drop_should_kill(false, false, true));
-        assert!(!drop_should_kill(false, true, true));
-        assert!(drop_should_kill(false, false, false));
-        assert!(drop_should_kill(false, true, false));
-    }
-
-    #[test]
-    fn explicit_reclaim_always_suppresses_drop_cleanup() {
-        assert!(!drop_should_kill(true, false, true));
-        assert!(!drop_should_kill(true, true, true));
-        assert!(!drop_should_kill(true, false, false));
-        assert!(!drop_should_kill(true, true, false));
-    }
-
-    #[test]
-    fn tree_guard_drop_cleanup_uses_leader_reap_guard() {
-        assert!(!drop_should_kill(false, true, true));
-        assert!(drop_should_kill(false, true, false));
-        assert!(!drop_should_kill(true, false, true));
-        assert!(!drop_should_kill(true, true, false));
+    fn drop_should_kill_covers_reclaim_and_unix_reap_guard() {
+        let cases = [
+            (false, false, true, true),
+            (false, true, true, false),
+            (false, false, false, true),
+            (false, true, false, true),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, false, false, false),
+            (true, true, false, false),
+        ];
+        for (reclaimed, leader_reaped, unix, expected) in cases {
+            assert_eq!(
+                drop_should_kill(reclaimed, leader_reaped, unix),
+                expected,
+                "reclaimed={reclaimed} leader_reaped={leader_reaped} unix={unix}"
+            );
+        }
     }
 
     #[cfg(windows)]

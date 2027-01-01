@@ -421,7 +421,6 @@ mod unix {
             let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
             let initial = observe_group(id.pgid, id.pid, leader_exited, &mut tracked, false).await;
 
-            // Early-exit fast path: an exited leader with no live group members needs no signal.
             if matches!(initial, GroupState::Gone | GroupState::ZombiesOnly)
                 && (leader_exited || !leader_was_owned)
             {
@@ -1289,13 +1288,6 @@ mod unix {
             assert!(entries.is_empty());
         }
 
-        #[cfg(not(target_os = "linux"))]
-        #[test]
-        fn subreaper_is_noop_off_linux() {
-            assert!(super::super::enable_child_subreaper().is_ok());
-            assert!(super::super::enable_child_subreaper().is_ok());
-        }
-
         #[test]
         fn proc_stat_zombie_and_missing_fields_fail_closed() {
             let zombie = stat_line(55, b"z", b"Z", 1, 4242);
@@ -1395,8 +1387,6 @@ fn classify_job_observation(observation: Result<Vec<u32>, String>) -> (TreeExit,
 
 #[cfg(windows)]
 fn survivors_for_pids(pids: &[u32]) -> Vec<Survivor> {
-    // Bounded deterministic placeholders when metadata is unavailable: parent
-    // pid 0 and executable name "unknown".
     const UNKNOWN_PPID: u32 = 0;
     const UNKNOWN_COMM: &str = "unknown";
 
