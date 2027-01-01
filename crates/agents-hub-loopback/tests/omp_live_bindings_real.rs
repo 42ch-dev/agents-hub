@@ -716,7 +716,6 @@ async fn run_structured_child() {
     let runtime = registry.issue(verified_omp(&omp, vec![structured_binding()], None));
     let driver = OmpStructuredShotDriver::new();
 
-    // Multi-turn on one live session: each turn spawns one isolated process.
     server.set_script(vec![
         Reply::Yield(json!({"answer": "turn-1"})),
         Reply::Yield(json!({"answer": "turn-2"})),
@@ -750,7 +749,6 @@ async fn run_structured_child() {
     );
     println!("OMP_STRUCTURED_MULTITURN turns=2 frames=2 clean=1");
 
-    // Retry recovery: a text-only agent_end reminder is followed by a valid yield.
     server.set_script(vec![
         Reply::Text,
         Reply::Yield(json!({"answer": "retry-ok"})),
@@ -775,7 +773,6 @@ async fn run_structured_child() {
     assert_eq!(server.chat_requests() - before, 2, "retry model requests");
     println!("OMP_STRUCTURED_RETRY requests=2 outcome=end_turn");
 
-    // Malformed yield arguments are refused without emitting a frame.
     server.set_script(vec![Reply::MalformedYield]);
     let before = server.chat_requests();
     let session = driver
@@ -804,7 +801,6 @@ async fn run_structured_child() {
         server.chat_requests() - before
     );
 
-    // Exception yield (`error` envelope) is refused without emitting a frame.
     server.set_script(vec![Reply::YieldError]);
     let before = server.chat_requests();
     let session = driver
@@ -833,7 +829,6 @@ async fn run_structured_child() {
         server.chat_requests() - before
     );
 
-    // Cancel an in-flight turn while omp waits on the loopback model.
     server.set_script(vec![Reply::Hang]);
     let before = server.chat_requests();
     let session: Arc<dyn Session> = Arc::from(
@@ -884,7 +879,6 @@ async fn run_structured_child() {
         server.chat_requests() - before
     );
 
-    // Bounded turn timeout cancels and reclaims the hung process.
     server.set_script(vec![Reply::Hang]);
     let before = server.chat_requests();
     let session = driver
@@ -915,8 +909,6 @@ async fn run_structured_child() {
         server.chat_requests() - before
     );
 
-    // Reclaim soak: bounded open/turn/close cycles across success, retry, and
-    // exception paths with a clean reclaim proof on every cycle.
     const SOAK_CYCLES: usize = 10;
     let mut clean = 0_usize;
     let before = server.chat_requests();

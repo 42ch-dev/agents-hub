@@ -47,7 +47,6 @@ pub(super) async fn run(request: RealConformanceRequest) -> RealConformanceRepor
     run_inner(request, None).await
 }
 
-// Only in-crate tests inject a discovery environment; production runs use `run`.
 #[cfg(test)]
 async fn run_with_env(
     request: RealConformanceRequest,
@@ -2721,8 +2720,6 @@ mod tests {
     fn nested_probe_budget_tracks_remaining_outer_deadline_after_pre_probe_work() {
         let base = Instant::now();
         let outer_deadline = base + Duration::from_secs(5);
-        // Pre-probe work consumes part of the outer deadline; the inner timeout
-        // must still finish strictly before the absolute outer deadline.
         let probe_start = base + Duration::from_millis(1500);
         let remaining = outer_deadline.saturating_duration_since(probe_start);
         let inner = inner_probe_budget(outer_deadline, probe_start);
