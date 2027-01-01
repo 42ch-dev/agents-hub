@@ -1845,10 +1845,10 @@ mod tests {
 
     #[test]
     fn filters_short_non_credential_env_values() {
-        for value in ["", "0", "1", "us", "true", "FALSE", "yes", "No"] {
+        for value in ["", "0", "1", "us", "abc", "true", "FALSE", "yes", "No"] {
             assert!(!is_redactable_env_value(value), "{value}");
         }
-        for value in ["abc123", "hunter2", "73910482", "deny-all"] {
+        for value in ["abcd", "abc123", "hunter2", "73910482", "deny-all"] {
             assert!(is_redactable_env_value(value), "{value}");
         }
     }
@@ -1860,6 +1860,7 @@ mod tests {
             vec![
                 "1".to_owned(),
                 "2.0".to_owned(),
+                "rt-1".to_owned(),
                 "sess-1".to_owned(),
                 "-32000".to_owned(),
                 "locked-secret".to_owned(),
@@ -1941,6 +1942,16 @@ mod tests {
             request["params"]["request"]["options"][0]["decision"],
             "allow_once"
         );
+
+        let mut error = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": -32000, "message": "runtime id is not registered"},
+        });
+        redactor.rpc_message(&mut error);
+        assert_eq!(error["jsonrpc"], "2.0");
+        assert_eq!(error["id"], 2);
+        assert_eq!(error["error"]["code"], -32000);
     }
 
     #[test]
@@ -1974,5 +1985,49 @@ mod tests {
         assert_eq!(flushed[0].id, "call-3");
         assert_eq!(flushed[0].output, "<redacted>");
         assert_eq!(flushed[0].diff.as_deref(), Some("<redacted>"));
+    }
+
+    #[test]
+    fn tool_stream_map_bounds_entries_and_flushes_trailing_carry() {
+        let mut tools = ToolStreamMap::new(redactor());
+        for index in 0..MAX_TOOL_STREAMS {
+            let id = format!("call-{index}");
+            let (evicted, output, diff) = tools.push(&id, "sk-", None, false);
+            assert!(evicted.is_empty(), "{id}");
+            assert!(output.is_empty(), "{id}");
+            assert!(diff.is_none(), "{id}");
+            let (evicted, output, diff) = tools.push(&id, "live1234567890", None, false);
+            assert!(evicted.is_empty(), "{id}");
+            assert!(output.is_empty(), "{id}");
+            assert!(diff.is_none(), "{id}");
+        }
+
+        let (evicted, output, diff) = tools.push("overflow-call", "sk-", None, false);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].id, "call-0");
+        assert_eq!(evicted[0].output, "<redacted>");
+        assert!(evicted[0].diff.is_none());
+        assert!(output.is_empty());
+        assert!(diff.is_none());
+        let (evicted, output, diff) =
+            tools.push("overflow-call", "live1234567890", None, false);
+        assert!(evicted.is_empty());
+        assert!(output.is_empty());
+        assert!(diff.is_none());
+
+        let flushed = tools.flush_all();
+        assert_eq!(flushed.len(), MAX_TOOL_STREAMS);
+        assert_eq!(flushed[0].id, "call-1");
+        assert_eq!(
+            flushed.last().expect("last flushed tool").id,
+            "overflow-call"
+        );
+        assert!(
+            flushed
+                .iter()
+                .all(|tool| tool.output == "<redacted>" && tool.diff.is_none()),
+            "{flushed:?}"
+        );
+        assert!(tools.flush_all().is_empty());
     }
 }

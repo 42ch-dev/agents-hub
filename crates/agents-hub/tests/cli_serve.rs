@@ -1543,6 +1543,8 @@ fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
         ("SKIP_AUTH", "1"),
         ("AUTH_DEBUG", "0"),
         ("KEYMAP", "us"),
+        ("AUTH_SESSION_ID", "sess-1"),
+        ("API_KEY", "rt-1"),
     ]);
     serve.send(&json!({
         "jsonrpc": "2.0",
@@ -1574,6 +1576,7 @@ fn serve_preserves_jsonrpc_envelope_with_short_env_values() {
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
     let raw = serve.raw_stdout();
     assert!(raw.contains("\"jsonrpc\":\"2.0\""), "raw stdout: {raw}");
+    assert!(raw.contains("\"handle\":\"rt-1\""), "raw stdout: {raw}");
     assert!(raw.contains("\"sessionId\":\"sess-1\""), "raw stdout: {raw}");
     assert!(raw.contains("\"code\":-32000"), "raw stdout: {raw}");
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
@@ -1795,6 +1798,56 @@ fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
         "approval turn: {finished}"
     );
     assert!(reopened.get("result").is_some(), "reopened: {reopened}");
+}
+
+#[test]
+fn serve_bounds_interned_runtimes_and_keeps_open_session_usable() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-runtime-bound", Some("ok"));
+    assert_eq!(runtime, "rt-1");
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+
+    for index in 2..=257 {
+        let registered = serve.call(
+            "hub/registerAcpAgent",
+            json!({"id": format!("mock-runtime-{index}"), "program": fixture}),
+        );
+        assert_eq!(
+            registered["result"]["handle"],
+            format!("rt-{index}"),
+            "{registered}"
+        );
+    }
+
+    let evicted = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-1", "profile": "agentic"}),
+    );
+    assert_eq!(error_code(&evicted), -32000, "{evicted}");
+    assert_eq!(
+        evicted["error"]["data"]["refusal"], "UNKNOWN_RUNTIME",
+        "{evicted}"
+    );
+
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(
+        current["result"]["modelId"], "mock-model",
+        "open session unusable after runtime eviction: {current}"
+    );
+    let newest = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-257", "profile": "agentic"}),
+    );
+    assert!(newest.get("result").is_some(), "{newest}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(
+        close["result"]["reclaim"]["class"], "reclaimed",
+        "{close}"
+    );
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(30));
+    assert!(status.success(), "stderr: {stderr}");
 }
 
 #[test]
