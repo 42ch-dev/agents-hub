@@ -1,8 +1,3 @@
-// Zero-cost local loopback SSE helper for the agents-hub workbench.
-// Binds 127.0.0.1 only and speaks the same deterministic OpenAI/Anthropic
-// frames as crates/agents-hub-loopback, so real omp can run PureReasoning
-// turns without credentials or external network calls.
-
 import { createServer } from "node:http";
 import type { IncomingMessage } from "node:http";
 

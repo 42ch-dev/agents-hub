@@ -1,6 +1,5 @@
 import { token } from "nsh";
 
-// Token names mirror DESIGN.md and DESIGN.dark.md; nsh.json supplies both palettes.
 export type ThemeColor =
   | "background-100"
   | "background-200"

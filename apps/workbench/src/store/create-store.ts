@@ -171,9 +171,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     try {
       const token = activeSession.resumeToken?.() ?? null;
       resumeToken.set(token && token.trim() !== "" ? token : null);
-    } catch {
-      // Resume tokens are optional per driver.
-    }
+    } catch {}
   }
 
   const effectiveConsent = (): DestinationView => override() ?? consent();
@@ -413,8 +411,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     } catch (error) {
       if (disposed || session !== activeSession) return;
       const next = toRefusal(error);
-      // Drivers that require an explicit provider refuse a provider-less setModel about
-      // the provider; keep the override only instead of showing an error card.
       if (providerAware && !namedProvider && next.code === "INVALID_INPUT"
         && /require/i.test(next.message) && /provider/i.test(next.message)) return;
       turnRefusal.set(next);
