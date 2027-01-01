@@ -215,7 +215,6 @@ impl LoopbackServer {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
-            // The accept task owns the handler registry and joins it on shutdown.
             let mut handlers = JoinSet::new();
             let mut shutdown_rx = shutdown_rx;
             loop {
