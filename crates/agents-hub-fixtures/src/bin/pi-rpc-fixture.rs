@@ -78,6 +78,7 @@ fn main() {
     let mut duplicate_abort_mode = false;
     let mut late_prompt_count = 0u8;
     let mut late_abort_a: Option<Value> = None;
+    let mut late_scenario_prompt_count = 0u8;
     let mut late_steer_a: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -502,7 +503,9 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
-                    "stale-abort-after-turn" => {
+                    "stale-abort-after-turn" | "late-steer-reply" => {
+                        let first = late_scenario_prompt_count == 0;
+                        late_scenario_prompt_count += 1;
                         send_line(
                             &mut out,
                             &json!({
@@ -513,41 +516,46 @@ fn main() {
                                 "data": {"disposition": "started"}
                             }),
                         );
-                        send_line(
-                            &mut out,
-                            &json!({
-                                "type": "message_update",
-                                "assistantMessageEvent": {
-                                    "type": "text_delta",
-                                    "contentIndex": 0,
-                                    "delta": "cancel-ready"
-                                }
-                            }),
-                        );
-                    }
-                    "late-steer-reply" => {
-                        send_line(
-                            &mut out,
-                            &json!({
-                                "type": "response",
-                                "id": id,
-                                "command": "prompt",
-                                "success": true,
-                                "data": {"disposition": "started"}
-                            }),
-                        );
-                        send_line(
-                            &mut out,
-                            &json!({
-                                "type": "message_update",
-                                "assistantMessageEvent": {
-                                    "type": "text_delta",
-                                    "contentIndex": 0,
-                                    "delta": "ready"
-                                }
-                            }),
-                        );
-                        cancel_mode = true;
+                        if first {
+                            let delta = if scenario == "stale-abort-after-turn" {
+                                "cancel-ready"
+                            } else {
+                                cancel_mode = true;
+                                "ready"
+                            };
+                            send_line(
+                                &mut out,
+                                &json!({
+                                    "type": "message_update",
+                                    "assistantMessageEvent": {
+                                        "type": "text_delta",
+                                        "contentIndex": 0,
+                                        "delta": delta
+                                    }
+                                }),
+                            );
+                        } else {
+                            send_line(&mut out, &json!({"type": "agent_start"}));
+                            send_line(
+                                &mut out,
+                                &json!({
+                                    "type": "message_update",
+                                    "assistantMessageEvent": {
+                                        "type": "text_delta",
+                                        "contentIndex": 0,
+                                        "delta": "second-turn"
+                                    }
+                                }),
+                            );
+                            send_line(
+                                &mut out,
+                                &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                            );
+                            send_line(
+                                &mut out,
+                                &json!({"type": "agent_settled", "aborted": false}),
+                            );
+                        }
                     }
                     "cancel" => {
                         send_line(

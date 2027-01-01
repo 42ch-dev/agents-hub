@@ -239,6 +239,20 @@ fn main() {
                             "total_cost_usd": 0.0
                         }),
                     ),
+                    "structured-shot-max-turns-with-output" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "result",
+                            "subtype": "error_max_turns",
+                            "is_error": true,
+                            "duration_ms": 1,
+                            "duration_api_ms": 1,
+                            "num_turns": 2,
+                            "session_id": SESSION_ID,
+                            "total_cost_usd": 0.0,
+                            "structured_output": {"answer": 42}
+                        }),
+                    ),
                     "structured-shot-max-turns" => send_line(
                         &mut out,
                         &json!({

@@ -2627,6 +2627,48 @@ done
     }
 
     #[tokio::test]
+    async fn close_returns_cached_proof_completed_before_wait() {
+        let session = test_session();
+        let expected = ReclaimProof::new(
+            Some(5150),
+            ReclaimReason::Shutdown,
+            LeaderExit::Exited,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        );
+        let expected_for_reclaim = expected.clone();
+        assert!(
+            session
+                .close_shared
+                .claim(async move { expected_for_reclaim })
+        );
+        while session.close_shared.proof().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let proof = tokio::time::timeout(Duration::from_secs(1), session.close())
+            .await
+            .expect("cached close must not hang")
+            .expect("cached close proof");
+        assert_eq!(proof, expected);
+
+        let session = test_session();
+        let error = tokio::time::timeout(Duration::from_secs(1), session.close())
+            .await
+            .expect("fast-completion close must not hang")
+            .expect_err("missing process proof is not reclaimable");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(session.reclaim_proof().await.is_some());
+        let retry = session
+            .close()
+            .await
+            .expect_err("cached failed proof stays failed");
+        assert_eq!(retry.code, Refusal::ReclaimUnverified);
+    }
+
+    #[tokio::test]
     async fn cancel_write_failure_resets_cancel_flag() {
         let session = test_session();
         session.active.store(true, Ordering::Release);

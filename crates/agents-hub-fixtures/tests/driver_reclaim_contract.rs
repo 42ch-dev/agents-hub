@@ -21,9 +21,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpDriver, AgentsHub, ApprovalDecision, ApprovalHandler, ClaudeDriver, CodexDriver,
-    ContentBlock, Driver, ModelSelection, PermissionMode, PiRpcDriver, PiRpcSession, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
-    StructuredShotTask, TurnRequest, VerifiedRuntime,
+    ContentBlock, Destination, Driver, DshDriver, ModelSelection, OmpRpcDriver, PermissionMode,
+    PiRpcDriver, PiRpcSession, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StopReason, StructuredShotTask, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{AbortObservation, Cleanup, ReclaimReason, TreeExit};
 use serde_json::json;
@@ -192,8 +193,29 @@ async fn pi_rpc_late_abort_response_does_not_poison_next_rpc() {
     let model = pi
         .set_model(&ModelSelection::new("next-model").with_provider(Some("other".to_owned())))
         .await;
-    let _ = session_arc.close().await;
     model.expect("late abort response must not poison the next RPC");
+    let current = session_arc
+        .current_model()
+        .await
+        .expect("current_model after late abort response");
+    let current = current.expect("current model after set_model");
+    assert_eq!(current.model_id, "next-model");
+    assert_eq!(current.provider.as_deref(), Some("other"));
+    let mut second_recorder = Recorder::default();
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        session_arc.turn(
+            TurnRequest::Agentic {
+                prompt: "second turn".to_owned(),
+            },
+            &mut second_recorder,
+        ),
+    )
+    .await
+    .expect("turn two joins")
+    .expect("turn two succeeds after late abort response");
+    assert_eq!(second.stop, StopReason::EndTurn);
+    let _ = session_arc.close().await;
 }
 
 #[tokio::test]
@@ -239,8 +261,29 @@ async fn pi_rpc_late_steer_response_does_not_poison_next_rpc() {
     let model = pi
         .set_model(&ModelSelection::new("next-model").with_provider(Some("other".to_owned())))
         .await;
-    let _ = session_arc.close().await;
     model.expect("late steer response must not poison the next RPC");
+    let current = session_arc
+        .current_model()
+        .await
+        .expect("current_model after late steer response");
+    let current = current.expect("current model after set_model");
+    assert_eq!(current.model_id, "next-model");
+    assert_eq!(current.provider.as_deref(), Some("other"));
+    let mut second_recorder = Recorder::default();
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        session_arc.turn(
+            TurnRequest::Agentic {
+                prompt: "second turn".to_owned(),
+            },
+            &mut second_recorder,
+        ),
+    )
+    .await
+    .expect("turn two joins")
+    .expect("turn two succeeds after late steer response");
+    assert_eq!(second.stop, StopReason::EndTurn);
+    let _ = session_arc.close().await;
 }
 
 #[tokio::test]
@@ -310,6 +353,54 @@ async fn pi_rpc_rpc_frame_auth_vocabulary_maps_to_host_auth_unavailable() {
         ("auth-frame-missing-api-key", "missing api key"),
         ("auth-frame-authentication-failed", "authentication failed"),
         ("auth-frame-login", "/login"),
+    ] {
+        let dir = fixture.run_dir(scenario);
+        let error = fixture
+            .open_in(PiRpcDriver::new(), &registry, &runtime, dir)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("RPC marker `{label}` must refuse open"));
+        assert_eq!(
+            error.code,
+            Refusal::HostAuthUnavailable,
+            "RPC frame `{label}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pi_rpc_auth_vocabulary_covers_invalid_missing_and_failed_phrases() {
+    let _lock = lock_env();
+    let stderr_markers = [
+        ("invalid api key", "provider returned invalid api key"),
+        ("missing api key", "missing api key for model"),
+        ("authentication failed", "authentication failed"),
+    ];
+    let fixture = PiFixture::new();
+    for (label, text) in stderr_markers {
+        install_pi_script(
+            &fixture,
+            &format!("#!/bin/sh\nprintf '{text}\\n' >&2\nexit 1\n"),
+        );
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("positive");
+        let error = fixture
+            .open_in(PiRpcDriver::new(), &registry, &runtime, dir)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("stderr marker `{label}` must refuse open"));
+        assert_eq!(error.code, Refusal::HostAuthUnavailable, "stderr `{label}`");
+    }
+    drop(fixture);
+
+    let fixture = PiFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for (scenario, label) in [
+        ("auth-frame-invalid-api-key", "invalid api key"),
+        ("auth-frame-missing-api-key", "missing api key"),
+        ("auth-frame-authentication-failed", "authentication failed"),
     ] {
         let dir = fixture.run_dir(scenario);
         let error = fixture
@@ -496,6 +587,58 @@ async fn claude_structured_shot_max_turns_without_output_is_protocol_error() {
     assert_eq!(error.code, Refusal::ProtocolError);
 }
 
+#[tokio::test]
+async fn claude_structured_shot_max_turns_with_output_returns_output() {
+    let _lock = lock_env();
+    let fixture = ClaudeFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("structured-shot-max-turns-with-output");
+    let session = fixture.open_structured_shot(&registry, &runtime, dir).await;
+    let mut recorder = Recorder::default();
+    let result = session.turn(structured_task(), &mut recorder).await;
+    let proof = session.close().await.expect("close max turns session");
+    assert_clean_proof(&proof);
+    let outcome = result.expect("max turns with structured_output must not be a ProtocolError");
+    assert_eq!(outcome.stop, StopReason::MaxTurns);
+}
+
+#[tokio::test]
+async fn claude_prompt_dispatched_stays_false_when_input_fails() {
+    let _lock = lock_env();
+    let fixture = ClaudeFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open claude agentic session");
+    let missing = dir.join("missing-image.png");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::image_path(
+                missing.to_string_lossy().into_owned(),
+            )]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("missing image path must refuse");
+    let dispatched = session.prompt_dispatched();
+    let proof = session.close().await.expect("close claude session");
+    assert_clean_proof(&proof);
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(
+        !dispatched,
+        "prompt_dispatched must stay false when input fails before dispatch"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // OMP StructuredShot
 // ---------------------------------------------------------------------------
@@ -517,6 +660,38 @@ impl OmpShotFixture {
             env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
             &executable,
         );
+        let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "omp")
+            .expect("omp manifest entry")
+            .clone();
+        let verified = VerifiedRuntime::verify(
+            entry.id.clone(),
+            entry.bindings.clone(),
+            entry.catalog.clone(),
+            &executable,
+        )
+        .expect("verify fixture runtime");
+        let hub = AgentsHub::new().with_cwd(root.path());
+        let runtime = hub.registry().issue(verified);
+        Self {
+            _root: root,
+            hub,
+            runtime,
+            run_counter: Mutex::new(0),
+        }
+    }
+
+    fn with_script(script: &str) -> Self {
+        let root = tempfile::tempdir().expect("fixture root");
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let executable = bin.join("omp");
+        fs::write(&executable, script).expect("write fixture script");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture script mode");
         let manifest = Discovery::builtin_manifest().expect("built-in manifest");
         let entry = manifest
             .entries
@@ -984,6 +1159,40 @@ async fn acp_file_ref_uri_is_rfc8089_percent_encoded() {
 }
 
 #[tokio::test]
+async fn acp_file_ref_uri_encodes_reserved_characters() {
+    let harness = AcpHarness::new("echo 1 1").await;
+    let session = harness.open(PermissionMode::DenyAll, None).await;
+    let reserved = harness.cwd.join("a#b?c%d.txt");
+    fs::write(&reserved, "reserved").expect("write reserved path");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref(
+                reserved.to_string_lossy().into_owned(),
+                Some("text/plain".to_owned()),
+            )]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal reserved file ref turn");
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let prompts = harness.read_prompts();
+    let block = &prompts[0]["params"]["prompt"]
+        .as_array()
+        .expect("reserved prompt blocks")[0];
+    let uri = block["uri"].as_str().expect("reserved uri");
+    assert!(uri.contains("%23"), "uri must encode #: {uri}");
+    assert!(uri.contains("%3F"), "uri must encode ?: {uri}");
+    assert!(uri.contains("%25"), "uri must encode %: {uri}");
+    assert_eq!(
+        uri,
+        format!("file://{}/a%23b%3Fc%25d.txt", harness.cwd.display())
+    );
+}
+
+#[tokio::test]
 async fn acp_close_proof_carries_real_reason_and_abort() {
     let harness = AcpHarness::new("ignore-term").await;
     let session = harness.open(PermissionMode::DenyAll, None).await;
@@ -1039,4 +1248,366 @@ async fn acp_concurrent_close_calls_share_one_reclaim_proof() {
         TreeExit::Gone | TreeExit::ZombiesOnly
     ));
     assert!(matches!(first.cleanup, Cleanup::Done { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Cross-driver reclaim and auth vocabulary
+// ---------------------------------------------------------------------------
+
+struct DshFixture {
+    _root: TempDir,
+    home: PathBuf,
+    run_counter: Mutex<u32>,
+}
+
+impl DshFixture {
+    fn new() -> Self {
+        let (root, home) = setup_fixture_home("dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
+        Self {
+            _root: root,
+            home,
+            run_counter: Mutex::new(0),
+        }
+    }
+
+    fn env(&self) -> ProbeEnv {
+        probe_env_for(&self.home)
+    }
+
+    fn install_script(&self, text: &str) {
+        let program = self.home.join("bin/dsh");
+        let _ = fs::remove_file(&program);
+        fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf '%s\\n' '{text}' >&2\nexit 1\n"),
+        )
+        .expect("write dsh script");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("dsh script mode");
+    }
+
+    fn run_dir(&self, scenario: &str) -> PathBuf {
+        let index = {
+            let mut counter = self.run_counter.lock().expect("run counter");
+            *counter += 1;
+            *counter
+        };
+        let dir = self.home.join(format!("run-{index}-{scenario}"));
+        fs::create_dir_all(&dir).expect("run dir");
+        fs::write(dir.join("fixture-scenario"), scenario).expect("scenario");
+        dir
+    }
+
+    async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
+        discover_verified(
+            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh"}}}]}]}"#,
+            &self.env(),
+            registry,
+        )
+        .await
+    }
+}
+
+struct OmpRpcFixture {
+    _root: TempDir,
+    home: PathBuf,
+    run_counter: Mutex<u32>,
+}
+
+impl OmpRpcFixture {
+    fn new() -> Self {
+        let (root, home) = setup_fixture_home("omp", env!("CARGO_BIN_EXE_omp-rpc-fixture"));
+        Self {
+            _root: root,
+            home,
+            run_counter: Mutex::new(0),
+        }
+    }
+
+    fn env(&self) -> ProbeEnv {
+        probe_env_for(&self.home)
+    }
+
+    async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
+        discover_verified(
+            r#"{"version":2,"entries":[{"id":"omp","command":"omp","bindings":[{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
+            &self.env(),
+            registry,
+        )
+        .await
+    }
+
+    fn install_script(&self, text: &str) {
+        let program = self.home.join("bin/omp");
+        let _ = fs::remove_file(&program);
+        fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf '%s\\n' '{text}' >&2\nexit 1\n"),
+        )
+        .expect("write omp script");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("omp script mode");
+    }
+
+    fn run_dir(&self, scenario: &str) -> PathBuf {
+        let index = {
+            let mut counter = self.run_counter.lock().expect("run counter");
+            *counter += 1;
+            *counter
+        };
+        let dir = self.home.join(format!("run-{index}-{scenario}"));
+        fs::create_dir_all(&dir).expect("run dir");
+        fs::write(dir.join("fixture-scenario"), scenario).expect("scenario");
+        fs::write(self.home.join("bin/omp.scenario"), format!("{scenario}\n"))
+            .expect("scenario pointer");
+        dir
+    }
+
+    async fn open(
+        &self,
+        registry: &RuntimeRegistry,
+        runtime: &RuntimeHandle,
+        scenario: &str,
+    ) -> (Box<dyn Session>, PathBuf) {
+        let dir = self.run_dir(scenario);
+        let session = OmpRpcDriver::new()
+            .open(
+                runtime,
+                registry,
+                SessionOptions::new(dir.clone())
+                    .with_profile(SessionProfile::PureReasoning)
+                    .with_permission_mode(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open omp rpc session");
+        (session, dir)
+    }
+}
+
+fn pure_reasoning_request() -> TurnRequest {
+    TurnRequest::PureReasoning(
+        PureReasoning::new(
+            Destination::new(
+                "loopback".to_owned(),
+                "synthetic-model".to_owned(),
+                "openai-completions".to_owned(),
+                "http://127.0.0.1:43117/v1".to_owned(),
+            ),
+            "hello".to_owned(),
+            json!({"type": "object"}),
+        )
+        .expect("pure reasoning request"),
+    )
+}
+
+#[tokio::test]
+async fn dsh_concurrent_close_calls_share_one_reclaim_proof() {
+    let _lock = lock_env();
+    let fixture = DshFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open dsh session");
+    common::wait_for_file(&dir.join("fixture-pids")).await;
+    let leader = read_pids_in(&dir.join("fixture-pids"))[0];
+    let _guard = KillGroup(leader);
+    let (first, second) = tokio::join!(session.close(), session.close());
+    let first = first.expect("first concurrent close");
+    let second = second.expect("second concurrent close");
+    assert_clean_proof(&first);
+    assert_eq!(first, second, "concurrent closes must share one proof");
+    assert_eq!(first.pgid, Some(leader));
+}
+
+#[tokio::test]
+async fn omp_rpc_concurrent_close_calls_share_one_reclaim_proof() {
+    let _lock = lock_env();
+    let fixture = OmpRpcFixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    let mut recorder = Recorder::default();
+    session
+        .turn(pure_reasoning_request(), &mut recorder)
+        .await
+        .expect("positive omp rpc turn");
+    let (first, second) = tokio::join!(session.close(), session.close());
+    let first = first.expect("first concurrent close");
+    let second = second.expect("second concurrent close");
+    assert_clean_proof(&first);
+    assert_eq!(first, second, "concurrent closes must share one proof");
+    assert!(first.pgid.is_some());
+}
+
+#[tokio::test]
+async fn omp_structured_shot_concurrent_close_calls_share_one_reclaim_proof() {
+    let fixture = OmpShotFixture::new();
+    let caller = fixture.caller("hang");
+    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller).await);
+    let turn_task = tokio::spawn({
+        let session = Arc::clone(&session);
+        let mut recorder = Recorder::default();
+        async move { session.turn(structured_task(), &mut recorder).await }
+    });
+    common::wait_for_file(&caller.join("fixture-ready")).await;
+    let leader = read_pids_in(&caller.join("fixture-pids"))[0];
+    let _guard = KillGroup(leader);
+    let (first, second) = tokio::join!(session.close(), session.close());
+    let _ = tokio::time::timeout(Duration::from_secs(5), turn_task).await;
+    let first = first.expect("first concurrent close");
+    let second = second.expect("second concurrent close");
+    assert_clean_proof(&first);
+    assert_eq!(first, second, "concurrent closes must share one proof");
+    assert_eq!(first.pgid, Some(leader));
+}
+
+#[tokio::test]
+async fn drivers_auth_vocabulary_and_login_url_negative() {
+    let _lock = lock_env();
+    let auth_cases = [
+        ("unauthorized", "401 Unauthorized"),
+        ("invalid api key", "provider returned invalid api key"),
+        ("missing api key", "missing api key for model"),
+        ("authentication failed", "authentication failed"),
+        ("/login", "run tool /login to authenticate"),
+    ];
+    let negative = "provider fetch failed: https://host/login returned 200";
+
+    let dsh = DshFixture::new();
+    for (label, text) in auth_cases {
+        dsh.install_script(text);
+        let registry = RuntimeRegistry::new();
+        let runtime = dsh.discover(&registry).await;
+        let error = DshDriver::default()
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect_err("auth stderr must refuse dsh probe");
+        assert_eq!(
+            error.code,
+            Refusal::HostAuthUnavailable,
+            "dsh stderr `{label}`"
+        );
+    }
+    dsh.install_script(negative);
+    let registry = RuntimeRegistry::new();
+    let runtime = dsh.discover(&registry).await;
+    let error = DshDriver::default()
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect_err("negative stderr must still refuse dsh probe");
+    assert_ne!(
+        error.code,
+        Refusal::HostAuthUnavailable,
+        "dsh login URL must not be classified as auth failure"
+    );
+    drop(dsh);
+
+    let pi = PiFixture::new();
+    for (label, text) in auth_cases {
+        install_pi_script(&pi, &format!("#!/bin/sh\nprintf '{text}\\n' >&2\nexit 1\n"));
+        let registry = RuntimeRegistry::new();
+        let runtime = pi.discover(&registry).await;
+        let dir = pi.run_dir("positive");
+        let error = pi
+            .open_in(PiRpcDriver::new(), &registry, &runtime, dir)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("pi stderr `{label}` must refuse open"));
+        assert_eq!(
+            error.code,
+            Refusal::HostAuthUnavailable,
+            "pi stderr `{label}`"
+        );
+    }
+    install_pi_script(
+        &pi,
+        &format!("#!/bin/sh\nprintf '{negative}\\n' >&2\nexit 1\n"),
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = pi.discover(&registry).await;
+    let dir = pi.run_dir("positive");
+    let error = pi
+        .open_in(PiRpcDriver::new(), &registry, &runtime, dir)
+        .await
+        .err()
+        .expect("negative stderr must still refuse pi open");
+    assert_ne!(
+        error.code,
+        Refusal::HostAuthUnavailable,
+        "pi login URL must not be classified as auth failure"
+    );
+    drop(pi);
+
+    let omp_rpc = OmpRpcFixture::new();
+    for (label, text) in auth_cases {
+        omp_rpc.install_script(text);
+        let registry = RuntimeRegistry::new();
+        let runtime = omp_rpc.discover(&registry).await;
+        let (session, _dir) = omp_rpc.open(&registry, &runtime, "positive").await;
+        let mut recorder = Recorder::default();
+        let error = session
+            .turn(pure_reasoning_request(), &mut recorder)
+            .await
+            .expect_err("auth stderr must refuse omp rpc turn");
+        let _ = session.close().await;
+        assert_eq!(
+            error.code,
+            Refusal::HostAuthUnavailable,
+            "omp-rpc stderr `{label}`"
+        );
+    }
+    omp_rpc.install_script(negative);
+    let registry = RuntimeRegistry::new();
+    let runtime = omp_rpc.discover(&registry).await;
+    let (session, _dir) = omp_rpc.open(&registry, &runtime, "positive").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(pure_reasoning_request(), &mut recorder)
+        .await
+        .expect_err("negative stderr must still fail omp rpc turn");
+    let _ = session.close().await;
+    assert_ne!(
+        error.code,
+        Refusal::HostAuthUnavailable,
+        "omp-rpc login URL must not be classified as auth failure"
+    );
+    drop(omp_rpc);
+
+    for (label, text) in auth_cases {
+        let script = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{text}' >&2\nexit 1\n");
+        let fixture = OmpShotFixture::with_script(&script);
+        let caller = fixture.caller("auth-script");
+        let session = fixture.open(&caller).await;
+        let mut recorder = Recorder::default();
+        let error = session
+            .turn(structured_task(), &mut recorder)
+            .await
+            .expect_err("auth stderr must refuse omp structured shot turn");
+        let _ = session.close().await;
+        assert_eq!(
+            error.code,
+            Refusal::HostAuthUnavailable,
+            "omp-structured-shot stderr `{label}`"
+        );
+    }
+    let script = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{negative}' >&2\nexit 1\n");
+    let fixture = OmpShotFixture::with_script(&script);
+    let caller = fixture.caller("auth-script-negative");
+    let session = fixture.open(&caller).await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(structured_task(), &mut recorder)
+        .await
+        .expect_err("negative stderr must still fail omp structured shot turn");
+    let _ = session.close().await;
+    assert_ne!(
+        error.code,
+        Refusal::HostAuthUnavailable,
+        "omp-structured-shot login URL must not be classified as auth failure"
+    );
 }
