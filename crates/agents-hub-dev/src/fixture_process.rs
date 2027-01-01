@@ -13,8 +13,8 @@ use crate::supervise::{
 use agents_hub::{
     Capabilities, CapabilitySupport, Cleanup, Driver, DriverId, FrameSink, HostAuthStatus,
     ProbeReport, ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::Value;

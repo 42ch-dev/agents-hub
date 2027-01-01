@@ -849,7 +849,7 @@ fn report_with(
 ) -> ConformanceReport {
     use agents_hub::{AbortObservation, LeaderExit, ReclaimReason};
     use agents_hub_conformance::{
-        CheckResult, ContractResult, CleanupReport, ReclaimProofReport, TreeExitReport,
+        CheckResult, CleanupReport, ContractResult, ReclaimProofReport, TreeExitReport,
     };
 
     ConformanceReport {

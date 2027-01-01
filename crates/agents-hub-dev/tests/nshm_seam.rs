@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use agents_hub_dev::{DevAgentsHub, DevSession, HubFake};
 use agents_hub_nshm::{
-    AdaptationReason, AdaptationStatus, CatalogSource, ContractView, DestinationView,
+    AdaptationReason, AdaptationStatus, CatalogSource, Cleanup, ContractView, DestinationView,
     DiscoveryOptionsView, DiscoveryView, DriverId, HostAuthStatus, ModelSelectionView,
-    Cleanup, ReclaimClass, RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TreeExit,
+    ReclaimClass, RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TreeExit,
     TurnRequestView,
 };
 use nsh_core::element::Instance;
