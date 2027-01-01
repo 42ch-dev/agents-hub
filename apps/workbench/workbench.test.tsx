@@ -6360,6 +6360,62 @@ test("track4 runProbe uses probeForBinding when a binding is selected", async ()
   store.dispose();
 });
 
+test("runProbe falls back to probeFor when the selected binding does not resolve", async () => {
+  const runtime: RuntimeView = { handle: "rt_00000000000000000000000000000461", entry: "dsh" };
+  const discovery = makeDiscovery({
+    runtimes: [runtime],
+    adaptations: [
+      makeAdaptation("dsh", {
+        supportedProfiles: ["agentic"],
+        profileBindings: [
+          makeBinding("dsh", "agentic", { binding: "agentic", driver: "dsh" }),
+        ],
+        catalogAvailable: false,
+        catalogSource: null,
+      }),
+    ],
+  });
+  const probeView: ProbeView = {
+    runtime,
+    driver: "acp",
+    profile: "agentic",
+    negotiated: READY_CAPABILITIES,
+    support: READY_SUPPORT,
+    supportedProfiles: ["agentic"],
+    pureReasoningSupport: UNOBSERVED_PURE_SUPPORT,
+    structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+    hostAuth: "unobserved",
+    handshakeMs: 1,
+  };
+  const calls: string[] = [];
+  const hub = fakeHub(discovery, {
+    probeFor: async () => {
+      calls.push("probeFor");
+      return probeView;
+    },
+  });
+  const bindingHub = hub as unknown as {
+    probeForBinding: (
+      target: RuntimeView,
+      binding: string,
+      profile: SessionProfileView,
+    ) => Promise<ProbeView>;
+  };
+  bindingHub.probeForBinding = async (_target, binding, profile) => {
+    calls.push(`${binding}:${profile}`);
+    return probeView;
+  };
+  const store = createStore(async () => hub);
+  await store.discover();
+  expect(store.selectedRuntime()?.entry).toBe("dsh");
+  store.selectedBinding.set("missing-binding");
+  await store.runProbe();
+  expect(calls).toEqual(["probeFor"]);
+  expect(store.probe()?.driver).toBe("acp");
+  expect(store.probeRefusal()).toBe(null);
+  store.dispose();
+});
+
 test("track4 selectAdvertisedModel commits override only after setModel success and ignores stale responses", async () => {
   const m1 = makeModel({ modelId: "adv-1" });
   const m2 = makeModel({ modelId: "adv-2" });

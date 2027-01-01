@@ -516,7 +516,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     try {
       const adaptation = adaptationFor(discovery(), runtime.entry);
       const targetProfile = resolveInspectorProfile(profileFilter(), supportedProfiles() ?? adaptation?.supportedProfiles ?? [], adaptation);
-      const binding = selectedBinding();
+      const binding = bindingForProfile(adaptation, targetProfile, selectedBinding())?.binding ?? null;
       const result = binding !== null
         ? await hub.probeForBinding(runtime, binding, targetProfile)
         : await hub.probeFor(runtime, targetProfile);

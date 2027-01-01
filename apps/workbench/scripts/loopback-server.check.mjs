@@ -107,9 +107,15 @@ async function freePort() {
         const oversized = await fetch(`http://127.0.0.1:${boundPort}/v1/chat/completions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: "a".repeat(1_100_000),
+          body: JSON.stringify({ input: "a".repeat(1_100_000) }),
         });
+        const oversizedBody = await oversized.text();
         record("oversized body answers 400", oversized.status === 400, `status=${oversized.status}`);
+        record(
+          "oversized body error names the 1 MiB limit",
+          oversizedBody.includes("request body exceeds 1 MiB"),
+          oversizedBody.slice(0, 160),
+        );
         const after = await fetch(`http://127.0.0.1:${boundPort}/health`).then((r) => r.json());
         record("server survives rejected bodies", after.ok === true);
         const stderr = proc.output().stderr.toLowerCase();

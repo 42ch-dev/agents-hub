@@ -119,6 +119,7 @@ impl Driver for LatencyDriver {
                 cancel_done: Arc::new(Mutex::new(None)),
                 cancel_done_notify: Arc::new(Notify::new()),
                 last_proof: Mutex::new(None),
+                reclaim_lock: Mutex::new(()),
                 turning: Mutex::new(()),
                 fixture: self.fixture.clone(),
                 cwd,
@@ -136,6 +137,7 @@ struct LatencySession {
     cancel_done: Arc<Mutex<Option<Result<(), Refused>>>>,
     cancel_done_notify: Arc<Notify>,
     last_proof: Mutex<Option<ReclaimProof>>,
+    reclaim_lock: Mutex<()>,
     turning: Mutex<()>,
     fixture: Option<PathBuf>,
     cwd: PathBuf,
@@ -354,6 +356,7 @@ fn classify_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
 }
 
 async fn reclaim(session: &LatencySession) -> ReclaimProof {
+    let _reclaim = session.reclaim_lock.lock().await;
     if let Some(tree) = session.process.lock().await.take() {
         let proof = tree
             .reclaim(ReclaimRequest {
@@ -527,6 +530,7 @@ mod tests {
             cancel_done: Arc::new(Mutex::new(None)),
             cancel_done_notify: Arc::new(Notify::new()),
             last_proof: Mutex::new(None),
+            reclaim_lock: Mutex::new(()),
             turning: Mutex::new(()),
             fixture: None,
             cwd: std::env::temp_dir(),

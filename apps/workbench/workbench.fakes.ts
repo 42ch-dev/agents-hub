@@ -306,6 +306,9 @@ export function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}):
       ...options.inspectBinding?.(runtime, binding.binding, profile),
     };
   };
+  const probeFor = options.probeFor ?? (async () => {
+    throw new Error("probe not scripted");
+  });
   const hub = {
     discover: options.discover ?? (async () => discovery),
     inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) =>
@@ -313,11 +316,9 @@ export function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}):
     inspectProfileBinding: (runtime: RuntimeView, binding: string, profile: SessionProfileView) =>
       inspect(runtime, profile, binding),
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
-    probeFor:
-      options.probeFor ??
-      (async () => {
-        throw new Error("probe not scripted");
-      }),
+    probeFor,
+    probeForBinding: (runtime: RuntimeView, _binding: string, profile: SessionProfileView) =>
+      probeFor(runtime, profile),
     openSession:
       options.openSession ??
       (async () => {
