@@ -257,6 +257,14 @@ pub(crate) async fn stream_turn(
     let task_observed_clear = Arc::clone(&observed_clear);
     let task_turn_started_notify = Arc::clone(&turn_started_notify);
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (approval_rx, _activation) = match (approval, on_approval) {
+        (Some(bridge), Some(_)) => {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let activation = bridge.activate(sender);
+            (Some(receiver), Some(activation))
+        }
+        _ => (None, None),
+    };
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
             sender,
@@ -277,14 +285,6 @@ pub(crate) async fn stream_turn(
         })
         .await
     });
-    let (approval_rx, _activation) = match (approval, on_approval) {
-        (Some(bridge), Some(_)) => {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            let activation = bridge.activate(sender);
-            (Some(receiver), Some(activation))
-        }
-        _ => (None, None),
-    };
     pump_frames(
         task,
         &mut receiver,

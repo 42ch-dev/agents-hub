@@ -1095,6 +1095,10 @@ struct SessionShared {
     /// `TurnGuard::drop` cannot drop a wakeup with a `true -> false` pulse.
     cancel_epoch: watch::Sender<u64>,
     cancel_requested: AtomicBool,
+    /// Set when an active turn is dropped before settling so a subsequent
+    /// `close()` still reports `ReclaimReason::Cancelled` /
+    /// `AbortObservation::Requested` even if `TurnGuard::drop` ran first.
+    cancel_unsettled: AtomicBool,
     models: Mutex<ModelSnapshot>,
     /// Set while `session/load` is in flight so replayed history is retained.
     replaying: AtomicBool,
@@ -1474,6 +1478,7 @@ impl AcpDriver {
             closed_watch,
             cancel_epoch,
             cancel_requested: AtomicBool::new(false),
+            cancel_unsettled: AtomicBool::new(false),
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
@@ -2282,6 +2287,7 @@ impl AcpSession {
             *slot = None;
             self.shared.active.send_replace(false);
             self.shared.cancel_requested.store(false, Ordering::Release);
+            self.shared.cancel_unsettled.store(false, Ordering::Release);
         }
         if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(&proof)?;
@@ -2366,6 +2372,7 @@ impl Drop for TurnGuard {
             *slot = None;
             self.shared.active.send_replace(false);
             self.shared.cancel_requested.store(false, Ordering::Release);
+            self.shared.cancel_unsettled.store(true, Ordering::Release);
         }
     }
 }
@@ -2454,6 +2461,7 @@ impl Session for AcpSession {
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
             self.shared.cancel_requested.store(false, Ordering::Release);
+            self.shared.cancel_unsettled.store(false, Ordering::Release);
             self.prompt_dispatched.store(false, Ordering::Release);
             *self
                 .shared
@@ -2578,24 +2586,41 @@ impl Session for AcpSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        let active = *self.shared.active.borrow();
-        let (reason, abort) = if active {
-            (
-                crate::supervise::ReclaimReason::Cancelled,
-                AbortObservation::Requested,
-            )
-        } else {
-            (
-                crate::supervise::ReclaimReason::Shutdown,
-                AbortObservation::NotRequested,
-            )
-        };
+        let (reason, abort) = close_reclaim_mode(&self.shared);
         self.reclaim(ReclaimRequest {
             reason,
             abort,
             budget: ReclaimCoordinator::default_budget(),
         })
         .await
+    }
+}
+
+fn close_reclaim_mode(
+    shared: &SessionShared,
+) -> (crate::supervise::ReclaimReason, AbortObservation) {
+    let (active, cancel_unsettled) = {
+        // Hold `turn` so `active` and `cancel_unsettled` are observed
+        // consistently with `TurnGuard::drop`.
+        let _slot = shared
+            .turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            *shared.active.borrow(),
+            shared.cancel_unsettled.load(Ordering::Acquire),
+        )
+    };
+    if active || cancel_unsettled {
+        (
+            crate::supervise::ReclaimReason::Cancelled,
+            AbortObservation::Requested,
+        )
+    } else {
+        (
+            crate::supervise::ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        )
     }
 }
 
@@ -2621,6 +2646,7 @@ mod tests {
             closed_watch: watch::channel(false).0,
             cancel_epoch: watch::channel(0_u64).0,
             cancel_requested: AtomicBool::new(false),
+            cancel_unsettled: AtomicBool::new(false),
             models: Mutex::new(models),
             replaying: AtomicBool::new(replaying),
             replay: Mutex::new(Vec::new()),
@@ -4142,6 +4168,14 @@ mod tests {
             .expect("cancel epoch must wake waiter promptly after TurnGuard::drop")
             .expect("cancelled response");
         assert_eq!(cancelled.outcome, RequestPermissionOutcome::Cancelled);
+        assert_eq!(
+            close_reclaim_mode(&session.shared),
+            (
+                crate::supervise::ReclaimReason::Cancelled,
+                AbortObservation::Requested,
+            ),
+            "dropped unsettled turn must preserve Cancelled close reason"
+        );
 
         // Pre-existing cancel_requested also returns Cancelled immediately.
         let shared = shared_fixture(
