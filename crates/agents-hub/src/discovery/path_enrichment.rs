@@ -430,13 +430,21 @@ mod tests {
         .expect("second alias");
         assert_eq!(nvm_node_bin(&nvm), lower.join("bin"));
 
-        // Nested aliases such as `lts/*` -> `lts/iron` -> version.
+        // Nested aliases such as `lts/default` -> `lts/iron` -> version.
         let nested = nvm.join("versions/node/v1008.0.0");
         fs::create_dir_all(nvm.join("alias/lts")).expect("lts alias directory");
-        fs::write(nvm.join("alias/default"), "lts/*\n").expect("default lts alias");
-        fs::write(nvm.join("alias/lts/*"), "lts/iron\n").expect("lts wildcard alias");
+        fs::write(nvm.join("alias/default"), "lts/default\n").expect("default lts alias");
+        fs::write(nvm.join("alias/lts/default"), "lts/iron\n").expect("nested lts alias");
         fs::write(nvm.join("alias/lts/iron"), "1008.0.0\n").expect("lts iron alias");
         assert_eq!(nvm_node_bin(&nvm), nested.join("bin"));
+
+        // Wildcard alias names like `lts/*` contain `*`, which is illegal in Windows paths.
+        #[cfg(unix)]
+        {
+            fs::write(nvm.join("alias/default"), "lts/*\n").expect("default lts wildcard alias");
+            fs::write(nvm.join("alias/lts/*"), "lts/iron\n").expect("lts wildcard alias");
+            assert_eq!(nvm_node_bin(&nvm), nested.join("bin"));
+        }
 
         // `$NVM_DIR`-relative directory alias (e.g. `versions/node/v1008.0.0`).
         fs::write(nvm.join("alias/default"), "versions/node/v1008.0.0\n")
