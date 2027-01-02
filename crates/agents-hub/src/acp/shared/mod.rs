@@ -489,7 +489,16 @@ async fn wait_handshake<T>(
 async fn observe_leader_exit(
     tree: &mut ProcessTree,
     deadlines: &Deadlines,
+    wait_for_exit: bool,
 ) -> Option<std::process::ExitStatus> {
+    if !wait_for_exit {
+        return match tree.leader() {
+            LeaderState::Exited(status) => Some(status),
+            LeaderState::Alive | LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
+                None
+            }
+        };
+    }
     let deadline = deadlines
         .total_deadline()
         .min(Instant::now() + EXIT_OBSERVATION_BUDGET);
@@ -708,6 +717,13 @@ async fn apply_session_config_option(
     Ok(())
 }
 
+fn is_refinable_exit_refusal(code: Refusal) -> bool {
+    matches!(
+        code,
+        Refusal::Timeout | Refusal::ProtocolError | Refusal::ProbeFailed
+    )
+}
+
 fn refine_process_exit_refusal(
     refusal: Refused,
     status: std::process::ExitStatus,
@@ -717,7 +733,7 @@ fn refine_process_exit_refusal(
     let observed_protocol = refusal.protocol_code();
     let exit_code = status.code().or(observed_exit);
     let stage = refusal.stage().unwrap_or(FailureStage::Startup);
-    let refined = if refusal.code != Refusal::HostAuthUnavailable && !status.success() {
+    let refined = if is_refinable_exit_refusal(refusal.code) && !status.success() {
         Some(refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully").with_stage(stage))
     } else if refusal.code == Refusal::Timeout && !startup_timed_out {
         Some(
@@ -1074,6 +1090,10 @@ struct SessionShared {
     switch: tokio::sync::Mutex<()>,
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
+    closed_watch: watch::Sender<bool>,
+    /// Monotonic counter bumped on every cancel or dropped turn so synchronous
+    /// `TurnGuard::drop` cannot drop a wakeup with a `true -> false` pulse.
+    cancel_epoch: watch::Sender<u64>,
     cancel_requested: AtomicBool,
     models: Mutex<ModelSnapshot>,
     /// Set while `session/load` is in flight so replayed history is retained.
@@ -1345,13 +1365,38 @@ fn acp_response_for_decision(
 async fn interactive_permission_response(
     request: &RequestPermissionRequest,
     handler: Option<&dyn ApprovalHandler>,
+    shared: &SessionShared,
+    timeout: Duration,
 ) -> Result<RequestPermissionResponse, Refused> {
     let Some(handler) = handler else {
         return Ok(acp_denied(request));
     };
-    match handler.approve(acp_approval_request(request)).await {
-        Ok(decision) => Ok(acp_response_for_decision(request, decision)),
-        Err(refusal) => Err(refusal.with_default_stage(FailureStage::Approval)),
+    let mut closed = shared.closed_watch.subscribe();
+    if *closed.borrow() {
+        return Ok(acp_cancelled());
+    }
+    let mut cancelled = shared.cancel_epoch.subscribe();
+    let start_epoch = *cancelled.borrow_and_update();
+    if shared.cancel_requested.load(Ordering::Acquire) {
+        return Ok(acp_cancelled());
+    }
+    tokio::select! {
+        biased;
+        result = closed.wait_for(|is_closed| *is_closed) => {
+            let _ = result;
+            Ok(acp_cancelled())
+        }
+        result = cancelled.wait_for(|epoch| *epoch != start_epoch) => {
+            let _ = result;
+            Ok(acp_cancelled())
+        }
+        result = tokio::time::timeout(timeout, handler.approve(acp_approval_request(request))) => {
+            match result {
+                Ok(Ok(decision)) => Ok(acp_response_for_decision(request, decision)),
+                Ok(Err(refusal)) => Err(refusal.with_default_stage(FailureStage::Approval)),
+                Err(_) => Ok(acp_denied(request)),
+            }
+        }
     }
 }
 
@@ -1417,6 +1462,8 @@ impl AcpDriver {
         .await?;
 
         let active = watch::channel(false).0;
+        let closed_watch = watch::channel(false).0;
+        let cancel_epoch = watch::channel(0_u64).0;
         let shared = Arc::new(SessionShared {
             session: Mutex::new(None),
             turn: Mutex::new(None),
@@ -1424,6 +1471,8 @@ impl AcpDriver {
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: active.clone(),
+            closed_watch,
+            cancel_epoch,
             cancel_requested: AtomicBool::new(false),
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
@@ -1445,6 +1494,10 @@ impl AcpDriver {
 
         let mode = options.permission_mode;
         let approval_handler = options.approval_handler;
+        let approval_timeout = match options.timeout {
+            Some(timeout) => timeout.min(self.timeouts.session),
+            None => self.timeouts.session,
+        };
         let instructions = options.instructions;
         let cwd = options.cwd.clone();
         let resume = options.resume;
@@ -1457,6 +1510,7 @@ impl AcpDriver {
         let requested_mcp = options.mcp_servers;
         let session_env = options.env;
         let notify_shared = shared.clone();
+        let permission_shared = shared.clone();
         let init_shared = shared.clone();
         let task_trace = trace.clone();
         let builder = Client
@@ -1472,8 +1526,13 @@ impl AcpDriver {
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
                     let response = if mode == PermissionMode::Interactive {
-                        match interactive_permission_response(&request, approval_handler.as_deref())
-                            .await
+                        match interactive_permission_response(
+                            &request,
+                            approval_handler.as_deref(),
+                            &permission_shared,
+                            approval_timeout,
+                        )
+                        .await
                         {
                             Ok(response) => response,
                             Err(refusal) => {
@@ -1763,7 +1822,9 @@ impl AcpDriver {
                 prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
             Err(refusal) => {
-                let refusal = match observe_leader_exit(&mut tree, &deadlines).await {
+                let wait_for_exit = is_refinable_exit_refusal(refusal.code);
+                let refusal = match observe_leader_exit(&mut tree, &deadlines, wait_for_exit).await
+                {
                     Some(status) => {
                         refine_process_exit_refusal(refusal, status, trace.startup_timed_out())
                     }
@@ -1931,14 +1992,17 @@ impl Driver for AcpDriver {
         let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         let handshake = match handshake {
             Ok(value) => Ok(value),
-            Err(refusal) => match observe_leader_exit(&mut tree, &deadlines).await {
-                Some(status) => Err(refine_process_exit_refusal(
-                    refusal,
-                    status,
-                    trace.startup_timed_out(),
-                )),
-                None => Err(refusal),
-            },
+            Err(refusal) => {
+                let wait_for_exit = is_refinable_exit_refusal(refusal.code);
+                match observe_leader_exit(&mut tree, &deadlines, wait_for_exit).await {
+                    Some(status) => Err(refine_process_exit_refusal(
+                        refusal,
+                        status,
+                        trace.startup_timed_out(),
+                    )),
+                    None => Err(refusal),
+                }
+            }
         };
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
@@ -2045,10 +2109,9 @@ impl AcpSession {
 
     async fn set_config_option(
         &self,
-        option_id: SessionConfigId,
+        option_id: &SessionConfigId,
         value: &str,
-        config_options: &mut Option<Vec<SessionConfigOption>>,
-    ) -> Result<(), Refused> {
+    ) -> Result<Vec<SessionConfigOption>, Refused> {
         let request =
             SetSessionConfigOptionRequest::new(self.session_id.clone(), option_id.clone(), value);
         let response = tokio::time::timeout(
@@ -2058,27 +2121,37 @@ impl AcpSession {
         .await
         .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Catalog))?
         .map_err(|error| map_acp_error(error).with_default_stage(FailureStage::Catalog))?;
-        if !response.config_options.is_empty() {
-            *config_options = Some(response.config_options);
-        } else if let Some(options) = config_options.as_mut()
-            && let Some(option) = options.iter_mut().find(|option| option.id == option_id)
-            && let SessionConfigKind::Select(select) = &mut option.kind
-        {
-            select.current_value = SessionConfigValueId::new(value);
-        }
-        Ok(())
+        Ok(response.config_options)
     }
 
-    fn publish_models(&self, config_options: Option<Vec<SessionConfigOption>>) {
-        let (advertised, current) = parse_model_config_options(config_options.as_deref());
-        *self
+    fn apply_config_option_update(
+        &self,
+        option_id: &SessionConfigId,
+        value: &str,
+        response_options: Vec<SessionConfigOption>,
+    ) {
+        let mut models = self
             .shared
             .models
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
+            .unwrap_or_else(|error| error.into_inner());
+        let next = if !response_options.is_empty() {
+            Some(response_options)
+        } else {
+            let mut current = models.config_options.clone();
+            if let Some(options) = current.as_mut()
+                && let Some(option) = options.iter_mut().find(|option| option.id == *option_id)
+                && let SessionConfigKind::Select(select) = &mut option.kind
+            {
+                select.current_value = SessionConfigValueId::new(value);
+            }
+            current
+        };
+        let (advertised, current) = parse_model_config_options(next.as_deref());
+        *models = ModelSnapshot {
             advertised,
             current,
-            config_options,
+            config_options: next,
         };
     }
 
@@ -2112,49 +2185,49 @@ impl AcpSession {
             )
             .with_stage(FailureStage::Catalog));
         }
-        let mut config_options = self
-            .shared
-            .models
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .config_options
-            .clone();
-        let Some(model_option) = find_model_config_option(config_options.as_deref()) else {
-            return Err(refused(
-                Refusal::Unsupported,
-                "ACP session does not advertise a model config option",
-            )
-            .with_stage(FailureStage::Catalog));
-        };
-        let model_option_id = model_option.id.clone();
-        let thought_option_id = if selection.reasoning_effort.is_some() {
-            match find_thought_level_config_option(config_options.as_deref()) {
-                Some(option) => Some(option.id.clone()),
-                None => {
-                    return Err(refused(
-                        Refusal::Unsupported,
-                        "ACP session does not advertise a thought level config option",
-                    )
-                    .with_stage(FailureStage::Catalog));
+        let (model_option_id, thought_option_id) = {
+            let snapshot = self
+                .shared
+                .models
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let config_options = snapshot.config_options.as_deref();
+            let Some(model_option) = find_model_config_option(config_options) else {
+                return Err(refused(
+                    Refusal::Unsupported,
+                    "ACP session does not advertise a model config option",
+                )
+                .with_stage(FailureStage::Catalog));
+            };
+            let thought_option_id = if selection.reasoning_effort.is_some() {
+                match find_thought_level_config_option(config_options) {
+                    Some(option) => Some(option.id.clone()),
+                    None => {
+                        return Err(refused(
+                            Refusal::Unsupported,
+                            "ACP session does not advertise a thought level config option",
+                        )
+                        .with_stage(FailureStage::Catalog));
+                    }
                 }
-            }
-        } else {
-            None
+            } else {
+                None
+            };
+            (model_option.id.clone(), thought_option_id)
         };
-        let effort = match (thought_option_id, selection.reasoning_effort.as_deref()) {
-            (Some(option_id), Some(effort)) => Some((option_id, effort)),
-            _ => None,
-        };
-        self.set_config_option(model_option_id, &selection.model_id, &mut config_options)
+        let response_options = self
+            .set_config_option(&model_option_id, &selection.model_id)
             .await?;
-        if let Some((option_id, effort)) = effort {
-            // Publish the server-confirmed model before applying effort so a
-            // rejected effort never leaves the snapshot reporting the old model.
-            self.publish_models(config_options.clone());
-            self.set_config_option(option_id, effort, &mut config_options)
-                .await?;
+        // Publish the server-confirmed model immediately (merging against the
+        // latest snapshot when the response omits config_options so concurrent
+        // ConfigOptionUpdate notifications are never overwritten).
+        self.apply_config_option_update(&model_option_id, &selection.model_id, response_options);
+        if let (Some(option_id), Some(effort)) =
+            (thought_option_id, selection.reasoning_effort.as_deref())
+        {
+            let response_options = self.set_config_option(&option_id, effort).await?;
+            self.apply_config_option_update(&option_id, effort, response_options);
         }
-        self.publish_models(config_options);
         Ok(())
     }
 
@@ -2205,6 +2278,7 @@ impl AcpSession {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             self.closed.store(true, Ordering::SeqCst);
+            self.shared.closed_watch.send_replace(true);
             *slot = None;
             self.shared.active.send_replace(false);
             self.shared.cancel_requested.store(false, Ordering::Release);
@@ -2240,6 +2314,7 @@ impl AcpSession {
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
+        self.shared.closed_watch.send_replace(true);
         if let Some(handle) = self
             .connection_task
             .lock()
@@ -2256,12 +2331,14 @@ struct TurnGuard {
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
     turn_id: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
     armed: bool,
 }
 
 impl TurnGuard {
     fn disarm(&mut self) {
         self.armed = false;
+        self.task = None;
     }
 }
 
@@ -2271,12 +2348,18 @@ impl Drop for TurnGuard {
             return;
         }
         self.armed = false;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
         let mut slot = self
             .shared
             .turn
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if slot.as_ref().is_some_and(|(id, _)| *id == self.turn_id) {
+            self.shared
+                .cancel_epoch
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             let _ = self
                 .connection
                 .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()));
@@ -2383,17 +2466,31 @@ impl Session for AcpSession {
             connection: self.connection.clone(),
             session_id: self.session_id.clone(),
             turn_id,
+            task: None,
             armed: true,
         };
         let shared = self.shared.clone();
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
         let prompt_dispatched = Arc::clone(&self.prompt_dispatched);
-        tokio::spawn(async move {
-            prompt_dispatched.store(true, Ordering::Release);
-            let result = connection
-                .send_request(PromptRequest::new(session_id, blocks))
-                .block_task()
+        let task = tokio::spawn(async move {
+            let response = {
+                let slot = shared
+                    .turn
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                    return;
+                }
+                prompt_dispatched.store(true, Ordering::Release);
+                // Queue the outbound prompt while holding `shared.turn` so a
+                // concurrent TurnGuard::drop either cancels this task before
+                // queueing or strictly sends CancelNotification afterwards.
+                connection
+                    .send_request(PromptRequest::new(session_id, blocks))
+                    .block_task()
+            };
+            let result = response
                 .await
                 .map_err(|error| {
                     map_acp_error(error)
@@ -2417,6 +2514,7 @@ impl Session for AcpSession {
                 });
             finish_turn(&shared, turn_id, &tx, result).await;
         });
+        guard.task = Some(task);
         loop {
             match rx.recv().await {
                 Some(TurnEvent::Frame(frame)) => {
@@ -2453,13 +2551,18 @@ impl Session for AcpSession {
         if self.shared.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
-        self.connection
+        if let Err(error) = self
+            .connection
             .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
-            .map_err(|error| {
-                map_acp_error(error)
-                    .with_stage(FailureStage::Cancel)
-                    .with_prompt_dispatched(*active.borrow())
-            })?;
+        {
+            self.shared.cancel_requested.store(false, Ordering::Release);
+            return Err(map_acp_error(error)
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(*active.borrow()));
+        }
+        self.shared
+            .cancel_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         if tokio::time::timeout(
             self.timeouts.cancel_wait,
             active.wait_for(|active| !*active),
@@ -2515,6 +2618,8 @@ mod tests {
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: watch::channel(active).0,
+            closed_watch: watch::channel(false).0,
+            cancel_epoch: watch::channel(0_u64).0,
             cancel_requested: AtomicBool::new(false),
             models: Mutex::new(models),
             replaying: AtomicBool::new(replaying),
@@ -3312,6 +3417,7 @@ mod tests {
             connection: session.connection.clone(),
             session_id: session.session_id.clone(),
             turn_id: 1,
+            task: None,
             armed: true,
         });
         assert!(
@@ -3728,5 +3834,336 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn process_exit_does_not_overwrite_actionable_refusals() {
+        for code in [
+            Refusal::Unsupported,
+            Refusal::InvalidInput,
+            Refusal::CapabilityUnproven,
+            Refusal::RateLimited,
+            Refusal::QuotaExceeded,
+            Refusal::ModelNotFound,
+            Refusal::ContextOverflow,
+            Refusal::HostAuthUnavailable,
+            Refusal::Cancelled,
+        ] {
+            let refusal = refine_process_exit_refusal(
+                refused(code, "actionable")
+                    .with_stage(FailureStage::SessionNew)
+                    .with_protocol_code(-32602),
+                exit_status(7),
+                false,
+            );
+            assert_eq!(refusal.code, code, "non-zero exit clobbered {code:?}");
+            assert_eq!(refusal.message, "actionable");
+            assert_eq!(refusal.stage(), Some(FailureStage::SessionNew));
+            assert_eq!(refusal.exit_code(), Some(7));
+            assert_eq!(refusal.protocol_code(), Some(-32602));
+        }
+
+        let generic = refine_process_exit_refusal(
+            refused(Refusal::ProtocolError, "generic").with_stage(FailureStage::Initialize),
+            exit_status(3),
+            false,
+        );
+        assert_eq!(generic.code, Refusal::ProbeFailed);
+        assert_eq!(generic.exit_code(), Some(3));
+        assert_eq!(generic.stage(), Some(FailureStage::Initialize));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observe_leader_exit_returns_immediately_when_not_waiting() {
+        let spec = SpawnSpec {
+            program: Path::new("/bin/sh"),
+            args: &[OsString::from("-c"), OsString::from("sleep 10")],
+            cwd: Path::new("/tmp"),
+            env: &[],
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Null,
+        };
+        let spawned = Supervisor::new().spawn(spec).await.expect("spawn sleeper");
+        let (mut tree, _stdio) = spawned.into_parts();
+        let deadlines = Deadlines::new();
+        let started = Instant::now();
+        let status = observe_leader_exit(&mut tree, &deadlines, false).await;
+        assert!(status.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "should not sleep waiting for live process exit: {:?}",
+            started.elapsed()
+        );
+        let _ = tree.reclaim(deadlines.shutdown_request()).await;
+    }
+
+    #[tokio::test]
+    async fn turn_guard_drop_aborts_spawned_prompt_task() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let signal = TaskDropSignal(Some(dropped_tx));
+        let task = tokio::spawn(async move {
+            let _signal = signal;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let (tx, _rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        *session.shared.turn.lock().expect("turn slot lock") = Some((1, tx));
+        session.shared.active.send_replace(true);
+        drop(TurnGuard {
+            shared: session.shared.clone(),
+            connection: session.connection.clone(),
+            session_id: session.session_id.clone(),
+            turn_id: 1,
+            task: Some(task),
+            armed: true,
+        });
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("turn guard drop must abort spawned prompt task")
+            .expect("drop signal sent");
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_none()
+        );
+        assert!(!*session.shared.active.borrow());
+        assert_eq!(*session.shared.cancel_epoch.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_send_failure_resets_cancel_requested() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
+        let (conn_tx, conn_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = Client
+                .v1()
+                .name("closed-client")
+                .connect_with(client_channel, async move |connection| {
+                    let _ = conn_tx.send(connection.clone());
+                    connection.incoming_closed().await;
+                    Ok(())
+                })
+                .await;
+        });
+        let dead_connection = conn_rx.await.expect("connection");
+        drop(agent_channel);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let dead_session = AcpSession {
+            id: SessionHandle::mint(),
+            negotiated: Capabilities::default(),
+            prompt_capabilities: PromptCapabilities::default(),
+            connection: dead_connection,
+            session_id: SessionId::new("sess_1"),
+            shared: session.shared.clone(),
+            process: Mutex::new(None),
+            connection_task: Mutex::new(None),
+            runtime: RuntimeHandle::mint(),
+            timeouts: AcpTimeouts::default(),
+            closed: AtomicBool::new(false),
+            reclaim: ReclaimCoordinator::new(),
+            prompt_dispatched: Arc::new(AtomicBool::new(false)),
+        };
+        dead_session.shared.active.send_replace(true);
+        let error = dead_session
+            .cancel()
+            .await
+            .expect_err("closed connection must fail cancel notification send");
+        assert_eq!(error.stage(), Some(FailureStage::Cancel));
+        assert!(
+            !dead_session.shared.cancel_requested.load(Ordering::Acquire),
+            "failed CancelNotification send must reset cancel_requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_config_option_response_preserves_concurrent_update() {
+        let initial: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-a",
+            "options": [{"value": "model-a", "name": "Model A"}]
+        }]))
+        .expect("initial options");
+        let (advertised, current) = parse_model_config_options(Some(&initial));
+        let (session, _cancel_rx) = live_session_with_models(
+            "sess_1",
+            ModelSnapshot {
+                advertised,
+                current,
+                config_options: Some(initial),
+            },
+        )
+        .await;
+
+        // Simulate a concurrent ConfigOptionUpdate arriving while the RPC is in flight.
+        let concurrent: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-a",
+            "options": [
+                {"value": "model-a", "name": "Model A"},
+                {"value": "model-b", "name": "Model B"},
+                {"value": "model-c", "name": "Model C"}
+            ]
+        }]))
+        .expect("concurrent options");
+        let (adv, cur) = parse_model_config_options(Some(&concurrent));
+        *session.shared.models.lock().expect("models lock") = ModelSnapshot {
+            advertised: adv,
+            current: cur,
+            config_options: Some(concurrent),
+        };
+
+        session.apply_config_option_update(&SessionConfigId::new("model"), "model-b", Vec::new());
+        let models = session.advertised_models().await.expect("advertised");
+        assert_eq!(models.len(), 3, "concurrent option must not be overwritten");
+        assert_eq!(
+            session
+                .current_model()
+                .await
+                .expect("current")
+                .map(|m| m.model_id),
+            Some("model-b".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_permission_response_honors_close_cancel_and_timeout() {
+        struct PendingApproval;
+        #[async_trait::async_trait]
+        impl ApprovalHandler for PendingApproval {
+            async fn approve(
+                &self,
+                _request: ApprovalRequest,
+            ) -> Result<ApprovalDecision, Refused> {
+                std::future::pending().await
+            }
+        }
+
+        let request: RequestPermissionRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "title": "Run tool"
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+            ]
+        }))
+        .expect("permission request");
+        let handler = PendingApproval;
+
+        // Timeout fails closed to reject.
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            None,
+            true,
+            false,
+            ModelSnapshot::default(),
+        );
+        let timed_out = interactive_permission_response(
+            &request,
+            Some(&handler),
+            &shared,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("timeout returns fail-closed response");
+        assert_eq!(
+            timed_out.outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("reject"))
+        );
+
+        // Close cancels promptly.
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            None,
+            true,
+            false,
+            ModelSnapshot::default(),
+        );
+        shared.closed_watch.send_replace(true);
+        let closed = tokio::time::timeout(
+            Duration::from_millis(200),
+            interactive_permission_response(
+                &request,
+                Some(&handler),
+                &shared,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("closed watch must resolve promptly")
+        .expect("cancelled response");
+        assert_eq!(closed.outcome, RequestPermissionOutcome::Cancelled);
+
+        // Cancel cancels promptly even if the waiter is polled only after
+        // TurnGuard::drop completes synchronously.
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        let (tx, _rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        *session.shared.turn.lock().expect("turn slot lock") = Some((1, tx));
+        session.shared.active.send_replace(true);
+        let response_fut = interactive_permission_response(
+            &request,
+            Some(&handler),
+            &session.shared,
+            Duration::from_secs(30),
+        );
+        tokio::pin!(response_fut);
+        // Poll once so the waiter subscribes to cancel_epoch.
+        std::future::poll_fn(|cx| {
+            assert!(response_fut.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Synchronous TurnGuard::drop bumps cancel_epoch without pulsing back.
+        drop(TurnGuard {
+            shared: session.shared.clone(),
+            connection: session.connection.clone(),
+            session_id: session.session_id.clone(),
+            turn_id: 1,
+            task: None,
+            armed: true,
+        });
+        let cancelled = tokio::time::timeout(Duration::from_millis(200), &mut response_fut)
+            .await
+            .expect("cancel epoch must wake waiter promptly after TurnGuard::drop")
+            .expect("cancelled response");
+        assert_eq!(cancelled.outcome, RequestPermissionOutcome::Cancelled);
+
+        // Pre-existing cancel_requested also returns Cancelled immediately.
+        let shared = shared_fixture(
+            SessionId::new("sess_1"),
+            None,
+            true,
+            false,
+            ModelSnapshot::default(),
+        );
+        shared.cancel_requested.store(true, Ordering::Release);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            interactive_permission_response(
+                &request,
+                Some(&handler),
+                &shared,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("pre-set cancel_requested must resolve promptly")
+        .expect("cancelled response");
+        assert_eq!(cancelled.outcome, RequestPermissionOutcome::Cancelled);
     }
 }

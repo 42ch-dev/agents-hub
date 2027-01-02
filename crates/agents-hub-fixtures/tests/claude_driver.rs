@@ -2144,3 +2144,51 @@ async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
 }
+
+#[tokio::test]
+async fn structured_shot_max_turns_with_output_emits_text_frame() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = discover_verified(
+        r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+        &fixture.env(),
+        &registry,
+    )
+    .await;
+    let dir = fixture.run_dir("structured-shot-max-turns-with-output");
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir)
+                .with_profile(SessionProfile::StructuredShot)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open structured shot session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "compute answer".to_owned(),
+                schema,
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect("max turns with structured output");
+    assert_eq!(outcome.stop, StopReason::MaxTurns);
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text {
+            delta: r#"{"answer":42}"#.to_owned()
+        }]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
