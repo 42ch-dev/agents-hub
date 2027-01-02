@@ -923,7 +923,7 @@ async fn spawn_process(
 
 async fn write_bytes(
     stdin: &AsyncMutex<Option<ChildStdin>>,
-    bytes: &[u8],
+    mut bytes: &[u8],
     budget: Duration,
     dispatched: Option<&AtomicBool>,
 ) -> Result<(), Refused> {
@@ -931,14 +931,20 @@ async fn write_bytes(
     let Some(stdin) = guard.as_mut() else {
         return Err(protocol_error("pi RPC stdin is closed"));
     };
-    if let Some(dispatched) = dispatched {
-        dispatched.store(true, Ordering::Release);
-    }
     tokio::time::timeout(budget, async {
-        stdin
-            .write_all(bytes)
-            .await
-            .map_err(|_| protocol_error("pi RPC write failed"))?;
+        while !bytes.is_empty() {
+            let written = stdin
+                .write(bytes)
+                .await
+                .map_err(|_| protocol_error("pi RPC write failed"))?;
+            if written == 0 {
+                return Err(protocol_error("pi RPC write failed"));
+            }
+            if let Some(dispatched) = dispatched {
+                dispatched.store(true, Ordering::Release);
+            }
+            bytes = &bytes[written..];
+        }
         stdin
             .flush()
             .await
@@ -3524,6 +3530,57 @@ done
         )
         .await
         .expect_err("closed stdin must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(!error.prompt_dispatched);
+        assert!(!dispatched.load(Ordering::Acquire));
+        assert_clean_proof(
+            &reclaim_process(
+                process,
+                ReclaimReason::Shutdown,
+                AbortObservation::NotRequested,
+            )
+            .await,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_dispatched_stays_false_on_broken_pipe_write() {
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let (_dir, stdin, mut process) = spawn_script_process("#!/bin/sh\nexit 0\n").await;
+        // Wait until the child exits so the read end of stdin is closed (EPIPE).
+        for _ in 0..1000 {
+            if process.terminal_state() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(process.terminal_state());
+        let stdin = AsyncMutex::new(Some(stdin));
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let pending_steer = AsyncMutex::new(HashMap::new());
+        let retired = AsyncMutex::new(HashSet::new());
+        let dispatched = AtomicBool::new(false);
+        let error = send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            &retired,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect_err("broken pipe write must refuse");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert!(!error.prompt_dispatched);
         assert!(!dispatched.load(Ordering::Acquire));

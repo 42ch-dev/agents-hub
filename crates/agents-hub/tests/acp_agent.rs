@@ -271,6 +271,34 @@ async fn registration_accepts_a_trusted_absolute_program_path() {
 }
 
 #[tokio::test]
+async fn registration_preserves_trust_failure_reason_for_untrusted_absolute_program() {
+    let fixture = Fixture::new();
+    let program = fixture.write_program("non-exec-custom-acp", "#!/bin/sh\nexit 0\n", 0o644);
+    let (hub, open_calls, probe_calls, _) = recording_hub(&fixture.cwd);
+    let mut spec = baseline_spec(program.to_str().expect("utf8 program path"));
+    spec.program = program.to_string_lossy().into_owned();
+    spec.id = "non-exec-custom-acp".to_owned();
+    let error = hub
+        .register_acp_agent(spec, &fixture.env())
+        .await
+        .expect_err("non-executable absolute program must refuse");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert_eq!(error.stage(), Some(FailureStage::Trust));
+    assert!(
+        error.message.contains("not executable"),
+        "expected concrete trust failure reason in message: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains(&fixture.root_path()),
+        "error message leaked a host path: {}",
+        error.message
+    );
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn registration_is_idempotent_for_an_identical_spec() {
     let fixture = Fixture::new();
     fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);

@@ -2473,7 +2473,7 @@ impl Session for AcpSession {
         let session_id = self.session_id.clone();
         let prompt_dispatched = Arc::clone(&self.prompt_dispatched);
         let task = tokio::spawn(async move {
-            {
+            let response = {
                 let slot = shared
                     .turn
                     .lock()
@@ -2482,10 +2482,14 @@ impl Session for AcpSession {
                     return;
                 }
                 prompt_dispatched.store(true, Ordering::Release);
-            }
-            let result = connection
-                .send_request(PromptRequest::new(session_id, blocks))
-                .block_task()
+                // Queue the outbound prompt while holding `shared.turn` so a
+                // concurrent TurnGuard::drop either cancels this task before
+                // queueing or strictly sends CancelNotification afterwards.
+                connection
+                    .send_request(PromptRequest::new(session_id, blocks))
+                    .block_task()
+            };
+            let result = response
                 .await
                 .map_err(|error| {
                     map_acp_error(error)

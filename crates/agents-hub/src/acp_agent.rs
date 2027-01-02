@@ -184,12 +184,12 @@ pub(crate) fn valid_program(program: &str) -> bool {
     !program.contains(['/', '\\', ':'])
 }
 
-fn trusted_absolute_program(program: &str) -> bool {
+fn check_trusted_absolute_program(program: &str) -> Result<(), crate::handles::TrustFailureReason> {
     if !std::path::Path::new(program).is_absolute() {
-        return true;
+        return Ok(());
     }
     let uid = crate::handles::current_uid();
-    crate::handles::trusted_file_chain(std::path::Path::new(program), uid).is_ok()
+    crate::handles::trusted_file_chain(std::path::Path::new(program), uid).map(|_| ())
 }
 
 fn valid_client_field(value: &str) -> bool {
@@ -236,12 +236,16 @@ pub(crate) fn validate_acp_agent_spec(
             "program must be a bare name or a trusted absolute file of at most 1024 bytes",
         ));
     }
-    if !trusted_absolute_program(&spec.program) {
-        return Err(refusal(
-            Refusal::UntrustedFile,
-            &spec.id,
-            "program or shebang interpreter is not a trusted file",
-        )
+    if let Err(reason) = check_trusted_absolute_program(&spec.program) {
+        return Err(Refused {
+            code: Refusal::UntrustedFile,
+            message: format!(
+                "entry `{}`: program or shebang interpreter is not a trusted file: {reason}",
+                spec.id
+            ),
+            source: Some(Box::new(reason)),
+            prompt_dispatched: false,
+        }
         .with_stage(FailureStage::Trust));
     }
     if spec.argv.iter().any(|arg| arg.contains('\0')) {
@@ -441,7 +445,7 @@ fn validate_mcp_stdio(
             "program must be a bare name or a trusted absolute file of at most 1024 bytes",
         ));
     }
-    if !trusted_absolute_program(program) {
+    if check_trusted_absolute_program(program).is_err() {
         return Err(Refused {
             code: Refusal::UntrustedFile,
             message: format!("mcp_servers: {name}: program is not a trusted executable"),
