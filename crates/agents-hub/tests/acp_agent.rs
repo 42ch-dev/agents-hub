@@ -296,6 +296,29 @@ async fn registration_preserves_trust_failure_reason_for_untrusted_absolute_prog
     );
     assert_eq!(open_calls.load(Ordering::SeqCst), 0);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+    let mcp_server = agents_hub::McpServer::new(
+        "untrusted-mcp",
+        agents_hub::McpTransport::Stdio {
+            command: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+        },
+    );
+    let mcp_error = agents_hub::validate_mcp_server(&mcp_server)
+        .expect_err("non-executable MCP stdio absolute program must refuse");
+    assert_eq!(mcp_error.code, Refusal::UntrustedFile);
+    assert_eq!(mcp_error.stage(), Some(FailureStage::Trust));
+    assert!(
+        mcp_error.message.contains("not executable"),
+        "expected concrete trust failure reason in MCP message: {}",
+        mcp_error.message
+    );
+    assert!(
+        !mcp_error.message.contains(&fixture.root_path()),
+        "MCP error message leaked a host path: {}",
+        mcp_error.message
+    );
 }
 
 #[tokio::test]

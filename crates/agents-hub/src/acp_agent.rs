@@ -445,13 +445,14 @@ fn validate_mcp_stdio(
             "program must be a bare name or a trusted absolute file of at most 1024 bytes",
         ));
     }
-    if check_trusted_absolute_program(program).is_err() {
+    if let Err(reason) = check_trusted_absolute_program(program) {
         return Err(Refused {
             code: Refusal::UntrustedFile,
-            message: format!("mcp_servers: {name}: program is not a trusted executable"),
-            source: None,
+            message: format!("mcp_servers: {name}: program is not a trusted executable: {reason}"),
+            source: Some(Box::new(reason)),
             prompt_dispatched: false,
-        });
+        }
+        .with_stage(FailureStage::Trust));
     }
     if program.contains('\0') {
         return Err(invalid_input(name, "program must not contain NUL bytes"));
