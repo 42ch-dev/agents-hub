@@ -1493,6 +1493,22 @@ mod tests {
     }
 
     #[test]
+    fn upstream_summary_redacts_arbitrary_windows_drive_paths() {
+        for path in [r"D:\a\agents-hub\secret.txt", "E:/Users/alice/config"] {
+            assert!(upstream_token_is_sensitive(path), "{path}");
+            let sanitized = sanitize_upstream_detail(&format!("failed reading {path}"));
+            assert_eq!(
+                sanitized.as_deref(),
+                Some("failed reading [redacted]"),
+                "{path}"
+            );
+        }
+        for benign in ["key:value", "https://example.com"] {
+            assert!(!upstream_token_is_sensitive(benign), "{benign}");
+        }
+    }
+
+    #[test]
     fn upstream_summary_redacts_quoted_and_bracketed_secrets() {
         let raw = concat!(
             "429 Too Many Requests: \"xoxb",

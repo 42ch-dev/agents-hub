@@ -2205,6 +2205,18 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn test_executable() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\tools\true.exe")
+        } else {
+            PathBuf::from("/bin/true")
+        }
+    }
+
+    fn test_cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
     #[cfg(unix)]
     use crate::VerifiedRuntime;
 
@@ -2425,8 +2437,8 @@ mod tests {
             registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: PathBuf::from("/bin/true"),
-            cwd: PathBuf::from("/"),
+            executable: test_executable(),
+            cwd: test_cwd(),
             model: None,
             effort: None,
             env: Vec::new(),
@@ -2654,8 +2666,8 @@ exec sleep 15
             registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: PathBuf::from("/bin/true"),
-            cwd: PathBuf::from("/"),
+            executable: test_executable(),
+            cwd: test_cwd(),
             model: None,
             effort: None,
             env: Vec::new(),
@@ -2855,8 +2867,8 @@ exec sleep 15
             registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: PathBuf::from("/bin/true"),
-            cwd: PathBuf::from("/"),
+            executable: test_executable(),
+            cwd: test_cwd(),
             model: None,
             effort: None,
             env: Vec::new(),
@@ -2900,8 +2912,8 @@ exec sleep 15
             registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: PathBuf::from("/bin/true"),
-            cwd: PathBuf::from("/"),
+            executable: test_executable(),
+            cwd: test_cwd(),
             model: None,
             effort: None,
             env: Vec::new(),
@@ -3002,8 +3014,8 @@ exec sleep 15
             registry: RuntimeRegistry::new(),
             permission_mode: PermissionMode::DenyAll,
             approval_handler: None,
-            executable: PathBuf::from("/bin/true"),
-            cwd: PathBuf::from("/"),
+            executable: test_executable(),
+            cwd: test_cwd(),
             model: None,
             effort: None,
             env: Vec::new(),
