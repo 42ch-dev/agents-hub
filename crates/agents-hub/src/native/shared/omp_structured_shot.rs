@@ -4,6 +4,7 @@
 //! process. Raw host records never become turn frames; only the final valid `yield`
 //! payload is emitted after a successful exit and clean reclaim.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -521,10 +522,59 @@ fn parse_yield_details(frame: &mut serde_json::Map<String, Value>) -> Result<Val
         .ok_or_else(|| protocol_error("omp headless yield envelope is missing data"))
 }
 
+fn deserialize_opt_cow_str<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_str(self)
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(value)))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(value.to_owned())))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(value)))
+        }
+    }
+
+    deserializer.deserialize_option(OptCowVisitor)
+}
+
 #[derive(serde::Deserialize)]
 struct LineTag<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: Option<&'a str>,
+    #[serde(
+        rename = "type",
+        default,
+        borrow,
+        deserialize_with = "deserialize_opt_cow_str"
+    )]
+    kind: Option<Cow<'a, str>>,
 }
 
 async fn read_transcript(
@@ -559,13 +609,13 @@ async fn read_transcript(
         let tag: LineTag<'_> = serde_json::from_str(text)
             .map_err(|_| protocol_error("omp headless NDJSON is malformed"))?;
         if agent_end {
-            if tag.kind == Some("agent_start") {
+            if tag.kind.as_deref() == Some("agent_start") {
                 yielded = None;
                 agent_end = false;
             }
             continue;
         }
-        match tag.kind {
+        match tag.kind.as_deref() {
             Some("agent_start") => {
                 yielded = None;
                 agent_end = false;
@@ -3243,5 +3293,45 @@ exec sleep 60
             &tail,
         );
         assert_ne!(error.code, Refusal::RateLimited);
+    }
+
+    #[tokio::test]
+    async fn line_tag_accepts_escaped_type_strings() {
+        let borrowed: LineTag<'_> =
+            serde_json::from_str(r#"{"type":"message_update"}"#).expect("unescaped type");
+        assert!(matches!(
+            borrowed.kind,
+            Some(Cow::Borrowed("message_update"))
+        ));
+
+        let owned: LineTag<'_> =
+            serde_json::from_str(r#"{"type":"agent_\u0065nd"}"#).expect("escaped type");
+        assert!(matches!(owned.kind, Some(Cow::Owned(ref s)) if s == "agent_end"));
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '{"type":"tool_execution_\u0065nd","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}' '{"type":"agent_\u0065nd"}'"#,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn escaped ndjson emitter");
+        let stdout = child.stdout.take().expect("stdout");
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let leader_exited_at = Mutex::new(None);
+        let leader_notify = Notify::new();
+        let (yielded, agent_end) = read_transcript(
+            stdout,
+            &cancel_requested,
+            &cancel_notify,
+            &leader_exited_at,
+            &leader_notify,
+        )
+        .await
+        .expect("read transcript with escaped type fields");
+        assert_eq!(yielded, Some(serde_json::json!({"ok": true})));
+        assert!(agent_end);
+        let _ = child.wait().await;
     }
 }
