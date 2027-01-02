@@ -1925,25 +1925,14 @@ fn serve_rejects_oversized_final_line_without_newline_at_eof() {
 #[test]
 fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
     let mut serve = Serve::spawn(&[]);
-    let hang_runtime = serve.register_mock("mock-concurrency-hang", Some("hang"));
+    let never_runtime = serve.register_mock("mock-concurrency-never", Some("never-init"));
     let approval_runtime = serve.register_mock("mock-concurrency-approval", Some("permission"));
     let ok_runtime = serve.register_mock("mock-concurrency-ok", Some("ok"));
 
-    let mut hang_sessions = Vec::new();
-    for _ in 0..7 {
-        hang_sessions.push(serve.open_mock_session(&hang_runtime, json!({})));
-    }
     let approval_session = serve.open_mock_session(
         &approval_runtime,
         json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
     );
-
-    for session in &hang_sessions {
-        serve.start_call(
-            "session/turn",
-            json!({"session": session, "prompt": "wait"}),
-        );
-    }
     let approval_turn = serve.start_call(
         "session/turn",
         json!({"session": approval_session, "prompt": "Use the tool"}),
@@ -1952,14 +1941,17 @@ fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
         message.get("method") == Some(&json!("session/approval_request"))
     });
 
-    // All eight in-flight slots are occupied: a ninth request is refused.
+    // All eight control RPC slots are occupied by never-answering session/open calls;
+    // the active session/turn uses turn_slots rather than control_rpc_slots.
+    for _ in 0..8 {
+        serve.start_call("session/open", json!({"runtime": never_runtime}));
+    }
     let ninth = serve.call("session/open", json!({"runtime": ok_runtime}));
 
-    // Approval responses route synchronously outside the dispatch bound.
+    // Approval responses route synchronously outside the control dispatch bound.
     let approval_id = approval["id"].clone();
     serve.respond(&approval_id, json!("deny_once"));
     let finished = serve.wait_response(&approval_turn, Duration::from_secs(10));
-    let reopened = serve.call("session/open", json!({"runtime": ok_runtime}));
 
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(15));
     assert!(status.success(), "stderr: {stderr}");
@@ -1972,7 +1964,6 @@ fn serve_bounds_in_flight_rpc_dispatch_while_routing_approvals() {
         finished.get("result").is_some() || finished.get("error").is_some(),
         "approval turn: {finished}"
     );
-    assert!(reopened.get("result").is_some(), "reopened: {reopened}");
 }
 
 #[test]
@@ -2112,6 +2103,84 @@ fn serve_discover_and_inspect_profile_report_persist_session_values() {
 
     let close = serve.call("hub/closeAll", json!({}));
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_concurrent_turns_do_not_starve_cancel_or_discover() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-hang-many", Some("hang"));
+    let mut sessions = Vec::with_capacity(8);
+    for _ in 0..8 {
+        sessions.push(serve.open_mock_session(&runtime, json!({})));
+    }
+    let mut turn_ids = Vec::with_capacity(8);
+    for session_id in &sessions {
+        let turn_id = serve.start_call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "wait"}),
+        );
+        turn_ids.push((session_id.clone(), turn_id));
+    }
+    // Wait until all 8 long-lived turns are active concurrently.
+    for session_id in &sessions {
+        serve.wait_for(Duration::from_secs(10), |message| {
+            message.get("method") == Some(&json!("session/frame"))
+                && message["params"]["sessionId"] == json!(session_id)
+                && message["params"]["frame"]["delta"]
+                    .as_str()
+                    .is_some_and(|delta| !delta.is_empty())
+        });
+    }
+    // Control RPCs must remain responsive while 8 turns occupy turn_slots.
+    let discover = serve.call("hub/discover", json!({"loginShell": false}));
+    assert!(
+        discover.get("result").is_some(),
+        "hub/discover starved by 8 active turns: {discover}"
+    );
+    for (index, session_id) in sessions.iter().enumerate() {
+        let cancel = serve.call("session/cancel", json!({"session": session_id}));
+        assert_eq!(
+            cancel["result"],
+            json!({}),
+            "session/cancel starved for session #{index}: {cancel}"
+        );
+    }
+    for (index, (_session_id, turn_id)) in turn_ids.iter().enumerate() {
+        let turn = serve.wait_response(turn_id, Duration::from_secs(10));
+        assert_eq!(
+            turn["result"]["stop"], "cancelled",
+            "turn for session #{index}: {turn}"
+        );
+    }
+    let close = serve.call("hub/closeAll", json!({}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_rejects_invalid_session_timeouts() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-timeout", None);
+    let max_overflows = std::time::Instant::now()
+        .checked_add(Duration::from_millis(u64::MAX))
+        .is_none();
+    for field in ["timeoutMs", "approvalTimeoutMs"] {
+        let zero = serve.call("session/open", json!({"runtime": runtime, field: 0}));
+        assert_eq!(error_code(&zero), -32602, "{field}=0: {zero}");
+        let max = serve.call("session/open", json!({"runtime": runtime, field: u64::MAX}));
+        if max_overflows {
+            assert_eq!(error_code(&max), -32602, "{field}=MAX: {max}");
+        } else {
+            let session_id = max["result"]["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{field}=MAX expected open result: {max}"));
+            let close = serve.call("session/close", json!({"session": session_id}));
+            assert_eq!(close["result"]["reclaim"]["class"], "reclaimed", "{close}");
+        }
+    }
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
 }

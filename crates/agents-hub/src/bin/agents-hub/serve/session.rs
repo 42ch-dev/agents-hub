@@ -283,12 +283,23 @@ impl Server {
         let approval_timeout_ms = optional_u64(obj, "approvalTimeoutMs")?;
         let cwd = optional_str(obj, "cwd")?;
         let binding = optional_str(obj, "binding")?;
-        if timeout_ms == Some(0) {
-            return Err(RpcError::InvalidParams("timeoutMs must be positive"));
-        }
+        let timeout = match timeout_ms {
+            Some(ms) => {
+                let duration = Duration::from_millis(ms);
+                if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                    return Err(RpcError::InvalidParams("timeoutMs must be positive"));
+                }
+                Some(duration)
+            }
+            None => None,
+        };
         let approval_timeout =
             Duration::from_millis(approval_timeout_ms.unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS));
-        if approval_timeout.is_zero() {
+        if approval_timeout.is_zero()
+            || std::time::Instant::now()
+                .checked_add(approval_timeout)
+                .is_none()
+        {
             return Err(RpcError::InvalidParams(
                 "approvalTimeoutMs must be positive",
             ));
@@ -309,8 +320,8 @@ impl Server {
         if let Some(effort) = effort {
             options = options.with_reasoning_effort(Some(effort.to_owned()));
         }
-        if let Some(ms) = timeout_ms {
-            options = options.with_timeout(Some(Duration::from_millis(ms)));
+        if let Some(duration) = timeout {
+            options = options.with_timeout(Some(duration));
         }
         if permission == PermissionMode::Interactive {
             let handler: Arc<dyn ApprovalHandler> = Arc::new(ServeApprovalHandler::new(
@@ -348,8 +359,8 @@ impl Server {
         }))
     }
 
-    pub(crate) async fn session_turn(&self, params: &Value) -> Result<Value, RpcError> {
-        let obj = params_object(params)?;
+    pub(crate) async fn session_turn(&self, mut params: Value) -> Result<Value, RpcError> {
+        let obj = params_object(&params)?;
         let session_id = required_str(obj, "session")?.to_owned();
         let entry = self.session_entry(obj)?;
         if entry.profile != SessionProfile::Agentic {
@@ -375,22 +386,24 @@ impl Server {
                 return Err(RpcError::InvalidParams("unsupported turn parameter"));
             }
         }
-        let prompt = required_str(obj, "prompt")?;
-        let request = match obj.get("attachments").filter(|value| !value.is_null()) {
-            Some(attachments) => {
-                let blocks: Vec<ContentBlock> = attachments
-                    .as_array()
-                    .cloned()
-                    .ok_or(RpcError::InvalidParams("invalid attachments"))?
+        let prompt = required_str(obj, "prompt")?.to_owned();
+        let attachments = params
+            .as_object_mut()
+            .and_then(|map| map.remove("attachments"))
+            .filter(|value| !value.is_null());
+        let request = match attachments {
+            Some(Value::Array(items)) => {
+                let blocks: Vec<ContentBlock> = items
                     .into_iter()
                     .map(parse_attachment)
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut content = Vec::with_capacity(blocks.len() + 1);
-                content.push(ContentBlock::text(prompt.to_owned()));
+                content.push(ContentBlock::text(prompt));
                 content.extend(blocks);
                 TurnRequest::multimodal(content)
             }
-            None => TurnRequest::agentic(prompt.to_owned()),
+            Some(_) => return Err(RpcError::InvalidParams("invalid attachments")),
+            None => TurnRequest::agentic(prompt),
         };
         if entry.busy.swap(true, Ordering::AcqRel) {
             return Err(RpcError::InvalidParams(

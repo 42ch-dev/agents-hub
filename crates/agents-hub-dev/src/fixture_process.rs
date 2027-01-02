@@ -148,6 +148,14 @@ impl LatencySession {
         *self.cancel_done.lock().await = Some(result);
         self.cancel_done_notify.notify_one();
     }
+
+    fn drain_cancel_notify(&self) {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let notified = self.cancel_notify.notified();
+        tokio::pin!(notified);
+        let _ = std::future::Future::poll(notified, &mut cx);
+    }
 }
 
 #[async_trait]
@@ -174,10 +182,24 @@ impl Session for LatencySession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let _turning = self.turning.lock().await;
+        // Clear cancellation state and any stale Notify permit before spawning
+        // so an early cancel() is never lost and a prior turn's permit cannot leak.
+        self.cancel_requested.store(false, Ordering::Release);
+        *self.cancel_done.lock().await = None;
+        self.drain_cancel_notify();
         let TurnRequest::Agentic { prompt } = request else {
-            return Err(Refusal::Unsupported.into());
+            let err = Refused::from(Refusal::Unsupported);
+            self.finish_cancel(Err(Refused::from(err.code))).await;
+            return Err(err);
         };
-        let plan: Value = serde_json::from_str(&prompt).map_err(|_| Refusal::InvalidInput)?;
+        let plan: Value = match serde_json::from_str(&prompt) {
+            Ok(plan) => plan,
+            Err(_) => {
+                let err = Refused::from(Refusal::InvalidInput);
+                self.finish_cancel(Err(Refused::from(err.code))).await;
+                return Err(err);
+            }
+        };
         let frames = plan
             .get("frames")
             .and_then(Value::as_u64)
@@ -188,9 +210,22 @@ impl Session for LatencySession {
             .get("cancel_delay_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let verified = current_fixture(self.fixture.as_deref())?;
+        if self.cancel_requested.load(Ordering::Acquire) {
+            self.finish_cancel(Ok(())).await;
+            return Ok(TurnOutcome {
+                stop: StopReason::Cancelled,
+                usage: None,
+            });
+        }
+        let verified = match current_fixture(self.fixture.as_deref()) {
+            Ok(verified) => verified,
+            Err(err) => {
+                self.finish_cancel(Err(Refused::from(err.code))).await;
+                return Err(err);
+            }
+        };
         let supervisor = Supervisor::new();
-        let spawned = supervisor
+        let spawned = match supervisor
             .spawn_isolated(SpawnSpec {
                 program: &verified.canonical,
                 args: &[
@@ -204,49 +239,85 @@ impl Session for LatencySession {
                 stdout: StdioMode::Piped,
                 stderr: StdioMode::Null,
             })
-            .await?;
+            .await
+        {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                self.finish_cancel(Err(Refused::from(err.code))).await;
+                return Err(err);
+            }
+        };
         let (tree, mut stdio) = spawned.into_parts();
 
         *self.process.lock().await = Some(tree);
+        if self.cancel_requested.load(Ordering::Acquire) {
+            drop(stdio.stdin);
+            reclaim(self).await;
+            self.finish_cancel(Ok(())).await;
+            return Ok(TurnOutcome {
+                stop: StopReason::Cancelled,
+                usage: None,
+            });
+        }
         let start = if hang {
             b"hang\n".to_vec()
         } else {
             b"stream\n".to_vec()
         };
-        stdio
-            .stdin
-            .write_all(&start)
-            .await
-            .map_err(|_| Refusal::ProtocolError)?;
-        stdio
-            .stdin
-            .flush()
-            .await
-            .map_err(|_| Refusal::ProtocolError)?;
+        if stdio.stdin.write_all(&start).await.is_err() || stdio.stdin.flush().await.is_err() {
+            drop(stdio.stdin);
+            reclaim(self).await;
+            let err = Refused::from(Refusal::ProtocolError);
+            self.finish_cancel(Err(Refused::from(err.code))).await;
+            return Err(err);
+        }
         let mut lines = tokio::io::BufReader::new(stdio.stdout).lines();
         let measurement = crate::latency::measurement_for_session(self.id.as_str());
-        self.cancel_requested.store(false, Ordering::Release);
-        *self.cancel_done.lock().await = None;
 
         if hang {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    return Err(Refusal::ProtocolError.into());
-                };
-                if value.get("type").and_then(Value::as_str) == Some("frame") {
-                    let delta = value
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if let Some(measurement) = &measurement {
-                        measurement.produce();
-                        measurement.boundary(1);
-                    }
-                    sink.push(TurnFrame::Text { delta })?;
-
+            let mut hang_error = None;
+            loop {
+                if self.cancel_requested.load(Ordering::Acquire) {
                     break;
                 }
+                tokio::select! {
+                    biased;
+                    _ = self.cancel_notify.notified() => {
+                        if self.cancel_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    line = lines.next_line() => match line {
+                        Ok(Some(line)) => {
+                            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                                hang_error = Some(Refused::from(Refusal::ProtocolError));
+                                break;
+                            };
+                            if value.get("type").and_then(Value::as_str) == Some("frame") {
+                                let delta = value
+                                    .get("delta")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if let Some(measurement) = &measurement {
+                                    measurement.produce();
+                                    measurement.boundary(1);
+                                }
+                                if let Err(err) = sink.push(TurnFrame::Text { delta }) {
+                                    hang_error = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    },
+                }
+            }
+            if let Some(err) = hang_error {
+                drop(stdio.stdin);
+                reclaim(self).await;
+                self.finish_cancel(Err(Refused::from(err.code))).await;
+                return Err(err);
             }
             while !self.cancel_requested.load(Ordering::Acquire) {
                 self.cancel_notify.notified().await;
@@ -275,7 +346,9 @@ impl Session for LatencySession {
             tokio::select! {
                 biased;
                 _ = self.cancel_notify.notified() => {
-                    break Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
+                    if self.cancel_requested.load(Ordering::Acquire) {
+                        break Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
+                    }
                 }
                 line = lines.next_line() => {
                     match line {
@@ -518,6 +591,34 @@ mod tests {
         );
         let error = classify_close_proof(proof).expect_err("alive tree must refuse");
         assert_eq!(error.code, Refusal::DescendantsAlive);
+    }
+
+    #[tokio::test]
+    async fn stale_cancel_notify_permit_is_drained_before_waiting() {
+        let session = LatencySession {
+            id: SessionHandle::mint(),
+            process: Arc::new(Mutex::new(None)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            cancel_done: Arc::new(Mutex::new(None)),
+            cancel_done_notify: Arc::new(Notify::new()),
+            last_proof: Mutex::new(None),
+            reclaim_lock: Mutex::new(()),
+            turning: Mutex::new(()),
+            fixture: None,
+            cwd: std::env::temp_dir(),
+        };
+        // Simulate an early-cancel leaving a stored Notify permit behind.
+        session.cancel_requested.store(true, Ordering::Release);
+        session.cancel_notify.notify_one();
+        session.cancel_requested.store(false, Ordering::Release);
+        session.drain_cancel_notify();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.cancel_notify.notified())
+                .await
+                .is_err(),
+            "stale cancel_notify permit must be drained"
+        );
     }
 
     #[tokio::test]

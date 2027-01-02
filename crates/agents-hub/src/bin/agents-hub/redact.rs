@@ -176,37 +176,40 @@ impl RedactStream {
         }
         let mut buffer = std::mem::take(&mut self.carry);
         buffer.push_str(delta);
+        let mut cursor = 0usize;
         let mut out = String::new();
-        loop {
-            if buffer.is_empty() {
-                break;
-            }
+        while cursor < buffer.len() {
+            let slice = &buffer[cursor..];
             match self.mode {
                 StreamMode::Pem => {
-                    if let Some(end) = pem_stream_end(&buffer) {
-                        buffer.drain(..end);
+                    if let Some(end) = pem_stream_end(slice) {
+                        cursor += end;
                         self.mode = StreamMode::Normal;
                         continue;
                     }
-                    let hold = pem_end_prefix_len(&buffer);
+                    let hold = pem_end_prefix_len(slice);
                     let cut = buffer.len() - hold;
-                    self.carry = buffer[cut..].to_owned();
+                    self.carry = if cut == 0 {
+                        buffer
+                    } else {
+                        buffer[cut..].to_owned()
+                    };
                     return out;
                 }
                 StreamMode::Secret(kind) => {
-                    if let Some(pos) = first_terminator(&buffer, kind) {
-                        buffer.drain(..pos);
+                    if let Some(pos) = first_terminator(slice, kind) {
+                        cursor += pos;
                         self.mode = StreamMode::Normal;
                         continue;
                     }
                     return out;
                 }
                 StreamMode::Normal => {
-                    let Some((pos, kind)) = self.hold_len(&buffer) else {
-                        out.push_str(&self.redactor.text(&buffer));
+                    let Some((pos, kind)) = self.hold_len(slice) else {
+                        out.push_str(&self.redactor.text(slice));
                         return out;
                     };
-                    let hold = buffer.len() - pos;
+                    let hold = slice.len() - pos;
                     // A complete PEM span is resolved even when it exceeds the carry cap.
                     let flush_pem = matches!(kind, HoldKind::PemComplete);
                     if !flush_pem
@@ -214,26 +217,31 @@ impl RedactStream {
                             || matches!(kind, HoldKind::Env | HoldKind::Literal))
                     {
                         if pos > 0 {
-                            out.push_str(&self.redactor.text(&buffer[..pos]));
-                            buffer.drain(..pos);
+                            out.push_str(&self.redactor.text(&slice[..pos]));
+                            cursor += pos;
                         }
-                        self.carry = buffer;
+                        self.carry = if cursor == 0 {
+                            buffer
+                        } else {
+                            buffer[cursor..].to_owned()
+                        };
                         return out;
                     }
                     if pos > 0 {
-                        out.push_str(&self.redactor.text(&buffer[..pos]));
-                        buffer.drain(..pos);
+                        out.push_str(&self.redactor.text(&slice[..pos]));
+                        cursor += pos;
                     }
+                    let slice = &buffer[cursor..];
                     match kind {
                         HoldKind::Env | HoldKind::Literal => return out,
                         HoldKind::PemHeaderPending => {
-                            out.push_str(&self.redactor.text(&buffer));
+                            out.push_str(&self.redactor.text(slice));
                             return out;
                         }
                         HoldKind::PemComplete => {
-                            let end = pem_end(&buffer, 0).unwrap_or(buffer.len());
+                            let end = pem_end(slice, 0).unwrap_or(slice.len());
                             out.push_str(REDACTED_MARKER);
-                            buffer.drain(..end);
+                            cursor += end;
                             continue;
                         }
                         HoldKind::UrlPending => {
@@ -245,9 +253,13 @@ impl RedactStream {
                         HoldKind::PemOpen => {
                             out.push_str(REDACTED_MARKER);
                             self.mode = StreamMode::Pem;
-                            let hold = pem_end_prefix_len(&buffer);
+                            let hold = pem_end_prefix_len(slice);
                             let cut = buffer.len() - hold;
-                            self.carry = buffer[cut..].to_owned();
+                            self.carry = if cut == 0 {
+                                buffer
+                            } else {
+                                buffer[cut..].to_owned()
+                            };
                             return out;
                         }
                         HoldKind::Path => {
@@ -263,14 +275,14 @@ impl RedactStream {
                         HoldKind::Token(token) => {
                             out.push_str(REDACTED_MARKER);
                             self.mode = StreamMode::Secret(SecretKind::Token(token));
-                            buffer.drain(..token_prefix_len(token));
+                            cursor += token_prefix_len(token);
                             continue;
                         }
                         HoldKind::Bearer => {
                             out.push_str(REDACTED_MARKER);
                             self.mode = StreamMode::Secret(SecretKind::Bearer);
-                            if let Some(skip) = bearer_prefix_len(&buffer) {
-                                buffer.drain(..skip);
+                            if let Some(skip) = bearer_prefix_len(slice) {
+                                cursor += skip;
                             }
                             continue;
                         }
@@ -293,36 +305,34 @@ impl RedactStream {
     }
 
     fn hold_len(&self, input: &str) -> Option<(usize, HoldKind)> {
-        for (pos, _) in input.char_indices() {
+        let mut prev_boundary = true;
+        for (pos, ch) in input.char_indices() {
             let rest = &input[pos..];
             let first = rest.as_bytes()[0] as usize;
-            // Only a suffix within max_env_len can still be a prefix of an env value.
-            if rest.len() <= self.redactor.max_env_len
-                && self.redactor.env_starts[first]
-                && self
-                    .redactor
-                    .env_values
+            // Only a suffix within max_env_len_by_first[first] can start an env value.
+            if self.redactor.env_starts[first]
+                && rest.len() <= self.redactor.max_env_len_by_first[first]
+                && self.redactor.env_by_first[first]
                     .iter()
-                    .any(|value| value.starts_with(rest))
+                    .any(|&idx| self.redactor.env_values[idx].starts_with(rest))
             {
                 return Some((pos, HoldKind::Env));
             }
             let literal = self.redactor.literal_starts[first];
             let pattern = self.redactor.pattern_starts[first];
-            if !literal && !pattern {
-                continue;
+            if prev_boundary && (literal || pattern) {
+                // Only a suffix within max_pattern_len can still be a literal prefix.
+                if literal
+                    && rest.len() <= self.redactor.max_pattern_len
+                    && self.literal_prefix(rest)
+                {
+                    return Some((pos, HoldKind::Literal));
+                }
+                if pattern && let Some(kind) = self.pattern_open(input, pos, rest) {
+                    return Some((pos, kind));
+                }
             }
-            let boundary = input[..pos].chars().next_back().is_none_or(is_boundary);
-            if !boundary {
-                continue;
-            }
-            // Only a suffix within max_pattern_len can still be a literal prefix.
-            if literal && rest.len() <= self.redactor.max_pattern_len && self.literal_prefix(rest) {
-                return Some((pos, HoldKind::Literal));
-            }
-            if pattern && let Some(kind) = self.pattern_open(input, pos, rest) {
-                return Some((pos, kind));
-            }
+            prev_boundary = is_boundary(ch);
         }
         None
     }
@@ -687,8 +697,9 @@ impl ToolStreamMap {
 pub(crate) struct Redactor {
     home: String,
     env_values: Vec<String>,
+    env_by_first: [Vec<usize>; 256],
+    max_env_len_by_first: [usize; 256],
     path_roots: Vec<String>,
-    max_env_len: usize,
     max_pattern_len: usize,
     literal_starts: [bool; 256],
     pattern_starts: [bool; 256],
@@ -734,7 +745,6 @@ impl Redactor {
     }
 
     fn from_parts(home: String, env_values: Vec<String>, path_roots: Vec<String>) -> Self {
-        let max_env_len = env_values.iter().map(String::len).max().unwrap_or(0);
         let home_len = home.trim_end_matches(['/', '\\']).len();
         let root_len = path_roots.iter().map(String::len).max().unwrap_or(0);
         let secret_len = SECRET_PREFIXES
@@ -809,16 +819,24 @@ impl Redactor {
             }
         }
         literal_starts[b'-' as usize] = true;
-        for value in &env_values {
+        let mut env_by_first: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+        let mut max_env_len_by_first = [0usize; 256];
+        for (idx, value) in env_values.iter().enumerate() {
             if let Some(&byte) = value.as_bytes().first() {
-                env_starts[byte as usize] = true;
+                let slot = byte as usize;
+                env_starts[slot] = true;
+                env_by_first[slot].push(idx);
+                if value.len() > max_env_len_by_first[slot] {
+                    max_env_len_by_first[slot] = value.len();
+                }
             }
         }
         Self {
             home,
             env_values,
+            env_by_first,
+            max_env_len_by_first,
             path_roots,
-            max_env_len,
             max_pattern_len,
             literal_starts,
             pattern_starts,
@@ -836,13 +854,19 @@ impl Redactor {
     }
 
     fn redact_opt(&self, input: &str) -> Option<String> {
-        let env_hit = self.env_values.iter().any(|value| {
-            value
-                .as_bytes()
-                .first()
-                .is_some_and(|first| input.as_bytes().contains(first))
-                && input.contains(value.as_str())
-        });
+        let env_hit = !self.env_values.is_empty() && {
+            let mut present = [false; 256];
+            for &byte in input.as_bytes() {
+                present[byte as usize] = true;
+            }
+            (0..256).any(|slot| {
+                present[slot]
+                    && self.env_starts[slot]
+                    && self.env_by_first[slot]
+                        .iter()
+                        .any(|&idx| input.contains(self.env_values[idx].as_str()))
+            })
+        };
         let home = self.home.trim_end_matches(['/', '\\']);
         let home_hit = home.len() > 1 && input.contains(home);
         if !env_hit && !home_hit {

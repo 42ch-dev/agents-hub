@@ -257,6 +257,8 @@ select_shell() {
 
 clean_found=0
 clean_by_shell=()
+clean_native_ms=()
+clean_fallback_ms=()
 alias_false_positives=0
 watchdog_hits=0
 for ((round = 1; round <= ROUNDS; round++)); do
@@ -331,6 +333,11 @@ for ((round = 1; round <= ROUNDS; round++)); do
         if ((rc == 0)) && [[ "$status" == clean ]]; then
             clean_found=$((clean_found + 1))
             clean_by_shell+=("$elapsed_ms")
+            if ((fallback == 0)); then
+                clean_native_ms+=("$elapsed_ms")
+            else
+                clean_fallback_ms+=("$elapsed_ms")
+            fi
         fi
         while IFS=$'\t' read -r candidate path; do
             [[ -n "$candidate" ]] || continue
@@ -380,9 +387,11 @@ done
 
 verifier_verdict=SKIPPED
 verifier_path="$ROOT/target/step0-verify"
+found_paths_count=0
 if command -v rustc >/dev/null 2>&1; then
     if rustc --edition 2024 "$ROOT/scripts/step0-verify.rs" -o "$verifier_path" > "$TMP/rustc.log" 2>&1; then
         awk -F '\t' '$1=="result" && $11=="FOUND" {print $12}' "$RAW_FILE" | sort -u > "$TMP/found-paths.txt"
+        found_paths_count=$(wc -l < "$TMP/found-paths.txt" | tr -d ' ')
         if [[ -s "$TMP/found-paths.txt" ]]; then
             "$verifier_path" < "$TMP/found-paths.txt" > "$TMP/verified.tsv"
             if awk -F '\t' '$2 != "VERIFIED" {bad=1} END {exit bad}' "$TMP/verified.tsv"; then
@@ -398,10 +407,41 @@ if command -v rustc >/dev/null 2>&1; then
         cat "$TMP/rustc.log" >&2
     fi
 fi
-printf 'VERDICT\trust_file_verification\tpaths=%s\t%s\n' "$(wc -l < "$TMP/found-paths.txt" 2>/dev/null || printf 0)" "$verifier_verdict"
+printf 'VERDICT\trust_file_verification\tpaths=%s\t%s\n' "$found_paths_count" "$verifier_verdict"
 
-median=$(median_ms "${clean_by_shell[@]}")
-p95=$(p95_ms "${clean_by_shell[@]}")
+if ((${#clean_native_ms[@]} > 0)); then
+    native_median=$(median_ms "${clean_native_ms[@]}")
+    native_p95=$(p95_ms "${clean_native_ms[@]}")
+    if awk -v m="$native_median" -v p="$native_p95" 'BEGIN {exit !(m < 150 && p < 150)}'; then
+        native_latency_verdict=PASS
+    else
+        native_latency_verdict=FAIL
+    fi
+else
+    native_median=
+    native_p95=
+    native_latency_verdict=NO_SAMPLES
+fi
+if ((${#clean_fallback_ms[@]} > 0)); then
+    fallback_median=$(median_ms "${clean_fallback_ms[@]}")
+    fallback_p95=$(p95_ms "${clean_fallback_ms[@]}")
+    if awk -v m="$fallback_median" -v p="$fallback_p95" 'BEGIN {exit !(m < 150 && p < 150)}'; then
+        fallback_latency_verdict=PASS
+    else
+        fallback_latency_verdict=FAIL
+    fi
+else
+    fallback_median=
+    fallback_p95=
+    fallback_latency_verdict=NO_SAMPLES
+fi
+if ((${#clean_by_shell[@]} > 0)); then
+    median=$(median_ms "${clean_by_shell[@]}")
+    p95=$(p95_ms "${clean_by_shell[@]}")
+else
+    median=
+    p95=
+fi
 if [[ -n "$median" && -n "$p95" ]] && awk -v m="$median" -v p="$p95" 'BEGIN {exit !(m < 150 && p < 150)}'; then
     latency_verdict=PASS
 else
@@ -409,6 +449,8 @@ else
 fi
 if ((alias_false_positives == 0)); then alias_verdict=PASS; else alias_verdict=FAIL; fi
 if ((watchdog_hits == 0)); then tty_verdict=PASS; else tty_verdict=FAIL; fi
+printf 'VERDICT\tlatency_native\tsamples=%s\tmedian_ms=%s\tp95_ms=%s\tthreshold=<150ms\t%s\n' "${#clean_native_ms[@]}" "$native_median" "$native_p95" "$native_latency_verdict"
+printf 'VERDICT\tlatency_fallback\tsamples=%s\tmedian_ms=%s\tp95_ms=%s\tthreshold=<150ms\t%s\n' "${#clean_fallback_ms[@]}" "$fallback_median" "$fallback_p95" "$fallback_latency_verdict"
 printf 'VERDICT\tlatency\tmedian_ms=%s\tp95_ms=%s\tthreshold=<150ms\t%s\n' "$median" "$p95" "$latency_verdict"
 printf 'VERDICT\talias_false_positives\tcount=%s\tthreshold=0\t%s\n' "$alias_false_positives" "$alias_verdict"
 printf 'VERDICT\tdev_tty_hangs\tcount=%s\tthreshold=0\t%s\n' "$watchdog_hits" "$tty_verdict"
