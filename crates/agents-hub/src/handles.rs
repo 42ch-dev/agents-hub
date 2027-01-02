@@ -207,7 +207,7 @@ impl FileId {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn observe(path: &Path) -> Option<Self> {
         Self::from_metadata(&fs::metadata(path).ok()?)
     }

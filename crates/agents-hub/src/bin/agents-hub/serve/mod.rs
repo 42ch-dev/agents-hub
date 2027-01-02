@@ -314,7 +314,7 @@ impl Server {
         Ok(json!({"reclaim": reclaim_view(&proof)}))
     }
 
-    async fn shutdown(&self) -> Result<(), CliError> {
+    async fn reclaim_sessions(&self) -> Result<agents_hub::ReclaimProof, Refused> {
         self.flush_all_session_frames().await;
         self.out.suppress();
         self.approvals.fail_all();
@@ -323,6 +323,13 @@ impl Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        result
+    }
+
+    async fn emit_closed(
+        &self,
+        result: Result<agents_hub::ReclaimProof, Refused>,
+    ) -> Result<(), CliError> {
         match result {
             Ok(proof) => {
                 let class = proof.class();
@@ -410,6 +417,7 @@ pub async fn run() -> Result<(), CliError> {
         }
     });
     let mut tasks = JoinSet::new();
+    let mut turn_tasks = JoinSet::new();
     let mut reap = tokio::time::interval(Duration::from_millis(250));
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = wait_for_shutdown();
@@ -432,7 +440,7 @@ pub async fn run() -> Result<(), CliError> {
                         Ok(line) => {
                             let line = line.trim();
                             if !line.is_empty() {
-                                handle_line(&server, line, &mut tasks);
+                                handle_line(&server, line, &mut tasks, &mut turn_tasks);
                             }
                         }
                         Err(_) => {
@@ -445,16 +453,28 @@ pub async fn run() -> Result<(), CliError> {
         }
         // Reap completed RPC tasks so a long-lived daemon stays bounded by concurrency.
         while tasks.try_join_next().is_some() {}
+        while turn_tasks.try_join_next().is_some() {}
     }
-    // Cancel in-flight RPCs (dropping any pending open_session also drops its
-    // process tree), then flush pending redaction carry, close tracked sessions
-    // and emit hub/closed.
+    // (a) Cancel non-turn RPCs (including session/open) so no new session can
+    // open while shutdown reclaims the fixed session set.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    server.shutdown().await
+    // (b) Reclaim sessions while turn tasks are still live: active turns observe
+    // cancellation instead of racing with an aborted stream producer.
+    let reclaimed = server.reclaim_sessions().await;
+    // (c) Cancel and drain turn RPCs before the final notification.
+    turn_tasks.abort_all();
+    while turn_tasks.join_next().await.is_some() {}
+    // (d) hub/closed must be the last message with no interleaved output.
+    server.emit_closed(reclaimed).await
 }
 
-fn handle_line(server: &Arc<Server>, line: &str, tasks: &mut JoinSet<()>) {
+fn handle_line(
+    server: &Arc<Server>,
+    line: &str,
+    tasks: &mut JoinSet<()>,
+    turn_tasks: &mut JoinSet<()>,
+) {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => {
@@ -510,9 +530,11 @@ fn handle_line(server: &Arc<Server>, line: &str, tasks: &mut JoinSet<()>) {
             return;
         }
     };
+    let is_turn = method == "session/turn";
     let method = method.to_owned();
     let server = Arc::clone(server);
-    tasks.spawn(async move {
+    let selected = if is_turn { turn_tasks } else { tasks };
+    selected.spawn(async move {
         let _permit = permit;
         let result = server.dispatch(&method, params).await;
         let _ = server.out.send_response(id, result).await;
