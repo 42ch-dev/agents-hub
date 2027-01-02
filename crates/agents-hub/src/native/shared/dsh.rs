@@ -854,7 +854,7 @@ async fn dump_dsh_catalog_with_budget(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn resolve_model(
     verified: &VerifiedRuntime,
     selection: Option<&ModelSelection>,
