@@ -66,7 +66,10 @@ const SEALED_OPTIONS: &[&str] = &[
 ];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
-const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
+const CONTROL_RESPONSE_BUDGET: Duration = Duration::from_secs(5);
+// Exceeds HANDSHAKE_BUDGET so close() does not falsely time out while an
+// in-flight StructuredShot spawn is finishing its handshake.
+const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(6);
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "claude host authentication is unavailable; log in with claude or configure credentials in claude's own host configuration or the caller environment";
 
 /// Driver for the supervised Claude Code CLI stream protocol.
@@ -444,6 +447,7 @@ async fn spawn_connected(
     config: LaunchConfig<'_>,
     pending_tree: Option<&StdMutex<Option<TreeGuard>>>,
     pending_client: Option<&StdMutex<Option<AsyncClient>>>,
+    reclaim: Option<&Arc<ReclaimCoordinator>>,
 ) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(config.executable.to_path_buf())
@@ -533,13 +537,19 @@ async fn spawn_connected(
             )
             .await;
             let primary = sdk_error(error).with_default_stage(FailureStage::Initialize);
-            return Err(match ensure_reclaimed(proof) {
+            return Err(match ensure_reclaimed(proof.clone()) {
                 Ok(()) => primary,
-                Err(reclaim) => Refused {
-                    source: Some(Box::new(primary)),
-                    ..reclaim
+                Err(err) => {
+                    if let Some(coordinator) = reclaim {
+                        coordinator.claim(async move { proof });
+                        let _ = coordinator.wait().await;
+                    }
+                    Refused {
+                        source: Some(Box::new(primary)),
+                        ..err
+                    }
+                    .with_stage(FailureStage::Reclaim)
                 }
-                .with_stage(FailureStage::Reclaim),
             });
         }
     };
@@ -576,13 +586,19 @@ async fn spawn_connected(
             // The client drops only after the tree reclaim has completed.
             let client = client.disarm();
             drop(client);
-            return Err(match ensure_reclaimed(proof) {
+            return Err(match ensure_reclaimed(proof.clone()) {
                 Ok(()) => primary,
-                Err(reclaim) => Refused {
-                    source: Some(Box::new(primary)),
-                    ..reclaim
+                Err(err) => {
+                    if let Some(coordinator) = reclaim {
+                        coordinator.claim(async move { proof });
+                        let _ = coordinator.wait().await;
+                    }
+                    Refused {
+                        source: Some(Box::new(primary)),
+                        ..err
+                    }
+                    .with_stage(FailureStage::Reclaim)
                 }
-                .with_stage(FailureStage::Reclaim),
             });
         }
     }
@@ -723,6 +739,7 @@ impl Driver for ClaudeDriver {
             },
             None,
             None,
+            None,
         )
         .await?;
         let evidence = tokio::time::timeout(
@@ -803,15 +820,29 @@ impl Driver for ClaudeDriver {
         let mcp_config_guard = match claude_mcp_config(&options.mcp_servers, &options.env)
             .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
         {
-            Some(config) => Some(write_private_mcp_config(&config)?),
+            Some(config) => Some(
+                tokio::task::spawn_blocking(move || write_private_mcp_config(&config))
+                    .await
+                    .map_err(|_| {
+                        Refused::from(Refusal::Internal).with_stage(FailureStage::SessionNew)
+                    })??,
+            ),
             None => None,
         };
-        let cwd = std::fs::canonicalize(&options.cwd).map_err(|_| {
-            Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
-        })?;
-        if !cwd.is_dir() {
-            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew));
-        }
+        let raw_cwd = options.cwd.clone();
+        let cwd = tokio::task::spawn_blocking(move || {
+            let cwd = std::fs::canonicalize(&raw_cwd).map_err(|_| {
+                Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
+            })?;
+            if !cwd.is_dir() {
+                return Err(
+                    Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
+                );
+            }
+            Ok(cwd)
+        })
+        .await
+        .map_err(|_| Refused::from(Refusal::Internal).with_stage(FailureStage::SessionNew))??;
         let observed = Capabilities {
             streaming: true,
             cancel: true,
@@ -862,6 +893,7 @@ impl Driver for ClaudeDriver {
                         enable_permission_routing: true,
                         enable_partial_messages: true,
                     },
+                    None,
                     None,
                     None,
                 )
@@ -1161,14 +1193,19 @@ fn process_output(
                     usage: state.usage,
                 }))
             } else if matches!(result.subtype, ResultSubtype::ErrorMaxTurns) {
-                if state.is_structured_shot && result.structured_output.is_none() {
-                    return Err(Refused {
-                        code: Refusal::ProtocolError,
-                        message: "claude structured output missing after max turns".to_owned(),
-                        source: None,
-                        prompt_dispatched: false,
-                    }
-                    .with_stage(FailureStage::Stream));
+                if state.is_structured_shot {
+                    let Some(value) = result.structured_output else {
+                        return Err(Refused {
+                            code: Refusal::ProtocolError,
+                            message: "claude structured output missing after max turns".to_owned(),
+                            source: None,
+                            prompt_dispatched: false,
+                        }
+                        .with_stage(FailureStage::Stream));
+                    };
+                    sink.push(TurnFrame::Text {
+                        delta: value.to_string(),
+                    })?;
                 }
                 Ok(ProcessAction::Done(TurnOutcome {
                     stop: StopReason::MaxTurns,
@@ -1280,6 +1317,44 @@ async fn interactive_permission_response(
     }
 }
 
+async fn wait_flag(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn send_control_response_bounded(
+    client: &mut AsyncClient,
+    response: ControlResponse,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    closed: &AtomicBool,
+    close_notify: &Notify,
+) -> Option<StreamPhase> {
+    let send = client.send_control_response(response);
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        () = wait_flag(closed, close_notify) => Some(StreamPhase::Closed),
+        () = wait_flag(cancel_requested, cancel_notify) => Some(StreamPhase::Cancelled),
+        result = tokio::time::timeout(CONTROL_RESPONSE_BUDGET, &mut send) => match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(StreamPhase::Done(Err(
+                sdk_error(error).with_default_stage(FailureStage::Stream)
+            ))),
+            Err(_) => Some(StreamPhase::Done(Err(
+                Refused::from(Refusal::Timeout).with_stage(FailureStage::Stream)
+            ))),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drain_stream(
     client: &mut AsyncClient,
@@ -1305,22 +1380,8 @@ async fn drain_stream(
         }
         let next = tokio::select! {
             biased;
-            () = async {
-                loop {
-                    close_notify.notified().await;
-                    if closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-            } => return StreamPhase::Closed,
-            () = async {
-                loop {
-                    cancel_notify.notified().await;
-                    if cancel_requested.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-            } => return StreamPhase::Cancelled,
+            () = wait_flag(closed, close_notify) => return StreamPhase::Closed,
+            () = wait_flag(cancel_requested, cancel_notify) => return StreamPhase::Cancelled,
             next = client.receive() => next,
         };
         match next {
@@ -1340,32 +1401,25 @@ async fn drain_stream(
                     }
                     let response = tokio::select! {
                         biased;
-                        () = async {
-                            loop {
-                                close_notify.notified().await;
-                                if closed.load(Ordering::Acquire) {
-                                    break;
-                                }
-                            }
-                        } => return StreamPhase::Closed,
-                        () = async {
-                            loop {
-                                cancel_notify.notified().await;
-                                if cancel_requested.load(Ordering::Acquire) {
-                                    break;
-                                }
-                            }
-                        } => return StreamPhase::Cancelled,
+                        () = wait_flag(closed, close_notify) => return StreamPhase::Closed,
+                        () = wait_flag(cancel_requested, cancel_notify) => return StreamPhase::Cancelled,
                         response = interactive_permission_response(
                             perm_req,
                             &req.request_id,
                             approval_handler,
                         ) => response,
                     };
-                    if let Err(error) = client.send_control_response(response).await {
-                        return StreamPhase::Done(Err(
-                            sdk_error(error).with_default_stage(FailureStage::Stream)
-                        ));
+                    if let Some(phase) = send_control_response_bounded(
+                        client,
+                        response,
+                        cancel_requested,
+                        cancel_notify,
+                        closed,
+                        close_notify,
+                    )
+                    .await
+                    {
+                        return phase;
                     }
                     continue;
                 }
@@ -1373,10 +1427,17 @@ async fn drain_stream(
                     Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
                     Ok(ProcessAction::Continue) => {}
                     Ok(ProcessAction::RespondControl(response)) => {
-                        if let Err(error) = client.send_control_response(response).await {
-                            return StreamPhase::Done(Err(
-                                sdk_error(error).with_default_stage(FailureStage::Stream)
-                            ));
+                        if let Some(phase) = send_control_response_bounded(
+                            client,
+                            response,
+                            cancel_requested,
+                            cancel_notify,
+                            closed,
+                            close_notify,
+                        )
+                        .await
+                        {
+                            return phase;
                         }
                     }
                     Err(error) => return StreamPhase::Done(Err(error)),
@@ -1391,9 +1452,21 @@ async fn drain_stream(
     }
 }
 
-async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
+async fn drain_until_result(
+    client: &mut AsyncClient,
+    closed: &AtomicBool,
+    close_notify: &Notify,
+) -> Result<(), Refused> {
     loop {
-        match client.receive().await {
+        if closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let next = tokio::select! {
+            biased;
+            () = wait_flag(closed, close_notify) => return Ok(()),
+            next = client.receive() => next,
+        };
+        match next {
             Ok(ClaudeOutput::Result(_)) => return Ok(()),
             Ok(ClaudeOutput::ControlRequest(req)) => {
                 if let ControlRequestPayload::CanUseTool(perm_req) = req.request
@@ -1401,10 +1474,13 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
                 {
                     let response =
                         permission_response(&perm_req, &req.request_id, PermissionMode::DenyAll);
-                    client
-                        .send_control_response(response)
-                        .await
-                        .map_err(sdk_error)?;
+                    let send = client.send_control_response(response);
+                    tokio::pin!(send);
+                    tokio::select! {
+                        biased;
+                        () = wait_flag(closed, close_notify) => return Ok(()),
+                        result = &mut send => result.map_err(sdk_error)?,
+                    }
                 }
             }
             Ok(_) => {}
@@ -1583,6 +1659,19 @@ impl ClaudeSession {
             .clone()
     }
 
+    fn take_client_for_reclaim(&self) -> Option<AsyncClient> {
+        // Never block indefinitely on `self.client` before starting tree
+        // reclaim: if an in-flight turn holds the client guard (for example on
+        // a wedged pipe), reclaiming the tree first unblocks it while the turn
+        // keeps the SDK client alive until drop.
+        match self.client.try_lock() {
+            Ok(mut guard) => guard
+                .take()
+                .or_else(|| lock_pending(&self.pending_client).take()),
+            Err(_) => lock_pending(&self.pending_client).take(),
+        }
+    }
+
     async fn run_turn(
         &self,
         prompt: ClaudePrompt,
@@ -1601,20 +1690,15 @@ impl ClaudeSession {
                     return Err(Refused::from(Refusal::HandleClosed)
                         .with_stage(FailureStage::PromptDispatch));
                 }
-                self.prompt_dispatched.store(true, Ordering::Release);
-                let close_wait = async {
-                    loop {
-                        self.close_notify.notified().await;
-                        if self.closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                    }
+                let dispatched = &self.prompt_dispatched;
+                let query = async {
+                    dispatched.store(true, Ordering::Release);
+                    client.query_stream(&prompt).await
                 };
-                let query = client.query_stream(&prompt);
                 tokio::pin!(query);
                 tokio::select! {
                     biased;
-                    () = close_wait => true,
+                    () = wait_flag(&self.closed, &self.close_notify) => true,
                     result = &mut query => {
                         result
                             .map_err(|error| {
@@ -1632,16 +1716,9 @@ impl ClaudeSession {
                     return Err(Refused::from(Refusal::HandleClosed)
                         .with_stage(FailureStage::PromptDispatch));
                 }
-                self.prompt_dispatched.store(true, Ordering::Release);
-                let close_wait = async {
-                    loop {
-                        self.close_notify.notified().await;
-                        if self.closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                    }
-                };
+                let dispatched = &self.prompt_dispatched;
                 let send = async {
+                    dispatched.store(true, Ordering::Release);
                     client.send(&input).await.map_err(|error| {
                         sdk_error(error)
                             .with_stage(FailureStage::PromptDispatch)
@@ -1651,7 +1728,7 @@ impl ClaudeSession {
                 tokio::pin!(send);
                 tokio::select! {
                     biased;
-                    () = close_wait => true,
+                    () = wait_flag(&self.closed, &self.close_notify) => true,
                     result = &mut send => {
                         result?;
                         false
@@ -1693,7 +1770,7 @@ impl ClaudeSession {
                         .interrupt()
                         .await
                         .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
-                    drain_until_result(client)
+                    drain_until_result(client, &self.closed, &self.close_notify)
                         .await
                         .map_err(|error| error.with_prompt_dispatched(true))
                 })
@@ -1702,7 +1779,7 @@ impl ClaudeSession {
                     Ok(Ok(())) => Ok(cancelled_outcome()),
                     Err(_) => {
                         self.closed.store(true, Ordering::Release);
-                        self.close_notify.notify_one();
+                        self.close_notify.notify_waiters();
                         Err(Refused::from(Refusal::Timeout)
                             .with_stage(FailureStage::Cancel)
                             .with_prompt_dispatched(true))
@@ -1728,10 +1805,7 @@ impl ClaudeSession {
             if self.reclaim.claimed() || self.reclaim.proof().is_some() {
                 true
             } else if let Some(tree) = tree_guard.take() {
-                let client = match self.client.lock().await.take() {
-                    Some(client) => Some(client),
-                    None => lock_pending(&self.pending_client).take(),
-                };
+                let client = self.take_client_for_reclaim();
                 self.start_tree_reclaim(tree, client, reason, abort);
                 true
             } else {
@@ -1742,7 +1816,9 @@ impl ClaudeSession {
             return None;
         }
         let proof = self.reclaim.wait().await;
-        let _ = self.client.lock().await.take();
+        if let Ok(mut guard) = self.client.try_lock() {
+            let _ = guard.take();
+        }
         let _ = lock_pending(&self.pending_client).take();
         Some(proof)
     }
@@ -1935,6 +2011,17 @@ impl Session for ClaudeSession {
                 drop_guard.armed = false;
                 return Err(error.with_default_stage(FailureStage::PromptDispatch));
             }
+            if let Some(proof) = self.reclaim.proof()
+                && ensure_reclaimed(&proof).is_err()
+            {
+                self.closed.store(true, Ordering::Release);
+                self.close_notify.notify_waiters();
+                drop(tree_guard);
+                drop_guard.armed = false;
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
+            }
             self.reclaim.reset();
             drop(tree_guard);
             let connected = match spawn_connected(
@@ -1955,11 +2042,19 @@ impl Session for ClaudeSession {
                 },
                 Some(&self.pending_tree),
                 Some(&self.pending_client),
+                Some(&self.reclaim),
             )
             .await
             {
                 Ok(connected) => connected,
                 Err(error) => {
+                    if matches!(
+                        error.code,
+                        Refusal::DescendantsAlive | Refusal::ReclaimUnverified
+                    ) {
+                        self.closed.store(true, Ordering::Release);
+                        self.close_notify.notify_waiters();
+                    }
                     drop_guard.armed = false;
                     return Err(error);
                 }
@@ -1976,10 +2071,7 @@ impl Session for ClaudeSession {
                 let started = if self.reclaim.claimed() || self.reclaim.proof().is_some() {
                     true
                 } else if let Some(tree) = pending_tree {
-                    let client = match self.client.lock().await.take() {
-                        Some(client) => Some(client),
-                        None => lock_pending(&self.pending_client).take(),
-                    };
+                    let client = self.take_client_for_reclaim();
                     self.start_tree_reclaim(
                         tree,
                         client,
@@ -1994,7 +2086,9 @@ impl Session for ClaudeSession {
                 drop_guard.armed = false;
                 if started {
                     let proof = self.reclaim.wait().await;
-                    let _ = self.client.lock().await.take();
+                    if let Ok(mut guard) = self.client.try_lock() {
+                        let _ = guard.take();
+                    }
                     let _ = lock_pending(&self.pending_client).take();
                     ensure_reclaimed(proof)?;
                 }
@@ -2031,6 +2125,13 @@ impl Session for ClaudeSession {
                 } else {
                     Ok(())
                 };
+                if reclaim_result.is_err() {
+                    // Retain the failed proof and close the session so a later
+                    // turn cannot reset the coordinator and spawn over live
+                    // descendants, and close() reports the real failure.
+                    self.closed.store(true, Ordering::Release);
+                    self.close_notify.notify_waiters();
+                }
                 let cancel_result = if let Err(reclaim) = &reclaim_result {
                     Err(Refused::from(reclaim.code)
                         .with_stage(FailureStage::Reclaim)
@@ -2133,7 +2234,7 @@ impl Session for ClaudeSession {
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
-        self.close_notify.notify_one();
+        self.close_notify.notify_waiters();
         let turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .ok();
@@ -2163,10 +2264,7 @@ impl Session for ClaudeSession {
                     ReclaimReason::Shutdown
                 };
                 if let Some(tree) = tree {
-                    let client = match self.client.lock().await.take() {
-                        Some(client) => Some(client),
-                        None => lock_pending(&self.pending_client).take(),
-                    };
+                    let client = self.take_client_for_reclaim();
                     self.start_tree_reclaim(tree, client, reason, abort);
                 } else if turning.is_some() {
                     // The turning lock was acquired, so no tree was ever spawned
@@ -2192,7 +2290,9 @@ impl Session for ClaudeSession {
             return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
         }
         let proof = self.reclaim.wait().await;
-        let _ = self.client.lock().await.take();
+        if let Ok(mut guard) = self.client.try_lock() {
+            let _ = guard.take();
+        }
         let _ = lock_pending(&self.pending_client).take();
         let _ = self.mcp_config_guard.lock().await.take();
         ensure_reclaimed(proof.clone())?;
@@ -2266,6 +2366,7 @@ mod tests {
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             },
+            None,
             None,
             None,
         )
@@ -2542,6 +2643,7 @@ exec sleep 15
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             },
+            None,
             None,
             None,
         )
@@ -3402,5 +3504,89 @@ exec sleep 15
         assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
         let invalid = super::validate_model_id("--dangerous").expect_err("invalid model");
         assert_eq!(invalid.code, Refusal::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_does_not_deadlock_when_client_mutex_is_held() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let _held_client = session.client.lock().await;
+        let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
+            .await
+            .expect("close must not deadlock on held client mutex")
+            .expect("close must reclaim tree immediately");
+        assert!(proof.pgid.is_some());
+        assert!(ensure_reclaimed(&proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_failed_reclaim_closes_session_and_retains_proof() {
+        let (root, session) =
+            structured_shot_session("#!/bin/sh\ntouch spawn-marker\nexec sleep 15\n").await;
+        let failed = ReclaimProof {
+            pgid: Some(4242),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "simulated survivor".to_owned(),
+            },
+        };
+        session.reclaim.claim(async move { failed });
+        let _ = session.reclaim.wait().await;
+
+        let mut sink = RecordingSink;
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "round 2",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            )
+            .await
+            .expect_err("failed reclaim proof must refuse next structured shot round");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(
+            !root.path().join("spawn-marker").exists(),
+            "failed reclaim proof must not be reset to spawn over live descendants"
+        );
+        let close_error = session
+            .close()
+            .await
+            .expect_err("close must report the retained failed reclaim proof");
+        assert_eq!(close_error.code, Refusal::ReclaimUnverified);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_until_result_exits_promptly_on_close() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
+        let trigger_closed = Arc::clone(&closed);
+        let trigger_notify = Arc::clone(&close_notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger_closed.store(true, Ordering::Release);
+            trigger_notify.notify_waiters();
+        });
+        let mut client_guard = session.client.lock().await;
+        let client = client_guard.as_mut().expect("fixture client");
+        let started = Instant::now();
+        drain_until_result(client, &closed, &close_notify)
+            .await
+            .expect("close returns promptly");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "drain_until_result stalled on close: {:?}",
+            started.elapsed()
+        );
+        drop(client_guard);
+        let proof = session.close().await.expect("close fixture");
+        assert!(ensure_reclaimed(&proof).is_ok());
     }
 }
