@@ -22,12 +22,12 @@ use crate::{
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
-    ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
-    InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams,
-    SessionPromptResult, SessionResumeParams,
+    ClientTimeouts, ContentBlock, Error as DshError, InitializeParams, InitializeResult, JsonRpcId,
+    JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams, SessionPromptResult,
+    SessionResumeParams,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -40,7 +40,9 @@ const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
+const DUMP_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_LINE_LEN: usize = 16 * 1024 * 1024;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -216,11 +218,29 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
         .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))
 }
 
+type DumpConfigCacheKey = (PathBuf, u64, u64, u64, i64, u32);
+type DumpConfigCache = Arc<
+    std::sync::Mutex<std::collections::HashMap<DumpConfigCacheKey, (Instant, (String, String))>>,
+>;
+
+fn dump_config_cache_key(verified: &VerifiedRuntime) -> DumpConfigCacheKey {
+    let id = verified.file_id;
+    (
+        verified.canonical.clone(),
+        id.dev,
+        id.ino,
+        id.size,
+        id.mtime_secs,
+        id.mtime_nanos,
+    )
+}
+
 /// Driver for the supervised DeepSeek Harness SDK protocol.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DshDriver {
     timeouts: Timeouts,
+    default_model_cache: DumpConfigCache,
 }
 
 impl Default for DshDriver {
@@ -235,6 +255,7 @@ impl DshDriver {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
+            default_model_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -246,7 +267,59 @@ impl DshDriver {
                 request: timeouts.request,
                 initialize: timeouts.initialize,
             },
+            default_model_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    fn cached_default_model(&self, verified: &VerifiedRuntime) -> Option<(String, String)> {
+        let key = dump_config_cache_key(verified);
+        let cache = self
+            .default_model_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(&key)
+            .filter(|(stored_at, _)| stored_at.elapsed() < DUMP_CONFIG_CACHE_TTL)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn cache_default_model(&self, verified: &VerifiedRuntime, pair: (String, String)) {
+        let key = dump_config_cache_key(verified);
+        let mut cache = self
+            .default_model_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(key, (Instant::now(), pair));
+    }
+
+    async fn resolve_model_cached(
+        &self,
+        verified: &VerifiedRuntime,
+        selection: Option<&ModelSelection>,
+    ) -> Result<(String, String), Refused> {
+        let caller_provider = selection
+            .and_then(|s| s.provider.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let caller_model = selection
+            .map(|s| s.model_id.trim())
+            .filter(|s| !s.is_empty());
+        if let (Some(provider), Some(model)) = (caller_provider, caller_model) {
+            return Ok((provider.to_owned(), model.to_owned()));
+        }
+        let (dumped_provider, dumped_model) = match self.cached_default_model(verified) {
+            Some(pair) => pair,
+            None => {
+                let pair = dump_dsh_default_model(verified).await?;
+                self.cache_default_model(verified, pair.clone());
+                pair
+            }
+        };
+        let provider = caller_provider
+            .map(str::to_owned)
+            .unwrap_or(dumped_provider);
+        let model = caller_model.map(str::to_owned).unwrap_or(dumped_model);
+        Ok((provider, model))
     }
 }
 
@@ -278,10 +351,88 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
+#[derive(Debug)]
+struct ClientNotification {
+    method: String,
+    payload: serde_json::Map<String, Value>,
+}
+
+enum ParsedFrame {
+    Response(JsonRpcResponse),
+    Request(deepseek_harness_sdk::IncomingRequest),
+    Notification(ClientNotification),
+}
+
 enum Incoming {
-    Frame(Value),
+    Frame { frame: ParsedFrame, byte_len: usize },
     Closed,
     Failed(Refused),
+}
+
+async fn read_json_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> Result<bool, Refused> {
+    buf.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| protocol_error("DSH stdout read failed"))?;
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let content_len = newline.unwrap_or(available.len());
+        if buf.len().saturating_add(content_len) > limit {
+            return Err(protocol_error("DSH JSON-RPC frame exceeds the byte limit"));
+        }
+        buf.extend_from_slice(&available[..content_len]);
+        let consume = newline.map_or(content_len, |idx| idx + 1);
+        reader.consume(consume);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+fn parse_incoming_frame(line: &[u8]) -> Result<ParsedFrame, Refused> {
+    let text = std::str::from_utf8(line)
+        .map_err(|_| protocol_error("DSH JSON-RPC frame is not valid UTF-8"))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| protocol_error("DSH JSON-RPC frame is malformed JSON"))?;
+    let Value::Object(mut map) = value else {
+        return Err(protocol_error("DSH JSON-RPC frame is not a JSON object"));
+    };
+    if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(protocol_error("invalid JSON-RPC version"));
+    }
+    let has_method = map.contains_key("method");
+    let has_id = map.contains_key("id");
+    if has_method && has_id {
+        let request: deepseek_harness_sdk::IncomingRequest =
+            serde_json::from_value(Value::Object(map))
+                .map_err(|_| protocol_error("invalid JSON-RPC request shape"))?;
+        Ok(ParsedFrame::Request(request))
+    } else if has_method {
+        let Some(Value::String(method)) = map.remove("method") else {
+            return Err(protocol_error("invalid JSON-RPC notification method"));
+        };
+        let payload = match map.remove("params") {
+            Some(Value::Object(params)) => params,
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(_) => return Err(protocol_error("invalid JSON-RPC notification params")),
+        };
+        Ok(ParsedFrame::Notification(ClientNotification {
+            method,
+            payload,
+        }))
+    } else {
+        let response: JsonRpcResponse = serde_json::from_value(Value::Object(map))
+            .map_err(|_| protocol_error("invalid JSON-RPC response shape"))?;
+        Ok(ParsedFrame::Response(response))
+    }
 }
 
 fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
@@ -517,6 +668,7 @@ async fn read_stdout_until_leader_exit(
     let mut read_done = false;
     let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
     let mut leader_exited_at: Option<Instant> = None;
+    let mut last_progress: Option<Instant> = None;
     loop {
         if status.is_none() {
             match tree.leader() {
@@ -538,8 +690,11 @@ async fn read_stdout_until_leader_exit(
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         }
-        if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
-            break;
+        if let Some(exited_at) = leader_exited_at {
+            let idle_since = last_progress.map_or(exited_at, |progress| progress.max(exited_at));
+            if idle_since.elapsed() >= LEADER_EXIT_DRAIN_BUDGET {
+                break;
+            }
         }
         tokio::select! {
             read = stdout.read(&mut buffer) => match read {
@@ -549,6 +704,7 @@ async fn read_stdout_until_leader_exit(
                         return (Err(()), Err(()));
                     }
                     output.extend_from_slice(&buffer[..count]);
+                    last_progress = Some(Instant::now());
                 }
                 Err(_) => return (Err(()), Err(())),
             },
@@ -698,6 +854,7 @@ async fn dump_dsh_catalog_with_budget(
     )
 }
 
+#[cfg(test)]
 async fn resolve_model(
     verified: &VerifiedRuntime,
     selection: Option<&ModelSelection>,
@@ -728,7 +885,7 @@ struct Client {
     stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
     timeouts: ClientTimeouts,
     next_id: u64,
-    notifications: std::collections::VecDeque<(deepseek_harness_sdk::Notification, usize)>,
+    notifications: std::collections::VecDeque<(ClientNotification, usize)>,
     retained_notification_bytes: usize,
     session_id: String,
     provider: String,
@@ -751,20 +908,34 @@ impl Client {
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let reader = AbortOnDrop::new(tokio::spawn(async move {
-            let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
             loop {
-                match transport.read_frame().await {
-                    Ok(Some(frame)) => {
-                        if tx.send(Incoming::Frame(frame)).await.is_err() {
-                            break;
+                match read_json_line_limited(&mut reader, &mut buf, MAX_LINE_LEN).await {
+                    Ok(true) => {
+                        let line = buf.trim_ascii();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let byte_len = line.len();
+                        match parse_incoming_frame(line) {
+                            Ok(frame) => {
+                                if tx.send(Incoming::Frame { frame, byte_len }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = tx.send(Incoming::Failed(error)).await;
+                                break;
+                            }
                         }
                     }
-                    Ok(None) => {
+                    Ok(false) => {
                         let _ = tx.send(Incoming::Closed).await;
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.send(Incoming::Failed(sdk_error(error))).await;
+                        let _ = tx.send(Incoming::Failed(error)).await;
                         break;
                     }
                 }
@@ -884,56 +1055,47 @@ impl Client {
         async {
             loop {
                 match self.incoming.recv().await {
-                    Some(Incoming::Frame(frame)) => {
-                        let frame_bytes = if capture_notifications {
-                            serde_json::to_vec(&frame)
-                                .map_err(|_| protocol_error("DSH notification frame size failed"))?
-                                .len()
-                        } else {
-                            0
-                        };
-                        if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                            return Err(protocol_error("invalid JSON-RPC version"));
+                    Some(Incoming::Frame {
+                        frame,
+                        byte_len: frame_bytes,
+                    }) => match frame {
+                        ParsedFrame::Response(response) if response.id == id => {
+                            return response_value(response);
                         }
-                        let incoming: IncomingFrame = serde_json::from_value(frame)
-                            .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?;
-                        match incoming {
-                            IncomingFrame::Response(response) if response.id == id => {
-                                return response_value(response);
-                            }
-                            IncomingFrame::Response(_) => return Err(protocol_error("unexpected DSH response id")),
-                            IncomingFrame::Request(request) => {
-                                let response = json!({"jsonrpc": "2.0", "id": request.id,
-                                    "error": {"code": -32601, "message": "client requests unsupported"}});
-                                let timeout = self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
-                                tokio::time::timeout(timeout, self.writer.write_frame(&response))
-                                    .await
-                                    .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
-                                    .map_err(sdk_error)?;
-                                return Err(protocol_error("runtime sent an unsupported client request"));
-                            }
-                            IncomingFrame::Notification(notification) => {
-                                if capture_notifications {
-                                    if self.notifications.len() >= MAX_RETAINED_NOTIFICATIONS {
-                                        return Err(protocol_error(
-                                            "DSH pre-response notification count limit exceeded",
-                                        ));
-                                    }
-                                    if self
-                                        .retained_notification_bytes
-                                        .saturating_add(frame_bytes)
-                                        > MAX_RETAINED_NOTIFICATION_BYTES
-                                    {
-                                        return Err(protocol_error(
-                                            "DSH pre-response notification byte limit exceeded",
-                                        ));
-                                    }
-                                    self.retained_notification_bytes += frame_bytes;
-                                    self.notifications.push_back((notification, frame_bytes));
+                        ParsedFrame::Response(_) => {
+                            return Err(protocol_error("unexpected DSH response id"));
+                        }
+                        ParsedFrame::Request(request) => {
+                            let response = json!({"jsonrpc": "2.0", "id": request.id,
+                                "error": {"code": -32601, "message": "client requests unsupported"}});
+                            let timeout = self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
+                            tokio::time::timeout(timeout, self.writer.write_frame(&response))
+                                .await
+                                .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
+                                .map_err(sdk_error)?;
+                            return Err(protocol_error("runtime sent an unsupported client request"));
+                        }
+                        ParsedFrame::Notification(notification) => {
+                            if capture_notifications {
+                                if self.notifications.len() >= MAX_RETAINED_NOTIFICATIONS {
+                                    return Err(protocol_error(
+                                        "DSH pre-response notification count limit exceeded",
+                                    ));
                                 }
+                                if self
+                                    .retained_notification_bytes
+                                    .saturating_add(frame_bytes)
+                                    > MAX_RETAINED_NOTIFICATION_BYTES
+                                {
+                                    return Err(protocol_error(
+                                        "DSH pre-response notification byte limit exceeded",
+                                    ));
+                                }
+                                self.retained_notification_bytes += frame_bytes;
+                                self.notifications.push_back((notification, frame_bytes));
                             }
                         }
-                    }
+                    },
                     Some(Incoming::Closed) | None => {
                         return Err(protocol_error("DSH transport closed"));
                     }
@@ -983,30 +1145,23 @@ impl Client {
         Ok(())
     }
 
-    async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
+    async fn next_event(&mut self) -> Result<Option<ClientNotification>, Refused> {
         if let Some((notification, bytes)) = self.notifications.pop_front() {
             self.retained_notification_bytes =
                 self.retained_notification_bytes.saturating_sub(bytes);
             return Ok(Some(notification));
         }
         match self.incoming.recv().await {
-            Some(Incoming::Frame(frame)) => {
-                if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                    return Err(protocol_error("invalid JSON-RPC version"));
-                }
-                match serde_json::from_value::<IncomingFrame>(frame)
-                    .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
+            Some(Incoming::Frame { frame, .. }) => match frame {
+                ParsedFrame::Notification(notification) => Ok(Some(notification)),
+                ParsedFrame::Response(response)
+                    if response.id == JsonRpcId::Number(self.next_id as i64) =>
                 {
-                    IncomingFrame::Notification(notification) => Ok(Some(notification)),
-                    IncomingFrame::Response(response)
-                        if response.id == JsonRpcId::Number(self.next_id as i64) =>
-                    {
-                        Err(protocol_error("duplicate or late response"))
-                    }
-                    IncomingFrame::Response(_) => Err(protocol_error("unexpected DSH response id")),
-                    IncomingFrame::Request(_) => Err(protocol_error("unexpected client request")),
+                    Err(protocol_error("duplicate or late response"))
                 }
-            }
+                ParsedFrame::Response(_) => Err(protocol_error("unexpected DSH response id")),
+                ParsedFrame::Request(_) => Err(protocol_error("unexpected client request")),
+            },
             Some(Incoming::Closed) | None => Ok(None),
             Some(Incoming::Failed(error)) => Err(self.classify_error(error).await),
         }
@@ -1247,7 +1402,14 @@ impl Driver for DshDriver {
                 ));
             }
             validate_transport(&catalog.transport)?;
-            dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await
+            let model_catalog = dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await?;
+            if let (Some(provider), Some(model)) = (
+                model_catalog.default_provider.clone(),
+                model_catalog.default_model.clone(),
+            ) {
+                self.cache_default_model(&verified, (provider, model));
+            }
+            Ok(model_catalog)
         }
         .await
         .map_err(|error| error.with_default_stage(FailureStage::Catalog))
@@ -1288,7 +1450,8 @@ impl Driver for DshDriver {
         let cwd = std::env::temp_dir();
         let session_id = mint_session_id()
             .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
-        let (resolved_provider, resolved_model) = resolve_model(&verified, None)
+        let (resolved_provider, resolved_model) = self
+            .resolve_model_cached(&verified, None)
             .await
             .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let connected = spawn_connected(
@@ -1414,7 +1577,8 @@ impl DshDriver {
             None => mint_session_id()
                 .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?,
         };
-        let (resolved_provider, resolved_model) = resolve_model(&verified, options.model.as_ref())
+        let (resolved_provider, resolved_model) = self
+            .resolve_model_cached(&verified, options.model.as_ref())
             .await
             .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let reasoning_effort = options.reasoning_effort.as_deref().or_else(|| {
@@ -1452,8 +1616,8 @@ impl DshDriver {
             }
             .await;
             if let Err(error) = result {
-                client.stop_stderr().await;
                 let proof = reclaim_tree(tree, reclaim_reason(&error), reclaim_abort(&error)).await;
+                client.stop_stderr().await;
                 drop(client);
                 return match ensure_reclaimed(proof) {
                     Ok(()) => Err(error),
@@ -1474,7 +1638,6 @@ impl DshDriver {
             cwd,
             session_id,
             initialized: AtomicBool::new(initialized),
-            resume_pending: AtomicBool::new(false),
             handle,
             capabilities,
             prompt_dispatched: AtomicBool::new(false),
@@ -1622,7 +1785,7 @@ struct SteerRequest {
 
 enum TurnStep {
     Steer,
-    Event(Result<Option<deepseek_harness_sdk::Notification>, Refused>),
+    Event(Result<Option<ClientNotification>, Refused>),
 }
 
 async fn dsh_content_blocks(
@@ -1746,10 +1909,9 @@ async fn run_turn(
             };
             match notification.method.as_str() {
                 "session.event" => {
-                    let event: deepseek_harness_sdk::SessionEventNotification = notification
-                        .session_event()
-                        .ok_or_else(|| protocol_error("invalid session event method"))?
-                        .map_err(|_| protocol_error("session event shape is invalid"))?;
+                    let event: deepseek_harness_sdk::SessionEventNotification =
+                        serde_json::from_value(Value::Object(notification.payload))
+                            .map_err(|_| protocol_error("session event shape is invalid"))?;
                     if event.session_id != session_id {
                         continue;
                     }
@@ -1765,10 +1927,9 @@ async fn run_turn(
                     }
                 }
                 "session.status" => {
-                    let status: deepseek_harness_sdk::SessionStatusNotification = notification
-                        .session_status()
-                        .ok_or_else(|| protocol_error("invalid session status method"))?
-                        .map_err(|_| protocol_error("session status shape is invalid"))?;
+                    let status: deepseek_harness_sdk::SessionStatusNotification =
+                        serde_json::from_value(Value::Object(notification.payload))
+                            .map_err(|_| protocol_error("session status shape is invalid"))?;
                     if status.session_id == session_id && status.status == "idle" && receipt_seen {
                         return Ok(TurnOutcome {
                             stop: StopReason::EndTurn,
@@ -1796,7 +1957,6 @@ pub struct DshSession {
     cwd: PathBuf,
     session_id: String,
     initialized: AtomicBool,
-    resume_pending: AtomicBool,
     handle: SessionHandle,
     capabilities: Capabilities,
     prompt_dispatched: AtomicBool,
@@ -1910,12 +2070,6 @@ impl DshSession {
                         })?;
                     self.initialized.store(true, Ordering::Release);
                 }
-                if self.resume_pending.load(Ordering::Acquire) {
-                    client.resume_session().await.map_err(|error| {
-                        error.with_default_stage(FailureStage::SessionNew)
-                    })?;
-                    self.resume_pending.store(false, Ordering::Release);
-                }
                 run_turn(
                     client,
                     content_blocks,
@@ -1971,6 +2125,7 @@ impl Session for DshSession {
                 Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
             );
         }
+        self.prompt_dispatched.store(false, Ordering::Release);
         let content =
             match request {
                 TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
@@ -2004,12 +2159,15 @@ impl Session for DshSession {
         self.fail_pending_steers().await;
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
+        let channel_closed = *self.closed_rx.borrow();
         let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
             Err(error) => Some(reclaim_reason(error)),
-            Ok(_) if cancelled_requested && !closed_requested => Some(ReclaimReason::Cancelled),
+            Ok(_) if cancelled_requested || closed_requested || channel_closed => {
+                Some(ReclaimReason::Cancelled)
+            }
             _ => None,
         };
         if let Some(reason) = close_reason {
@@ -2036,9 +2194,13 @@ impl Session for DshSession {
             }
             let cancel_result = match &turn_result {
                 Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
-                Ok(_) => Err(Refused::from(Refusal::InvalidInput)
-                    .with_stage(FailureStage::Cancel)
-                    .with_prompt_dispatched(prompt_dispatched)),
+                Ok(_) => Err(Refused::from(if closed_requested {
+                    Refusal::HandleClosed
+                } else {
+                    Refusal::InvalidInput
+                })
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(prompt_dispatched)),
                 Err(error) => Err(refused(error.code, error.message.clone())
                     .with_prompt_dispatched(error.prompt_dispatched)
                     .with_observed_codes(error)
@@ -2147,7 +2309,7 @@ impl Session for DshSession {
         self.closed_tx.send_replace(true);
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim))?;
+            .ok();
         if let Some(proof) = self.reclaim.proof() {
             return ensure_reclaimed(&proof).map(|()| proof);
         }
@@ -2162,7 +2324,23 @@ impl Session for DshSession {
             .ok_or_else(|| {
                 Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim)
             })?;
-        ensure_reclaimed(&proof)?;
+        let reclaim = ensure_reclaimed(&proof);
+        if self.cancel_requested.load(Ordering::Acquire) {
+            let mut slot = self.cancel_complete.lock().await;
+            if slot.is_none() {
+                *slot = Some(match &reclaim {
+                    Ok(()) => Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
+                    Err(error) => Err(refused(error.code, error.message.clone())
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Reclaim)),
+                });
+                self.cancel_done.notify_waiters();
+            }
+        }
+        reclaim?;
         Ok(proof)
     }
 }
@@ -2820,7 +2998,6 @@ EOF
             cwd: PathBuf::new(),
             session_id: "test-session".to_owned(),
             initialized: AtomicBool::new(false),
-            resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
             prompt_dispatched: AtomicBool::new(false),
@@ -2944,7 +3121,6 @@ for line in sys.stdin:
             cwd: PathBuf::new(),
             session_id: "test-session".to_owned(),
             initialized: AtomicBool::new(true),
-            resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
             prompt_dispatched: AtomicBool::new(false),
@@ -3053,14 +3229,22 @@ for line in sys.stdin:
             "method": "session.status",
             "params": {"sessionId": "s", "status": "busy"}
         });
+        let make_incoming = |value: Value| {
+            let bytes = serde_json::to_vec(&value).expect("serialize test frame");
+            let byte_len = bytes.len();
+            Incoming::Frame {
+                frame: parse_incoming_frame(&bytes).expect("parse test frame"),
+                byte_len,
+            }
+        };
         let (mut client, tx, _child) =
             notification_test_client(MAX_RETAINED_NOTIFICATIONS + 4).await;
         for _ in 0..=MAX_RETAINED_NOTIFICATIONS {
-            tx.send(Incoming::Frame(notification.clone()))
+            tx.send(make_incoming(notification.clone()))
                 .await
                 .expect("send notification");
         }
-        tx.send(Incoming::Frame(
+        tx.send(make_incoming(
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
         ))
         .await
@@ -3076,14 +3260,14 @@ for line in sys.stdin:
 
         let (mut client, tx, _child) = notification_test_client(2).await;
         let oversized = "x".repeat(MAX_RETAINED_NOTIFICATION_BYTES + 1);
-        tx.send(Incoming::Frame(json!({
+        tx.send(make_incoming(json!({
             "jsonrpc": "2.0",
             "method": "session.event",
             "params": {"sessionId": "s", "blob": oversized}
         })))
         .await
         .expect("send oversized notification");
-        tx.send(Incoming::Frame(
+        tx.send(make_incoming(
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
         ))
         .await
@@ -3287,7 +3471,6 @@ for line in sys.stdin:
             cwd: PathBuf::new(),
             session_id: "test-session".to_owned(),
             initialized: AtomicBool::new(true),
-            resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
             prompt_dispatched: AtomicBool::new(false),
@@ -3349,8 +3532,16 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn run_turn_and_steer_errors_carry_prompt_dispatch_stage() {
+        let make_incoming = |value: Value| {
+            let bytes = serde_json::to_vec(&value).expect("serialize test frame");
+            let byte_len = bytes.len();
+            Incoming::Frame {
+                frame: parse_incoming_frame(&bytes).expect("parse test frame"),
+                byte_len,
+            }
+        };
         let (mut client, tx, _child) = notification_test_client(4).await;
-        tx.send(Incoming::Frame(json!({
+        tx.send(make_incoming(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "error": {"code": -32042, "message": "peer text"}
@@ -3379,7 +3570,7 @@ for line in sys.stdin:
         assert!(error.prompt_dispatched);
 
         let (mut client, tx, _child) = notification_test_client(4).await;
-        tx.send(Incoming::Frame(json!({
+        tx.send(make_incoming(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "error": {"code": -32043, "message": "peer text"}
@@ -3404,8 +3595,16 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn request_failures_carry_operation_stages_and_protocol_codes() {
+        let make_incoming = |value: Value| {
+            let bytes = serde_json::to_vec(&value).expect("serialize test frame");
+            let byte_len = bytes.len();
+            Incoming::Frame {
+                frame: parse_incoming_frame(&bytes).expect("parse test frame"),
+                byte_len,
+            }
+        };
         let (mut client, tx, _child) = notification_test_client(4).await;
-        tx.send(Incoming::Frame(json!({
+        tx.send(make_incoming(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "error": {"code": -32041, "message": "initialize rejected"}
@@ -3541,5 +3740,126 @@ for line in sys.stdin:
             profile: None,
         });
         assert_eq!(timeout.code, Refusal::Timeout);
+    }
+
+    #[test]
+    fn parse_incoming_frame_rejects_malformed_and_non_utf8() {
+        for bad in [
+            b"{not-json".as_slice(),
+            b"\xff\xfe".as_slice(),
+            b"[]".as_slice(),
+            b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}".as_slice(),
+        ] {
+            let error = match parse_incoming_frame(bad) {
+                Ok(_) => panic!("malformed frame must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, Refusal::ProtocolError);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_reader_surfaces_malformed_json_and_non_utf8_as_protocol_error() {
+        for payload in ["{not-json\n", "\\377\\376\n"] {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '{payload}'; sleep 5")])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn malformed stdout peer");
+            let stdout = child.stdout.take().expect("stdout");
+            let stdin = child.stdin.take().expect("stdin");
+            let stderr = child.stderr.take().expect("stderr");
+            let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+                stderr,
+                Arc::clone(&stderr_tail),
+            )));
+            let mut client = Client::new(
+                stdout,
+                stdin,
+                stderr_task,
+                stderr_tail,
+                client_timeouts(Timeouts::default()),
+                "s",
+                "p",
+                "m",
+                None,
+            );
+            let error = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+                .await
+                .expect("reader must not hang on malformed line")
+                .expect_err("malformed line must return ProtocolError");
+            assert_eq!(error.code, Refusal::ProtocolError);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reclaims_tree_even_when_turning_lock_times_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "sleep-peer", "#!/bin/sh\nexec /bin/sleep 30\n");
+        let (spawned, stderr) = Supervisor::new()
+            .spawn_with_stderr(SpawnSpec {
+                program: verified.canonical.as_path(),
+                args: &[],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .expect("spawn sleep peer");
+        let (tree, pipes) = spawned.into_parts();
+        let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+            stderr,
+            Arc::clone(&stderr_tail),
+        )));
+        let client = Client::new(
+            pipes.stdout,
+            pipes.stdin,
+            stderr_task,
+            stderr_tail,
+            client_timeouts(Timeouts::default()),
+            "test-session",
+            "p",
+            "m",
+            None,
+        );
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let session = DshSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(Some(tree)),
+            cwd: dir.path().to_path_buf(),
+            session_id: "test-session".to_owned(),
+            initialized: AtomicBool::new(true),
+            handle: SessionHandle::mint(),
+            capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            reclaim: ReclaimCoordinator::new(),
+            active_turn: AtomicBool::new(true),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
+            cancel_done: Notify::new(),
+        };
+        let _held = session.turning.lock().await;
+        let proof = session
+            .close()
+            .await
+            .expect("close must still reclaim tree when turning lock times out");
+        ensure_reclaimed(&proof).expect("clean reclaim proof");
+        assert!(session.closed.load(Ordering::Acquire));
     }
 }
