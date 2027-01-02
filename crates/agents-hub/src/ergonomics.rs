@@ -493,7 +493,7 @@ impl AgentsHub {
         .await;
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
-            "discover",
+            "doctor",
             trace_entry.as_deref(),
             None,
             None,
@@ -804,6 +804,7 @@ pub(crate) fn combine_turn_close(
     }
 }
 
+const MAX_SCHEMA_DEPTH: usize = 64;
 const FORBIDDEN_KEYWORDS: [&str; 5] = ["$ref", "oneOf", "anyOf", "allOf", "const"];
 const PORTABLE_TYPES: [&str; 7] = [
     "object", "array", "string", "number", "integer", "boolean", "null",
@@ -818,10 +819,21 @@ const PORTABLE_TYPES: [&str; 7] = [
 /// `INVALID_INPUT` refusal naming the JSON pointer.
 ///
 /// # Errors
-/// Returns `INVALID_INPUT` when the schema leaves the portable subset.
+/// Returns `INVALID_INPUT` when the schema leaves the portable subset or exceeds
+/// the maximum nesting depth.
 pub fn validate_portable_output_schema(schema: &Value) -> Result<(), Refused> {
-    reject_forbidden_keywords(schema, "")?;
-    validate_schema_node(schema, "", true)
+    reject_forbidden_keywords(schema, "", 0)?;
+    validate_schema_node(schema, "", true, 0)
+}
+
+fn check_schema_depth(pointer: &str, depth: usize) -> Result<(), Refused> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(invalid_input(format!(
+            "portable output schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH}) at {}",
+            display_pointer(pointer)
+        )));
+    }
+    Ok(())
 }
 
 fn invalid_input(message: impl Into<String>) -> Refused {
@@ -840,11 +852,18 @@ fn display_pointer(pointer: &str) -> &str {
     if pointer.is_empty() { "/" } else { pointer }
 }
 
-fn reject_forbidden_keywords(value: &Value, pointer: &str) -> Result<(), Refused> {
+fn reject_forbidden_keywords(value: &Value, pointer: &str, depth: usize) -> Result<(), Refused> {
+    check_schema_depth(pointer, depth)?;
     let Some(object) = value.as_object() else {
         if let Some(entries) = value.as_array() {
             for (index, entry) in entries.iter().enumerate() {
-                reject_forbidden_keywords(entry, &join_pointer(pointer, &index.to_string()))?;
+                if entry.is_object() || entry.is_array() {
+                    reject_forbidden_keywords(
+                        entry,
+                        &join_pointer(pointer, &index.to_string()),
+                        depth + 1,
+                    )?;
+                }
             }
         }
         return Ok(());
@@ -854,10 +873,16 @@ fn reject_forbidden_keywords(value: &Value, pointer: &str) -> Result<(), Refused
         if key == "properties" {
             if let Some(properties) = child.as_object() {
                 for (name, schema) in properties {
-                    reject_forbidden_keywords(schema, &join_pointer(&child_pointer, name))?;
+                    reject_forbidden_keywords(
+                        schema,
+                        &join_pointer(&child_pointer, name),
+                        depth + 1,
+                    )?;
                 }
             } else {
-                reject_forbidden_keywords(child, &child_pointer)?;
+                if child.is_object() || child.is_array() {
+                    reject_forbidden_keywords(child, &child_pointer, depth + 1)?;
+                }
             }
             continue;
         }
@@ -872,11 +897,13 @@ fn reject_forbidden_keywords(value: &Value, pointer: &str) -> Result<(), Refused
         ) && let Some(schemas) = child.as_object()
         {
             for (name, schema) in schemas {
-                reject_forbidden_keywords(schema, &join_pointer(&child_pointer, name))?;
+                reject_forbidden_keywords(schema, &join_pointer(&child_pointer, name), depth + 1)?;
             }
             continue;
         }
-        reject_forbidden_keywords(child, &child_pointer)?;
+        if child.is_object() || child.is_array() {
+            reject_forbidden_keywords(child, &child_pointer, depth + 1)?;
+        }
     }
     Ok(())
 }
@@ -889,7 +916,13 @@ fn type_includes(type_value: Option<&Value>, wanted: &str) -> bool {
     }
 }
 
-fn validate_schema_node(value: &Value, pointer: &str, is_root: bool) -> Result<(), Refused> {
+fn validate_schema_node(
+    value: &Value,
+    pointer: &str,
+    is_root: bool,
+    depth: usize,
+) -> Result<(), Refused> {
+    check_schema_depth(pointer, depth)?;
     let Some(object) = value.as_object() else {
         return Err(invalid_input(format!(
             "schema node must be a JSON object at {}",
@@ -920,10 +953,10 @@ fn validate_schema_node(value: &Value, pointer: &str, is_root: bool) -> Result<(
         || object.contains_key("required")
         || object.contains_key("additionalProperties");
     if is_object || has_object_keywords {
-        validate_strict_object(object, pointer)?;
+        validate_strict_object(object, pointer, depth)?;
     }
     if let Some(items) = object.get("items") {
-        validate_schema_node(items, &join_pointer(pointer, "items"), false)?;
+        validate_schema_node(items, &join_pointer(pointer, "items"), false, depth + 1)?;
     }
     Ok(())
 }
@@ -964,7 +997,11 @@ fn validate_type_value(pointer: &str, type_value: &Value) -> Result<(), Refused>
     }
 }
 
-fn validate_strict_object(object: &Map<String, Value>, pointer: &str) -> Result<(), Refused> {
+fn validate_strict_object(
+    object: &Map<String, Value>,
+    pointer: &str,
+    depth: usize,
+) -> Result<(), Refused> {
     if !type_includes(object.get("type"), "object") {
         return Err(invalid_input(format!(
             "object schema must declare type \"object\" at {}",
@@ -1028,7 +1065,12 @@ fn validate_strict_object(object: &Map<String, Value>, pointer: &str) -> Result<
     }
     let properties_pointer = join_pointer(pointer, "properties");
     for (name, schema) in properties {
-        validate_schema_node(schema, &join_pointer(&properties_pointer, name), false)?;
+        validate_schema_node(
+            schema,
+            &join_pointer(&properties_pointer, name),
+            false,
+            depth + 1,
+        )?;
     }
     Ok(())
 }

@@ -1429,3 +1429,37 @@ fn portable_output_schema_requires_string_and_object_property_declarations() {
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
     }
 }
+
+#[test]
+fn portable_output_schema_bounds_nesting_depth() {
+    use agents_hub::{Refusal, validate_portable_output_schema};
+
+    let build_nested = |depth: usize| -> serde_json::Value {
+        let mut node = json!({"type": "string"});
+        for _ in 0..depth {
+            node = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child"],
+                "properties": {"child": node}
+            });
+        }
+        node
+    };
+
+    // Depth 64 has the leaf at depth 64 (root=0), which is within the bound.
+    validate_portable_output_schema(&build_nested(64)).expect("depth 64 must be accepted");
+
+    let too_deep = build_nested(65);
+    let error = validate_portable_output_schema(&too_deep).expect_err("depth 65 must fail");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
+    assert!(
+        error.message.contains("depth"),
+        "expected depth message: {}",
+        error.message
+    );
+
+    let very_deep = build_nested(256);
+    let error = validate_portable_output_schema(&very_deep).expect_err("depth 256 must fail");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
+}
