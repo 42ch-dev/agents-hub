@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2027-01-02
+
+### Dependencies
+
+- **deps:** Bump claude-codes from 2.1.358 to 2.1.359 ([#132](https://github.com/42ch-dev/agents-hub/pull/132))
+
+### Documentation
+
+- **readme:** Streamline human README and add For Agents docs index ([#146](https://github.com/42ch-dev/agents-hub/pull/146))
+
+### Workbench and examples
+
+- **workbench,dev,conformance:** Remediate audit T4 workbench, dev and conformance findings ([#149](https://github.com/42ch-dev/agents-hub/pull/149))
+
+### agents-hub
+
+- **core:** Harden contracts, hub lifecycle and shared sanitizer ([#148](https://github.com/42ch-dev/agents-hub/pull/148))
+- **cli:** Harden redact/serve bounds and protocol-safe redaction ([#150](https://github.com/42ch-dev/agents-hub/pull/150))
+- **supervise:** Harden reclaim coordination, trust and discovery ([#147](https://github.com/42ch-dev/agents-hub/pull/147))
+- **drivers:** Unify reclaim coordination and harden ACP and native driver contracts ([#152](https://github.com/42ch-dev/agents-hub/pull/152))
+- Remove hardcoded POSIX path assumptions for Windows CI ([#154](https://github.com/42ch-dev/agents-hub/pull/154))
+
+### agents-hub-nshm
+
+- **nshm:** Converge sanitizer, pin pump_frames and dedup discovery ([#151](https://github.com/42ch-dev/agents-hub/pull/151))
+
 ## [0.7.0] - 2026-12-31
 
 ### agents-hub
