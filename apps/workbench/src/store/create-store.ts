@@ -219,11 +219,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       return;
     }
     if (pendingCount < MAX_FRAMES) {
-      if (frameRing.length < MAX_FRAMES) {
-        frameRing.push(frame);
-      } else {
-        frameRing[(pendingStart + pendingCount) % MAX_FRAMES] = frame;
-      }
+      frameRing.push(frame);
       pendingCount += 1;
     } else {
       frameRing[pendingStart] = frame;

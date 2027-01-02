@@ -2139,19 +2139,19 @@ fn serve_concurrent_turns_do_not_starve_cancel_or_discover() {
         discover.get("result").is_some(),
         "hub/discover starved by 8 active turns: {discover}"
     );
-    for session_id in &sessions {
+    for (index, session_id) in sessions.iter().enumerate() {
         let cancel = serve.call("session/cancel", json!({"session": session_id}));
         assert_eq!(
             cancel["result"],
             json!({}),
-            "session/cancel starved for {session_id}: {cancel}"
+            "session/cancel starved for session #{index}: {cancel}"
         );
     }
-    for (session_id, turn_id) in &turn_ids {
+    for (index, (_session_id, turn_id)) in turn_ids.iter().enumerate() {
         let turn = serve.wait_response(turn_id, Duration::from_secs(10));
         assert_eq!(
             turn["result"]["stop"], "cancelled",
-            "turn for {session_id}: {turn}"
+            "turn for session #{index}: {turn}"
         );
     }
     let close = serve.call("hub/closeAll", json!({}));
