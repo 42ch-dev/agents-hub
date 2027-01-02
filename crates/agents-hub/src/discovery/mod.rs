@@ -1205,12 +1205,26 @@ mod tests {
         for dir in [&home, &exec_only, &case_dir] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
+        struct RestoreMode<'a>(&'a Path);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
         let hidden = exec_only.join("hidden-bin");
         std::fs::write(&hidden, b"#!/bin/sh\nexit 0\n").expect("write hidden");
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755))
             .expect("chmod hidden");
-        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o711))
-            .expect("chmod 0711");
+        // Mode 0o111 removes owner read bit so non-root read_dir hits PermissionDenied.
+        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o111))
+            .expect("chmod 0111");
+        let _restore = RestoreMode(&exec_only);
+        if ProbeEnv::current().uid != 0 {
+            let err =
+                std::fs::read_dir(&exec_only).expect_err("non-root read_dir on 0111 dir must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        }
 
         let lower = case_dir.join("casetool");
         std::fs::write(&lower, b"#!/bin/sh\nexit 0\n").expect("write lower");
@@ -1231,7 +1245,6 @@ mod tests {
         );
         let commands = vec!["hidden-bin".to_owned(), "CaseTool".to_owned()];
         let found = scan_path(&commands, &env, &[]).expect("scan_path");
-        let _ = std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o755));
 
         assert!(
             found.contains(&("hidden-bin".to_owned(), hidden)),
