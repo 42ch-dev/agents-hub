@@ -569,6 +569,8 @@ fn scan_path(
     {
         use std::collections::HashMap;
         let mut pending: HashMap<&OsStr, Vec<usize>> = HashMap::new();
+        #[cfg(target_os = "macos")]
+        let mut pending_lower: HashMap<String, Vec<&OsStr>> = HashMap::new();
         for (index, command) in commands.iter().enumerate() {
             if Path::new(command).is_absolute() {
                 let candidate = PathBuf::from(command.as_str());
@@ -576,32 +578,85 @@ fn scan_path(
                     resolved[index] = Some(candidate);
                 }
             } else {
-                pending.entry(OsStr::new(command)).or_default().push(index);
+                let key = OsStr::new(command);
+                pending.entry(key).or_default().push(index);
+                #[cfg(target_os = "macos")]
+                {
+                    let lower = command.to_ascii_lowercase();
+                    let names = pending_lower.entry(lower).or_default();
+                    if !names.contains(&key) {
+                        names.push(key);
+                    }
+                }
             }
         }
         for dir in dirs {
             if pending.is_empty() {
                 break;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                // Execute-only directories (e.g. 0711) permit stat(dir/cmd) without listing.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let matched: Vec<&OsStr> = pending
+                        .keys()
+                        .copied()
+                        .filter(|name| executable_candidate(&dir.join(name), &extensions))
+                        .collect();
+                    for name in matched {
+                        if let Some(indices) = pending.remove(name) {
+                            let candidate = dir.join(name);
+                            for index in indices {
+                                resolved[index] = Some(candidate.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if !pending.contains_key(name.as_os_str()) {
-                    continue;
-                }
-                let candidate = entry.path();
-                if !executable_candidate(&candidate, &extensions) {
-                    continue;
-                }
-                if let Some(indices) = pending.remove(name.as_os_str()) {
-                    for index in indices {
-                        resolved[index] = Some(candidate.clone());
+                if pending.contains_key(name.as_os_str()) {
+                    let candidate = entry.path();
+                    if !executable_candidate(&candidate, &extensions) {
+                        continue;
                     }
+                    if let Some(indices) = pending.remove(name.as_os_str()) {
+                        for index in indices {
+                            resolved[index] = Some(candidate.clone());
+                        }
+                    }
+                    if pending.is_empty() {
+                        break;
+                    }
+                    continue;
                 }
-                if pending.is_empty() {
-                    break;
+                // On case-insensitive APFS, confirm via stat(dir/cmd) so case-sensitive
+                // volumes never match a different-cased entry by mistake.
+                #[cfg(target_os = "macos")]
+                if let Some(utf8) = name.to_str()
+                    && let Some(candidates) = pending_lower.get(&utf8.to_ascii_lowercase())
+                {
+                    let matched: Vec<&OsStr> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|wanted| {
+                            pending.contains_key(wanted)
+                                && executable_candidate(&dir.join(wanted), &extensions)
+                        })
+                        .collect();
+                    for wanted in matched {
+                        if let Some(indices) = pending.remove(wanted) {
+                            let candidate = dir.join(wanted);
+                            for index in indices {
+                                resolved[index] = Some(candidate.clone());
+                            }
+                        }
+                    }
+                    if pending.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -1136,6 +1191,58 @@ mod tests {
                 (target.to_string_lossy().into_owned(), target),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_handles_execute_only_dirs_and_macos_case_insensitivity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let exec_only = temp.path().join("exec-only");
+        let case_dir = temp.path().join("case-dir");
+        for dir in [&home, &exec_only, &case_dir] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let hidden = exec_only.join("hidden-bin");
+        std::fs::write(&hidden, b"#!/bin/sh\nexit 0\n").expect("write hidden");
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hidden");
+        std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o711))
+            .expect("chmod 0711");
+
+        let lower = case_dir.join("casetool");
+        std::fs::write(&lower, b"#!/bin/sh\nexit 0\n").expect("write lower");
+        std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod lower");
+        let fs_is_case_insensitive = case_dir.join("CaseTool").exists();
+
+        let path_val = std::env::join_paths([&exec_only, &case_dir])
+            .expect("join")
+            .to_string_lossy()
+            .into_owned();
+        let env = ProbeEnv::new(
+            "/bin/sh",
+            &home,
+            ProbeEnv::current().uid,
+            Duration::from_secs(5),
+            std::collections::HashMap::from([("PATH".to_owned(), path_val)]),
+        );
+        let commands = vec!["hidden-bin".to_owned(), "CaseTool".to_owned()];
+        let found = scan_path(&commands, &env, &[]).expect("scan_path");
+        let _ = std::fs::set_permissions(&exec_only, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            found.contains(&("hidden-bin".to_owned(), hidden)),
+            "execute-only dir must resolve: {found:?}"
+        );
+        if fs_is_case_insensitive {
+            assert!(
+                found.contains(&("CaseTool".to_owned(), case_dir.join("CaseTool"))),
+                "case-insensitive FS must resolve CaseTool: {found:?}"
+            );
+        }
     }
 
     #[test]

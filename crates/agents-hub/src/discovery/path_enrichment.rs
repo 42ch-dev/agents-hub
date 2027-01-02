@@ -362,6 +362,17 @@ fn nvm_node_bin(nvm: &Path) -> PathBuf {
                 continue;
             }
         }
+        // Also support targets written relative to `$NVM_DIR` (e.g. `versions/node/v18.19.0`).
+        if let Some(next) = resolve_within_nvm(nvm, nvm, target) {
+            let bin = next.join("bin");
+            if bin.is_dir() {
+                return bin;
+            }
+            if next.is_file() {
+                current = next;
+                continue;
+            }
+        }
         break;
     }
 
@@ -425,6 +436,11 @@ mod tests {
         fs::write(nvm.join("alias/default"), "lts/*\n").expect("default lts alias");
         fs::write(nvm.join("alias/lts/*"), "lts/iron\n").expect("lts wildcard alias");
         fs::write(nvm.join("alias/lts/iron"), "1008.0.0\n").expect("lts iron alias");
+        assert_eq!(nvm_node_bin(&nvm), nested.join("bin"));
+
+        // `$NVM_DIR`-relative directory alias (e.g. `versions/node/v1008.0.0`).
+        fs::write(nvm.join("alias/default"), "versions/node/v1008.0.0\n")
+            .expect("nvm-dir-relative alias");
         assert_eq!(nvm_node_bin(&nvm), nested.join("bin"));
 
         // Escaping `$NVM_DIR` falls back to the highest installed version.

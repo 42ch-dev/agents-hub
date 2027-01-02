@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(
     feature = "omp-rpc",
     feature = "omp-structured-shot",
-    feature = "pi-rpc"
+    feature = "pi-rpc",
+    test
 ))]
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
