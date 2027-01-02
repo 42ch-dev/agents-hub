@@ -1,7 +1,7 @@
 //! Official Agent Client Protocol driver over a host-owned process tree.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1853,7 +1853,7 @@ impl Driver for AcpDriver {
         binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
         let mut deadlines = Deadlines::with_timeouts(self.timeouts);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
             runtime,

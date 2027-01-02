@@ -716,15 +716,11 @@ impl Redactor {
     fn new() -> Self {
         #[cfg(test)]
         ENV_SCANS.with(|count| count.set(count.get() + 1));
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            })
-            .unwrap_or_default();
+        let home = preferred_home(
+            std::env::var("HOME").ok(),
+            std::env::var("USERPROFILE").ok(),
+            cfg!(windows),
+        );
         let mut env_values: Vec<String> = std::env::vars()
             .filter(|(key, value)| {
                 !value.is_empty() && is_redactable_env_value(value) && is_sensitive_env_key(key)
@@ -1074,6 +1070,23 @@ impl Redactor {
             _ => {}
         }
     }
+}
+
+fn preferred_home(
+    home: Option<String>,
+    userprofile: Option<String>,
+    prefer_userprofile: bool,
+) -> String {
+    let (preferred, fallback) = if prefer_userprofile {
+        (userprofile, home)
+    } else {
+        (home, userprofile)
+    };
+    [preferred, fallback]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
 }
 
 fn is_redactable_env_value(value: &str) -> bool {
@@ -1455,6 +1468,38 @@ mod tests {
                 .map(|root| (*root).to_owned())
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn preferred_home_follows_platform_order_with_non_empty_fallback() {
+        let home = Some("/home/alice".to_owned());
+        let profile = Some(r"C:\Users\alice".to_owned());
+        assert_eq!(
+            preferred_home(home.clone(), profile.clone(), true),
+            r"C:\Users\alice"
+        );
+        assert_eq!(
+            preferred_home(home.clone(), profile.clone(), false),
+            "/home/alice"
+        );
+        assert_eq!(
+            preferred_home(None, profile.clone(), true),
+            r"C:\Users\alice"
+        );
+        assert_eq!(
+            preferred_home(Some(String::new()), profile.clone(), true),
+            r"C:\Users\alice"
+        );
+        assert_eq!(preferred_home(home.clone(), None, false), "/home/alice");
+        assert_eq!(
+            preferred_home(home, Some(String::new()), false),
+            "/home/alice"
+        );
+        assert_eq!(preferred_home(None, None, true), "");
+        assert_eq!(
+            preferred_home(Some(String::new()), Some(String::new()), false),
+            ""
+        );
     }
 
     #[test]

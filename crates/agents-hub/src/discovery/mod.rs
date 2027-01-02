@@ -778,9 +778,19 @@ mod tests {
         ] {
             assert!(!valid_command(command), "{command:?}");
         }
-        for command in ["codex", "/usr/bin/codex", "ke-tool.v2"] {
+        #[cfg(windows)]
+        for command in [r"dir\tool", r"..\escape"] {
+            assert!(!valid_command(command), "{command:?}");
+        }
+        #[cfg(not(windows))]
+        let legal_absolute = "/usr/bin/codex";
+        #[cfg(windows)]
+        let legal_absolute = r"C:\tools\codex.exe";
+        for command in ["codex", legal_absolute, "ke-tool.v2"] {
             assert!(valid_command(command), "{command:?}");
         }
+        #[cfg(windows)]
+        assert!(!valid_command("/usr/bin/codex"));
     }
 
     #[test]

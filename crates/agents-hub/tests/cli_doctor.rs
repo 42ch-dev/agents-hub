@@ -210,4 +210,13 @@ fn refusal_errors_are_sanitized() {
             assert!(!text.contains(&*home), "error output leaked the home path");
         }
     }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let profile = profile.to_string_lossy();
+        if !profile.is_empty() {
+            assert!(
+                !text.contains(&*profile),
+                "error output leaked the user profile path"
+            );
+        }
+    }
 }

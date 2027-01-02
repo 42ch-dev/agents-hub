@@ -1147,6 +1147,22 @@ impl RuntimeRegistry {
 #[cfg(test)]
 mod tests {
 
+    fn fixture_bin() -> std::path::PathBuf {
+        if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\fixture\bin")
+        } else {
+            std::path::PathBuf::from("/fixture/bin")
+        }
+    }
+
+    fn fixture_other() -> std::path::PathBuf {
+        if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\fixture\other")
+        } else {
+            std::path::PathBuf::from("/fixture/other")
+        }
+    }
+
     fn fixture_bindings() -> Vec<super::ProfileBinding> {
         vec![super::ProfileBinding {
             id: "agentic".to_owned(),
@@ -1222,8 +1238,6 @@ mod tests {
 
     #[test]
     fn registry_issue_reuses_identical_runtime_and_issues_new_when_any_field_differs() {
-        use std::path::PathBuf;
-
         use super::{
             CatalogBinding, CatalogSource, ClientInfo, FileId, RuntimeRegistry, Transport,
             VerifiedRuntime,
@@ -1235,7 +1249,7 @@ mod tests {
                 "fixture".to_owned(),
                 bindings(),
                 None,
-                PathBuf::from("/fixture/bin"),
+                fixture_bin(),
                 FileId {
                     dev: 1,
                     ino: 2,
@@ -1261,7 +1275,7 @@ mod tests {
         runtime.entry_id = "other".to_owned();
         cases.push(runtime);
         let mut runtime = base();
-        runtime.canonical = PathBuf::from("/fixture/other");
+        runtime.canonical = fixture_other();
         cases.push(runtime);
         let mut runtime = base();
         runtime.file_id = FileId {
@@ -1284,7 +1298,7 @@ mod tests {
             "fixture".to_owned(),
             bindings(),
             Some(catalog_binding),
-            PathBuf::from("/fixture/bin"),
+            fixture_bin(),
             runtime.file_id,
         )
         .expect("valid catalog runtime")

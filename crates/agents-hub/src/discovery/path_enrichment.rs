@@ -103,6 +103,7 @@ impl PathEnrichment {
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/opt/homebrew/sbin"),
         ]);
+        #[cfg(unix)]
         candidates.extend([
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
