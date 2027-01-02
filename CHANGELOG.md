@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2027-01-02
+
+### agents-hub-nshm
+
+- **drivers,nshm:** Drain pi RPC stderr on transport close and fix session/test races ([#162](https://github.com/42ch-dev/agents-hub/pull/162))
+
 ## [0.7.2] - 2027-01-02
 
 ### agents-hub
