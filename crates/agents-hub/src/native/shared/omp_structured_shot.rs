@@ -435,6 +435,10 @@ async fn write_prompt(
             }
             written += count;
         }
+        if bytes.is_empty() {
+            // An empty prompt is delivered when the caller drops stdin (EOF).
+            dispatched.store(true, Ordering::Release);
+        }
         Ok(())
     };
     tokio::pin!(write);
@@ -566,15 +570,54 @@ where
     deserializer.deserialize_option(OptCowVisitor)
 }
 
-#[derive(serde::Deserialize)]
 struct LineTag<'a> {
-    #[serde(
-        rename = "type",
-        default,
-        borrow,
-        deserialize_with = "deserialize_opt_cow_str"
-    )]
     kind: Option<Cow<'a, str>>,
+}
+
+impl<'de> serde::Deserialize<'de> for LineTag<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LineTagVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LineTagVisitor {
+            type Value = LineTag<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object NDJSON record")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut kind = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "type" {
+                        kind = map.next_value::<OptCowStr<'de>>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(LineTag { kind })
+            }
+        }
+
+        // Enforce JSON object shape; derived struct deserialization accepts arrays.
+        deserializer.deserialize_map(LineTagVisitor)
+    }
+}
+
+struct OptCowStr<'a>(Option<Cow<'a, str>>);
+
+impl<'de> serde::Deserialize<'de> for OptCowStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_opt_cow_str(deserializer).map(Self)
+    }
 }
 
 async fn read_transcript(
@@ -3308,6 +3351,13 @@ exec sleep 60
             serde_json::from_str(r#"{"type":"agent_\u0065nd"}"#).expect("escaped type");
         assert!(matches!(owned.kind, Some(Cow::Owned(ref s)) if s == "agent_end"));
 
+        for non_object in ["[]", r#"["agent_end"]"#, "123", r#""agent_end""#, "null"] {
+            assert!(
+                serde_json::from_str::<LineTag<'_>>(non_object).is_err(),
+                "non-object NDJSON record must be rejected: {non_object}"
+            );
+        }
+
         let mut child = tokio::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -3332,6 +3382,31 @@ exec sleep 60
         .expect("read transcript with escaped type fields");
         assert_eq!(yielded, Some(serde_json::json!({"ok": true})));
         assert!(agent_end);
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn empty_prompt_marks_prompt_dispatched() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
+        write_prompt(
+            &mut stdin,
+            "",
+            &cancel_requested,
+            &cancel_notify,
+            &dispatched,
+        )
+        .await
+        .expect("empty prompt write succeeds");
+        drop(stdin);
+        assert!(dispatched.load(Ordering::Acquire));
         let _ = child.wait().await;
     }
 }

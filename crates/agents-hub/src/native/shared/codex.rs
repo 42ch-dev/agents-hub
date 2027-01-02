@@ -506,8 +506,12 @@ impl Driver for CodexDriver {
         };
         let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let (spawn_mcp_config, session_mcp_config) =
-            if options.profile == SessionProfile::StructuredShot && options.resume.is_none() {
-                (None, mcp_config)
+            if options.profile == SessionProfile::StructuredShot {
+                if options.resume.is_none() {
+                    (None, mcp_config)
+                } else {
+                    (mcp_config.clone(), mcp_config)
+                }
             } else {
                 (mcp_config, None)
             };
