@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { effect } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
@@ -2079,6 +2080,8 @@ test("inspection selection disables console, permission and prompt for not-insta
       "send-button",
       "cancel-button",
       "prompt-input",
+      "steer-input",
+      "steer-send",
       "policy-none",
       "policy-allowAll",
       "policy-default",
@@ -3282,6 +3285,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   });
   store.selectInspection("grok");
   expect(store.frames()).toEqual([]);
+  expect(store.inspectorBinding()).toBe(null);
   expect(store.outcome()).toBe(null);
   expect(store.reclaim()).toBe(null);
   expect(store.openRefusal()).toBe(null);
@@ -6633,4 +6637,40 @@ test("track4 workbench fakes and binding flag rows align with real drivers", () 
   expect(ompPure.supportsModelSelection).toBe(false);
 
   expect(BINDING_FLAG_ROWS.map((row) => row.flag)).toContain("supportsPersistSession");
+});
+
+test("streaming 2000 frames coalesces into bounded window with preserved identity", async () => {
+  const emitted: FrameView[] = Array.from({ length: 2_000 }, (_, index) => ({
+    kind: "text",
+    seq: index + 1,
+    delta: `d-${index + 1}`,
+  }));
+  const session: FakeSession = {
+    turn: async (_request, onFrame) => {
+      for (const frame of emitted) onFrame?.(frame);
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
+  await store.openSession();
+  let tracking = true;
+  let updates = 0;
+  effect(() => {
+    store.frames();
+    if (tracking) updates += 1;
+  });
+  const started = Date.now();
+  await store.sendPrompt();
+  const elapsedMs = Date.now() - started;
+  tracking = false;
+  expect(store.outcome()?.stop.reason).toBe("end_turn");
+  expect(store.frames().length).toBe(500);
+  expect(store.frames()[0]).toBe(emitted[1_500]);
+  expect(store.frames()[499]).toBe(emitted[1_999]);
+  expect(store.frames().every((frame, index) => frame.seq === index + 1_501)).toBe(true);
+  // Expect initial effect run + reset + leading frame + coalesced tail batch (far fewer than 2000 updates).
+  expect(updates).toBeLessThan(10);
+  expect(elapsedMs).toBeLessThan(5_000);
+  store.dispose();
 });

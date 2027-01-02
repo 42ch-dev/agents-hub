@@ -334,6 +334,8 @@ async fn pump_frames<T>(
     tokio::pin!(abort_wait);
     let sleep = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now));
     tokio::pin!(sleep);
+    let poll_sleep = tokio::time::sleep(Duration::from_millis(10));
+    tokio::pin!(poll_sleep);
     let result = loop {
         if turn_started.load(Ordering::SeqCst)
             && !observed_clear.load(Ordering::SeqCst)
@@ -443,10 +445,14 @@ async fn pump_frames<T>(
                 },
                 None => approval_rx = None,
             },
-            _ = tokio::time::sleep(Duration::from_millis(10)),
+            _ = &mut poll_sleep,
                 if previous_dispatched && !observed_clear.load(Ordering::SeqCst) => {
                 if turn_started.load(Ordering::SeqCst) && !session.prompt_dispatched() {
                     observed_clear.store(true, Ordering::SeqCst);
+                } else {
+                    poll_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(10));
                 }
             }
             done = next_approval(&mut pending), if !pending.is_empty() => {

@@ -154,6 +154,90 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   let disposed = false, catalogToken = 0, probeToken = 0, discoverToken = 0;
   let openToken = 0, turnToken = 0, closeToken = 0, sessionModelsToken = 0, modelSwitchToken = 0;
   let approvalSettler: ((decision: ApprovalDecisionView) => void) | null = null;
+  let frameRing: FrameView[] = [], pendingStart = 0, pendingCount = 0;
+  let flushScheduled = false, batchWindowOpen = false, flushToken = 0;
+
+  function clearPendingFrames() {
+    frameRing = [];
+    pendingStart = 0;
+    pendingCount = 0;
+    flushScheduled = false;
+    batchWindowOpen = false;
+    flushToken += 1;
+  }
+
+  function flushFrames() {
+    flushScheduled = false;
+    batchWindowOpen = false;
+    if (pendingCount === 0) return;
+    const count = pendingCount;
+    const batch = new Array<FrameView>(count);
+    for (let index = 0; index < count; index += 1) {
+      batch[index] = frameRing[(pendingStart + index) % MAX_FRAMES];
+    }
+    pendingStart = 0;
+    pendingCount = 0;
+    frameRing.length = 0;
+    frames.update((previous) => {
+      if (batch.length >= MAX_FRAMES) return batch;
+      const overflow = previous.length + batch.length - MAX_FRAMES;
+      if (overflow <= 0) {
+        const next = previous.slice();
+        for (let index = 0; index < batch.length; index += 1) next.push(batch[index]);
+        return next;
+      }
+      const keep = previous.length - overflow;
+      const next = new Array<FrameView>(keep + batch.length);
+      for (let index = 0; index < keep; index += 1) next[index] = previous[overflow + index];
+      for (let index = 0; index < batch.length; index += 1) next[keep + index] = batch[index];
+      return next;
+    });
+  }
+
+  function enqueueFrame(frame: FrameView) {
+    if (!batchWindowOpen) {
+      // Commit the leading frame synchronously so callers observe it immediately,
+      // then coalesce subsequent frames from the same burst into one update.
+      batchWindowOpen = true;
+      frames.update((previous) => {
+        if (previous.length === 0) return [frame];
+        const keep = previous.length >= MAX_FRAMES ? MAX_FRAMES - 1 : previous.length;
+        const start = previous.length - keep;
+        const next = new Array<FrameView>(keep + 1);
+        for (let index = 0; index < keep; index += 1) next[index] = previous[start + index];
+        next[keep] = frame;
+        return next;
+      });
+      if (!flushScheduled) {
+        flushScheduled = true;
+        const scheduledToken = flushToken;
+        queueMicrotask(() => {
+          if (scheduledToken !== flushToken || disposed) return;
+          flushFrames();
+        });
+      }
+      return;
+    }
+    if (pendingCount < MAX_FRAMES) {
+      if (frameRing.length < MAX_FRAMES) {
+        frameRing.push(frame);
+      } else {
+        frameRing[(pendingStart + pendingCount) % MAX_FRAMES] = frame;
+      }
+      pendingCount += 1;
+    } else {
+      frameRing[pendingStart] = frame;
+      pendingStart = (pendingStart + 1) % MAX_FRAMES;
+    }
+    if (!flushScheduled) {
+      flushScheduled = true;
+      const scheduledToken = flushToken;
+      queueMicrotask(() => {
+        if (scheduledToken !== flushToken || disposed) return;
+        flushFrames();
+      });
+    }
+  }
 
   const busyTransition = () => sessionOpen() || opening() || closing();
   const alive = () => !disposed && !sessionOpen() && !opening() && !closing();
@@ -233,10 +317,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     probing.set(false); probe.set(null); probeRefusal.set(null);
     catalog.set(null); catalogRefusal.set(null); catalogLoading.set(false);
     customize.set(false); override.set(null);
-    capabilities.set(null); consoleCapabilities.set(null); capabilitySupport.set(null);
+    capabilities.set(null); inspectorBinding.set(null); consoleCapabilities.set(null); capabilitySupport.set(null);
     pureReasoningSupport.set(null); structuredShotSupport.set(null); supportedProfiles.set(null); capabilityError.set(null);
     consent.set(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
-    frames.set([]); outputSchema.set('{"type":"object"}'); instructions.set("");
+    clearPendingFrames(); frames.set([]); outputSchema.set('{"type":"object"}'); instructions.set("");
     settlePendingApproval();
     attachments.set([]); resumeToken.set(null); resumePrefill.set(null);
     sandboxPolicy.set(null); maxTurns.set(""); steerText.set(""); approvalTimeoutMs.set("");
@@ -551,7 +635,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const token = ++openToken;
     settlePendingApproval();
     resumeToken.set(null); opening.set(true); openRefusal.set(null); turnRefusal.set(null);
-    closeRefusal.set(null); outcome.set(null); reclaim.set(null); frames.set([]);
+    closeRefusal.set(null); outcome.set(null); reclaim.set(null); clearPendingFrames(); frames.set([]);
     sessionModelsToken += 1;
     const requestedProfile = profile(), adaptation = adaptationFor(discovery(), runtime.entry);
     const bindingCandidates = bindingsForProfile(adaptation, requestedProfile);
@@ -625,7 +709,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (requestedProfile === "agentic" && attachmentBlocks.length > 0) request.attachments = attachmentBlocks;
     const token = ++turnToken;
     settlePendingApproval();
-    sending.set(true); cancelling.set(false); turnRefusal.set(null); outcome.set(null); frames.set([]);
+    sending.set(true); cancelling.set(false); turnRefusal.set(null); outcome.set(null); clearPendingFrames(); frames.set([]);
     const activeSession = session;
     const onApproval = (approvalRequest: ApprovalRequestView): Promise<ApprovalDecisionView> => {
       if (disposed || token !== turnToken || session !== activeSession) return Promise.resolve({ kind: "cancel" });
@@ -636,13 +720,20 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     try {
       const result = await activeSession.turn(request, (frame) => {
         if (disposed || token !== turnToken) return;
-        frames.update((previous) => [...previous.slice(-(MAX_FRAMES - 1)), frame]);
+        enqueueFrame(frame);
       }, onApproval);
-      if (!disposed && token === turnToken && session === activeSession) outcome.set(result);
+      if (!disposed && token === turnToken && session === activeSession) {
+        flushFrames();
+        outcome.set(result);
+      }
     } catch (error) {
-      if (!disposed && token === turnToken && session === activeSession) turnRefusal.set(toRefusal(error));
+      if (!disposed && token === turnToken && session === activeSession) {
+        flushFrames();
+        turnRefusal.set(toRefusal(error));
+      }
     } finally {
       if (!disposed && token === turnToken && session === activeSession) {
+        flushFrames();
         settlePendingApproval(); readResumeToken(activeSession); sending.set(false);
       }
     }
@@ -717,6 +808,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     try {
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
+      flushFrames();
+      clearPendingFrames();
       turnToken += 1; sending.set(false); cancelling.set(false);
       if (session === activeSession) session = null;
       clearSessionModels();
@@ -730,6 +823,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function dispose() {
     disposed = true;
+    clearPendingFrames();
     settlePendingApproval();
     hubOpening = null;
     discoverToken += 1; catalogToken += 1; probeToken += 1; openToken += 1;

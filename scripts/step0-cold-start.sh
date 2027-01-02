@@ -42,8 +42,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 EOF
 
 echo "# cold-start baseline: runs=$RUNS warmup=$WARMUP nexus=$NEXUS_CHECKOUT"
-CARGO_TARGET_DIR="$WORK/target" cargo build --manifest-path "$WORK/Cargo.toml" --quiet
-BIN="$WORK/target/debug/step0-cold-start"
+CARGO_TARGET_DIR="$WORK/target" cargo build --manifest-path "$WORK/Cargo.toml" --release --quiet
+BIN="$WORK/target/release/step0-cold-start"
 
 FAILED=0
 

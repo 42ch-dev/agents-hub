@@ -210,15 +210,10 @@ impl LatencyState {
     }
 
     pub fn take(&self) -> Option<LatencyTurnView> {
-        let active = self.active.lock().expect("latency state poisoned").take()?;
-
-        if active.finished.is_none() {
-            self.active
-                .lock()
-                .expect("latency state poisoned")
-                .replace(active);
-            return None;
-        }
+        let mut guard = self.active.lock().expect("latency state poisoned");
+        guard.as_ref()?.finished?;
+        let active = guard.take()?;
+        drop(guard);
         let frames = active.measurement.frames(&active.acked);
         unregister_measurement(&self.session, &active.measurement);
         Some(LatencyTurnView {

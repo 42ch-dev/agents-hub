@@ -126,7 +126,9 @@ export function Console(props: { store: WorkbenchStore }) {
   }
 
   const contractControlsDisabled = () =>
-    store.sessionOpen() || store.opening() || store.closing();
+    consoleDisabled() || store.sessionOpen() || store.opening() || store.closing();
+  const steerDisabled = () =>
+    consoleDisabled() || store.closing() || store.consoleBinding()?.supportsSteering !== true;
 
   return (
     <View testID="console-card" style={[styles.card, consoleDisabled() && styles.cardDisabled]}>
@@ -708,7 +710,7 @@ export function Console(props: { store: WorkbenchStore }) {
         <Button
           testID="cancel-button"
           onPress={() => void store.cancelTurn()}
-          disabled={consoleDisabled() || !store.sending() || store.cancelling()}
+          disabled={consoleDisabled() || !store.sending() || store.cancelling() || store.closing()}
           style={styles.dangerButton}
           disabledStyle={styles.disabledStyle}
         >
@@ -732,14 +734,15 @@ export function Console(props: { store: WorkbenchStore }) {
           onChange={(event) => store.steerText.set(event.value)}
           onSubmit={() => void store.steer()}
           placeholder={t("console.steerPlaceholder")}
-          disabled={store.consoleBinding()?.supportsSteering !== true}
-          style={[styles.input, store.consoleBinding()?.supportsSteering !== true && styles.readOnlyInput]}
+          readonly={steerDisabled()}
+          disabled={steerDisabled()}
+          style={[styles.input, steerDisabled() && styles.readOnlyInput]}
           disabledStyle={styles.disabledInput}
         />
         <Button
           testID="steer-send"
           onPress={() => void store.steer()}
-          disabled={store.consoleBinding()?.supportsSteering !== true}
+          disabled={steerDisabled()}
           style={styles.button}
           disabledStyle={styles.disabledStyle}
         >

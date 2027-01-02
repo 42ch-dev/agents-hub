@@ -29,7 +29,7 @@ use views::{adaptation_view, model_catalog_view, probe_view, profile_binding_vie
 
 /// Maximum bytes accepted for one NDJSON request line.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum number of RPC requests dispatched concurrently.
+/// Maximum number of non-turn control RPC requests dispatched concurrently.
 const MAX_IN_FLIGHT_RPCS: usize = 8;
 /// Maximum number of sessions that may be open at once.
 const MAX_ACTIVE_SESSIONS: usize = 16;
@@ -54,7 +54,8 @@ pub struct Server {
     pub(crate) sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
     pub(crate) approvals: Arc<ApprovalChannel>,
     pub(crate) out: Out,
-    rpc_slots: Arc<Semaphore>,
+    control_rpc_slots: Arc<Semaphore>,
+    turn_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
     next_runtime: AtomicU64,
     next_session: AtomicU64,
@@ -75,7 +76,8 @@ impl Server {
             sessions: Mutex::new(HashMap::new()),
             approvals,
             out,
-            rpc_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS)),
+            control_rpc_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS)),
+            turn_slots: Arc::new(Semaphore::new(MAX_ACTIVE_SESSIONS)),
             session_slots: Arc::new(Semaphore::new(MAX_ACTIVE_SESSIONS)),
             next_runtime: AtomicU64::new(0),
             next_session: AtomicU64::new(0),
@@ -154,7 +156,7 @@ impl Server {
             "hub/inspectProfile" => self.hub_inspect_profile(&params),
             "hub/probeFor" => self.hub_probe_for(&params).await,
             "session/open" => self.session_open(&params).await,
-            "session/turn" => self.session_turn(&params).await,
+            "session/turn" => self.session_turn(params).await,
             "session/steer" => self.session_steer(&params).await,
             "session/cancel" => self.session_cancel(&params).await,
             "session/setModel" => self.session_set_model(&params).await,
@@ -518,7 +520,14 @@ fn handle_line(
         respond(tasks, server, Value::Null, Err(RpcError::InvalidRequest));
         return;
     }
-    let permit = match server.rpc_slots.clone().try_acquire_owned() {
+    let is_turn = method == "session/turn";
+    // Long-lived turns use their own semaphore so they never starve cancel/steer/close/discover.
+    let slots = if is_turn {
+        &server.turn_slots
+    } else {
+        &server.control_rpc_slots
+    };
+    let permit = match slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
             respond(
@@ -530,7 +539,6 @@ fn handle_line(
             return;
         }
     };
-    let is_turn = method == "session/turn";
     let method = method.to_owned();
     let server = Arc::clone(server);
     let selected = if is_turn { turn_tasks } else { tasks };

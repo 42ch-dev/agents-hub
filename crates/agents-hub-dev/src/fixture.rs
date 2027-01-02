@@ -487,6 +487,7 @@ impl Session for ScriptedSession {
             PermissionMode::AllowAll => "allow_all",
             PermissionMode::DenyAll => "deny_all",
             PermissionMode::Default => "default",
+            PermissionMode::Interactive => "interactive",
             _ => "default",
         });
         let plan = STATE.plan.lock().expect("script plan").clone();

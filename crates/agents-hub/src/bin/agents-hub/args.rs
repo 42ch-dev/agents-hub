@@ -128,10 +128,13 @@ fn parse_doctor(args: Vec<String>) -> Result<Command, CliError> {
             "--json" => parsed.json = true,
             "--probe" => parsed.probe = true,
             "--login-shell" => parsed.login_shell = true,
-            "--agent" => parsed.agent = Some(next_value(&mut iter, "--agent")?),
+            "--agent" => {
+                let value = next_non_empty(&mut iter, "--agent")?;
+                set_once(&mut parsed.agent, value, "--agent")?;
+            }
             "--extra-dir" => parsed
                 .extra_dirs
-                .push(PathBuf::from(next_value(&mut iter, "--extra-dir")?)),
+                .push(PathBuf::from(next_non_empty(&mut iter, "--extra-dir")?)),
             _ => return Err(CliError::usage("unknown option for doctor")),
         }
     }
@@ -364,6 +367,9 @@ mod tests {
                 extra_dirs: vec![PathBuf::from("/one"), PathBuf::from("/two")],
             })
         );
+        assert!(parse(strings(&["doctor", "--agent", " "])).is_err());
+        assert!(parse(strings(&["doctor", "--agent", "a", "--agent", "b"])).is_err());
+        assert!(parse(strings(&["doctor", "--extra-dir", " "])).is_err());
     }
 
     #[test]
