@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2027-01-02
+
+### agents-hub
+
+- **drivers:** Harden Codex, DSH and OMP lifecycle and eliminate redundant parse/spawn work ([#159](https://github.com/42ch-dev/agents-hub/pull/159))
+- **core:** Harden discovery, supervise, hub lifecycle and scan_path perf ([#156](https://github.com/42ch-dev/agents-hub/pull/156))
+- **drivers:** Harden ACP, Claude and Pi RPC cancel, close and reclaim paths ([#158](https://github.com/42ch-dev/agents-hub/pull/158))
+
+### agents-hub-nshm
+
+- **cli,nshm,workbench:** Isolate serve turn slots, optimize redact/workbench and strip release ([#157](https://github.com/42ch-dev/agents-hub/pull/157))
+
 ## [0.7.1] - 2027-01-02
 
 ### Dependencies
