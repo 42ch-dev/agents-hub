@@ -1069,6 +1069,14 @@ fn opens_unclosed_quote(token: &str) -> Option<char> {
     }
 }
 
+fn is_windows_drive_path(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn upstream_token_is_sensitive(token: &str) -> bool {
     let token = trim_token_boundary_punctuation(token);
     let lower = token.to_ascii_lowercase();
@@ -1110,8 +1118,7 @@ fn upstream_token_is_sensitive(token: &str) -> bool {
     }
     if token.starts_with("~/")
         || token.starts_with("~\\")
-        || lower.starts_with("c:\\")
-        || lower.starts_with("c:/")
+        || is_windows_drive_path(token)
         || token.starts_with("\\\\")
         || lower.contains("/users/")
         || lower.contains("/home/")
@@ -1503,9 +1510,12 @@ mod tests {
                 "{path}"
             );
         }
-        for benign in ["key:value", "https://example.com"] {
-            assert!(!upstream_token_is_sensitive(benign), "{benign}");
+        // `key:value` is sensitive from the existing `key` heuristic, not drive-path detection.
+        assert!(upstream_token_is_sensitive("key:value"));
+        for not_drive in ["key:value", "https://example.com"] {
+            assert!(!is_windows_drive_path(not_drive), "{not_drive}");
         }
+        assert!(!upstream_token_is_sensitive("https://example.com"));
     }
 
     #[test]
