@@ -501,15 +501,23 @@ async fn turn_stream_applies_bounded_backpressure_and_drops_turn_future() {
     );
     assert!(stream.buffered_frames() <= stream.capacity());
     wait_for_buffered(&stream, stream.capacity()).await;
-    let pushed = session.pushed.load(Ordering::SeqCst);
-    assert!(
-        pushed <= stream.capacity() + 1,
-        "producer ran ahead of the bounded buffer: {pushed}"
+    let expected_pushed = stream.capacity() + 1;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.pushed.load(Ordering::SeqCst) < expected_pushed {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("producer did not finish recording pushed frames");
+    assert_eq!(
+        session.pushed.load(Ordering::SeqCst),
+        expected_pushed,
+        "producer ran ahead of the bounded buffer"
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         session.pushed.load(Ordering::SeqCst),
-        pushed,
+        expected_pushed,
         "producer must pause while the consumer is not pulling frames"
     );
     assert!(stream.buffered_frames() <= stream.capacity());

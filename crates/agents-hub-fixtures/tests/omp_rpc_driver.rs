@@ -2686,6 +2686,13 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
     });
     let _ = wait_for_run_dir_marker(&dir, "fixture-prelude-done").await;
     let pids = read_pids(&dir);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !session.prompt_dispatched() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("prompt bytes did not begin reaching the pipe before cancel");
     session.cancel().await.expect("cancel stalled write");
     let error = turn
         .await

@@ -778,6 +778,15 @@ struct Process {
     stdout_eof: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassifyMode {
+    /// Only drain stderr once the child has reached a terminal state.
+    LivePeer,
+    /// Transport write failed or stdout/stdin closed; drain stderr up to the
+    /// budget even if `stdout_eof`/`waitid(WNOHANG)` has not observed exit yet.
+    TransportClosed,
+}
+
 impl Process {
     fn terminal_state(&mut self) -> bool {
         if self.stdout_eof.load(Ordering::Acquire) {
@@ -789,14 +798,20 @@ impl Process {
         )
     }
 
+    #[cfg(all(test, unix))]
     async fn classify(&mut self, error: Refused) -> Refused {
+        self.classify_with(error, ClassifyMode::LivePeer).await
+    }
+
+    async fn classify_with(&mut self, error: Refused, mode: ClassifyMode) -> Refused {
         if error.code != Refusal::ProtocolError {
             return error;
         }
-        // Only inspect stderr once the process has reached a terminal state;
-        // a live child returning a protocol error must not stall waiting for
-        // stderr or be reclassified by unrelated stderr text.
-        if !self.terminal_state() {
+        // Only inspect stderr once the process has reached a terminal state or
+        // the transport itself broke/closed; a live child returning a protocol
+        // error must not stall waiting for stderr or be reclassified by
+        // unrelated stderr text.
+        if mode == ClassifyMode::LivePeer && !self.terminal_state() {
             return error;
         }
         let drained = match self.stderr_task.as_mut().and_then(|task| task.handle_mut()) {
@@ -960,11 +975,17 @@ async fn write_command_with_dispatch(
     value: &Value,
     budget: Duration,
     dispatched: Option<&AtomicBool>,
-) -> Result<(), Refused> {
-    let mut buf = serde_json::to_vec(value)
-        .map_err(|_| protocol_error("pi RPC command cannot be serialized"))?;
+) -> Result<(), (Refused, ClassifyMode)> {
+    let mut buf = serde_json::to_vec(value).map_err(|_| {
+        (
+            protocol_error("pi RPC command cannot be serialized"),
+            ClassifyMode::LivePeer,
+        )
+    })?;
     buf.push(b'\n');
-    write_bytes(stdin, &buf, budget, dispatched).await
+    write_bytes(stdin, &buf, budget, dispatched)
+        .await
+        .map_err(|error| (error, ClassifyMode::TransportClosed))
 }
 
 async fn write_command(
@@ -972,29 +993,34 @@ async fn write_command(
     value: &Value,
     budget: Duration,
 ) -> Result<(), Refused> {
-    write_command_with_dispatch(stdin, value, budget, None).await
+    write_command_with_dispatch(stdin, value, budget, None)
+        .await
+        .map_err(|(error, _)| error)
 }
 
 async fn next_frame(
     frames: &mut mpsc::Receiver<FrameEvent>,
     deadline: Option<Instant>,
-) -> Result<Map<String, Value>, Refused> {
+) -> Result<Map<String, Value>, (Refused, ClassifyMode)> {
     let event = match deadline {
         Some(deadline) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
+                return Err((Refused::from(Refusal::Timeout), ClassifyMode::LivePeer));
             }
             tokio::time::timeout(remaining, frames.recv())
                 .await
-                .map_err(|_| Refused::from(Refusal::Timeout))?
+                .map_err(|_| (Refused::from(Refusal::Timeout), ClassifyMode::LivePeer))?
         }
         None => frames.recv().await,
     };
     match event {
         Some(FrameEvent::Frame(frame)) => Ok(frame),
-        Some(FrameEvent::Fatal(code)) => Err(Refused::from(code)),
-        Some(FrameEvent::Closed) | None => Err(protocol_error("pi RPC process closed its stdout")),
+        Some(FrameEvent::Fatal(code)) => Err((Refused::from(code), ClassifyMode::LivePeer)),
+        Some(FrameEvent::Closed) | None => Err((
+            protocol_error("pi RPC process closed its stdout"),
+            ClassifyMode::TransportClosed,
+        )),
     }
 }
 
@@ -1013,13 +1039,22 @@ async fn request(
     for (key, value) in extra {
         fields.insert(key, value);
     }
-    if let Err(error) = write_command(stdin, &Value::Object(fields), budget).await {
-        return Err(process.classify(error).await);
+    if let Err((error, mode)) =
+        write_command_with_dispatch(stdin, &Value::Object(fields), budget, None).await
+    {
+        return Err(process.classify_with(error, mode).await);
     }
     let deadline = Instant::now() + budget;
+    let mut mode = ClassifyMode::LivePeer;
     let result = async {
         loop {
-            let frame = next_frame(&mut process.frames, Some(deadline)).await?;
+            let frame = match next_frame(&mut process.frames, Some(deadline)).await {
+                Ok(frame) => frame,
+                Err((error, error_mode)) => {
+                    mode = error_mode;
+                    return Err(error);
+                }
+            };
             let Some(kind) = frame.get("type").and_then(Value::as_str) else {
                 return Err(protocol_error("pi RPC record type is missing or invalid"));
             };
@@ -1052,7 +1087,7 @@ async fn request(
     .await;
     match result {
         Ok(value) => Ok(value),
-        Err(error) => Err(process.classify(error).await),
+        Err(error) => Err(process.classify_with(error, mode).await),
     }
 }
 
@@ -1073,7 +1108,7 @@ async fn send_prompt(
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    if let Err(error) = write_command_with_dispatch(
+    if let Err((error, mode)) = write_command_with_dispatch(
         stdin,
         &Value::Object(fields),
         timeouts.command,
@@ -1081,12 +1116,13 @@ async fn send_prompt(
     )
     .await
     {
-        let error = process.classify(error).await;
+        let error = process.classify_with(error, mode).await;
         return Err(error
             .with_prompt_dispatched(dispatched.load(Ordering::Acquire))
             .with_default_stage(FailureStage::PromptDispatch));
     }
     let mut accepted = false;
+    let mut mode = ClassifyMode::LivePeer;
     let result = async {
         let ack_deadline = Instant::now() + timeouts.command;
         let mut turn_usage: Option<Usage> = None;
@@ -1094,7 +1130,13 @@ async fn send_prompt(
         let mut last_tool_output: HashMap<String, String> = HashMap::new();
         loop {
             let deadline = (!accepted).then_some(ack_deadline);
-            let frame = next_frame(&mut process.frames, deadline).await?;
+            let frame = match next_frame(&mut process.frames, deadline).await {
+                Ok(frame) => frame,
+                Err((error, error_mode)) => {
+                    mode = error_mode;
+                    return Err(error);
+                }
+            };
             let Some(kind) = frame.get("type").and_then(Value::as_str) else {
                 return Err(protocol_error("pi RPC record type is missing or invalid"));
             };
@@ -1342,7 +1384,7 @@ async fn send_prompt(
                 FailureStage::PromptDispatch
             };
             Err(process
-                .classify(error)
+                .classify_with(error, mode)
                 .await
                 .with_prompt_dispatched(true)
                 .with_default_stage(stage))
@@ -3606,6 +3648,52 @@ done
             "classify stalled on live process: {:?}",
             started.elapsed()
         );
+        assert_clean_proof(
+            &reclaim_process(
+                process,
+                ReclaimReason::Shutdown,
+                AbortObservation::NotRequested,
+            )
+            .await,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn classify_transport_closed_drains_stderr_before_terminal_state() {
+        let (_dir, _stdin, mut process) = spawn_script_process(
+            "#!/bin/sh\nprintf 'run pi /login to authenticate\\n' >&2\nexec sleep 10\n",
+        )
+        .await;
+        let has_stderr = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let empty = process
+                    .stderr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot()
+                    .is_empty();
+                if !empty {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(has_stderr.is_ok(), "stderr auth marker was not captured");
+        assert!(
+            !process.terminal_state(),
+            "child must still be non-terminal to exercise transport-closed path"
+        );
+        let live = process.classify(protocol_error("peer frame error")).await;
+        assert_eq!(live.code, Refusal::ProtocolError);
+        let closed = process
+            .classify_with(
+                protocol_error("pi RPC write failed"),
+                ClassifyMode::TransportClosed,
+            )
+            .await;
+        assert_eq!(closed.code, Refusal::HostAuthUnavailable);
         assert_clean_proof(
             &reclaim_process(
                 process,
