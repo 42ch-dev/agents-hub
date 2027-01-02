@@ -4,6 +4,7 @@
 //! process. Raw host records never become turn frames; only the final valid `yield`
 //! payload is emitted after a successful exit and clean reclaim.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -88,7 +89,6 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("quota exhausted", "quota_exceeded"),
     ("rate limit", "rate_limited"),
     ("too many requests", "rate_limited"),
-    ("quota", "rate_limited"),
     ("429", "rate_limited"),
     ("cost cap", "cost_cap"),
     ("budget exceeded", "cost_cap"),
@@ -415,12 +415,31 @@ async fn write_prompt(
     dispatched: &AtomicBool,
 ) -> Result<(), Refused> {
     let write = async {
-        dispatched.store(true, Ordering::Release);
-        stdin.write_all(prompt.as_bytes()).await.map_err(|_| {
-            protocol_error("omp headless prompt write failed")
-                .with_stage(FailureStage::PromptDispatch)
-                .with_prompt_dispatched(true)
-        })
+        let bytes = prompt.as_bytes();
+        let mut written = 0_usize;
+        while written < bytes.len() {
+            let count = stdin.write(&bytes[written..]).await.map_err(|_| {
+                protocol_error("omp headless prompt write failed")
+                    .with_stage(FailureStage::PromptDispatch)
+                    .with_prompt_dispatched(dispatched.load(Ordering::Acquire))
+            })?;
+            if count == 0 {
+                return Err(
+                    protocol_error("omp headless prompt write returned zero bytes")
+                        .with_stage(FailureStage::PromptDispatch)
+                        .with_prompt_dispatched(dispatched.load(Ordering::Acquire)),
+                );
+            }
+            if written == 0 {
+                dispatched.store(true, Ordering::Release);
+            }
+            written += count;
+        }
+        if bytes.is_empty() {
+            // An empty prompt is delivered when the caller drops stdin (EOF).
+            dispatched.store(true, Ordering::Release);
+        }
+        Ok(())
     };
     tokio::pin!(write);
     loop {
@@ -480,13 +499,13 @@ async fn next_line(
     }
 }
 
-fn parse_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
+fn parse_yield_details(frame: &mut serde_json::Map<String, Value>) -> Result<Value, Refused> {
     let details = frame
-        .get("result")
-        .and_then(|result| result.get("details"))
+        .get_mut("result")
+        .and_then(|result| result.get_mut("details"))
         .ok_or_else(|| protocol_error("omp headless yield is missing result.details"))?;
     let object = details
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| protocol_error("omp headless yield result.details is not an object"))?;
     if object.get("status").and_then(Value::as_str) != Some("success") {
         return Err(protocol_error(
@@ -503,9 +522,102 @@ fn parse_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, 
         ));
     }
     object
-        .get("data")
-        .cloned()
+        .remove("data")
         .ok_or_else(|| protocol_error("omp headless yield envelope is missing data"))
+}
+
+fn deserialize_opt_cow_str<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_str(self)
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(value)))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(value.to_owned())))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(value)))
+        }
+    }
+
+    deserializer.deserialize_option(OptCowVisitor)
+}
+
+struct LineTag<'a> {
+    kind: Option<Cow<'a, str>>,
+}
+
+impl<'de> serde::Deserialize<'de> for LineTag<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LineTagVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LineTagVisitor {
+            type Value = LineTag<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object NDJSON record")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut kind = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "type" {
+                        kind = map.next_value::<OptCowStr<'de>>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(LineTag { kind })
+            }
+        }
+
+        // Enforce JSON object shape; derived struct deserialization accepts arrays.
+        deserializer.deserialize_map(LineTagVisitor)
+    }
+}
+
+struct OptCowStr<'a>(Option<Cow<'a, str>>);
+
+impl<'de> serde::Deserialize<'de> for OptCowStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_opt_cow_str(deserializer).map(Self)
+    }
 }
 
 async fn read_transcript(
@@ -537,34 +649,35 @@ async fn read_transcript(
         }
         let text = std::str::from_utf8(&line)
             .map_err(|_| protocol_error("omp headless NDJSON is not UTF-8"))?;
-        let value: Value = serde_json::from_str(text)
+        let tag: LineTag<'_> = serde_json::from_str(text)
             .map_err(|_| protocol_error("omp headless NDJSON is malformed"))?;
-        let frame = value
-            .as_object()
-            .ok_or_else(|| protocol_error("omp headless NDJSON record is not an object"))?;
-        let frame_type = frame.get("type").and_then(Value::as_str);
         if agent_end {
-            if frame_type == Some("agent_start") {
+            if tag.kind.as_deref() == Some("agent_start") {
                 yielded = None;
                 agent_end = false;
             }
             continue;
         }
-        match frame_type {
+        match tag.kind.as_deref() {
             Some("agent_start") => {
                 yielded = None;
                 agent_end = false;
             }
-            Some("tool_execution_end")
-                if frame.get("toolName").and_then(Value::as_str) == Some("yield") =>
-            {
-                yielded = Some(
-                    if frame.get("isError").and_then(Value::as_bool) == Some(false) {
-                        parse_yield_details(frame)
-                    } else {
-                        Err(protocol_error("omp headless yield tool failed"))
-                    },
-                );
+            Some("tool_execution_end") => {
+                let mut value: Value = serde_json::from_str(text)
+                    .map_err(|_| protocol_error("omp headless NDJSON is malformed"))?;
+                let frame = value
+                    .as_object_mut()
+                    .ok_or_else(|| protocol_error("omp headless NDJSON record is not an object"))?;
+                if frame.get("toolName").and_then(Value::as_str) == Some("yield") {
+                    yielded = Some(
+                        if frame.get("isError").and_then(Value::as_bool) == Some(false) {
+                            parse_yield_details(frame)
+                        } else {
+                            Err(protocol_error("omp headless yield tool failed"))
+                        },
+                    );
+                }
             }
             Some("agent_end") => agent_end = true,
             _ => {}
@@ -880,6 +993,7 @@ impl Driver for OmpStructuredShotDriver {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Notify::new(),
+            cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             reclaim: ReclaimCoordinator::new(),
@@ -905,6 +1019,7 @@ fn probe_exit_refusal(code: Option<i32>) -> Refused {
 }
 
 async fn wait_for_exit(tree: &mut ProcessTree, deadline: Instant) -> Result<Option<i32>, Refused> {
+    let mut backoff = Duration::from_millis(2);
     loop {
         match tree.leader() {
             LeaderState::Exited(status) => return Ok(status.code()),
@@ -920,7 +1035,8 @@ async fn wait_for_exit(tree: &mut ProcessTree, deadline: Instant) -> Result<Opti
         if remaining.is_zero() {
             return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Startup));
         }
-        tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+        tokio::time::sleep(backoff.min(remaining)).await;
+        backoff = (backoff * 2).min(Duration::from_millis(25));
     }
 }
 
@@ -962,6 +1078,7 @@ pub struct OmpStructuredShotSession {
     cancel_requested: AtomicBool,
     prompt_dispatched: AtomicBool,
     cancel_notify: Notify,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<ProcessTree>>,
     reclaim: Arc<ReclaimCoordinator>,
@@ -988,13 +1105,13 @@ impl Drop for TurnDropGuard<'_> {
         let session = self.session;
         session.closed.store(true, Ordering::Release);
         session.active.store(false, Ordering::Release);
-        session.cancel_requested.store(false, Ordering::Release);
-        session.cancel_notify.notify_one();
+        session.cancel_notify.notify_waiters();
     }
 }
 
 impl OmpStructuredShotSession {
     async fn wait_for_exit(&self) -> Result<Option<i32>, Refused> {
+        let mut backoff = Duration::from_millis(2);
         loop {
             let state = {
                 let mut process = self.process.lock().await;
@@ -1010,7 +1127,8 @@ impl OmpStructuredShotSession {
                 }
                 Some(LeaderState::Alive) => {}
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(25));
         }
     }
 
@@ -1082,15 +1200,18 @@ impl OmpStructuredShotSession {
 
     async fn execute(&self, stdio: TreeStdio, prompt: &str) -> Result<String, Refused> {
         let TreeStdio { mut stdin, stdout } = stdio;
-        write_prompt(
-            &mut stdin,
-            prompt,
-            &self.cancel_requested,
-            &self.cancel_notify,
-            &self.prompt_dispatched,
-        )
-        .await?;
-        drop(stdin);
+        let write = async {
+            write_prompt(
+                &mut stdin,
+                prompt,
+                &self.cancel_requested,
+                &self.cancel_notify,
+                &self.prompt_dispatched,
+            )
+            .await?;
+            drop(stdin);
+            Ok::<_, Refused>(())
+        };
         let leader_exited_at = Mutex::new(None);
         let leader_notify = Notify::new();
         let read = read_transcript(
@@ -1108,10 +1229,15 @@ impl OmpStructuredShotSession {
             leader_notify.notify_one();
             Ok::<_, Refused>(code)
         };
-        let ((yielded, agent_end), code) =
-            tokio::try_join!(read, exit).map_err(|error| error.with_prompt_dispatched(true))?;
+        let ((), (yielded, agent_end), code) =
+            tokio::try_join!(write, read, exit).map_err(|error| {
+                let dispatched =
+                    error.prompt_dispatched || self.prompt_dispatched.load(Ordering::Acquire);
+                error.with_prompt_dispatched(dispatched)
+            })?;
+        let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
         outcome_for_exit(code, yielded, agent_end)
-            .map_err(|error| error.with_prompt_dispatched(true))
+            .map_err(|error| error.with_prompt_dispatched(dispatched))
     }
 
     async fn run_turn(
@@ -1141,43 +1267,50 @@ impl OmpStructuredShotSession {
             args.push(OsString::from(instructions));
         }
         args.extend(self.extra_args.iter().map(OsString::from));
-        let (stdio, stderr_state, stderr_task) = {
-            let mut process = self.process.lock().await;
-            if self.closed.load(Ordering::Acquire) {
-                return Err(
-                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
-                );
-            }
-            if self.cancel_requested.load(Ordering::Acquire) {
-                return Err(
-                    Refused::from(Refusal::Cancelled).with_stage(FailureStage::PromptDispatch)
-                );
-            }
-            self.registry
-                .revalidate(&self.runtime)
-                .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
-            self.reclaim.reset();
-            let (spawned, stderr) =
-                spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
-            let (tree, stdio) = spawned.into_parts();
-            let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
-            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
-                stderr,
-                Arc::clone(&stderr_state),
-            )));
-            #[cfg(test)]
-            if let Some(barrier) = &self.spawn_barrier {
-                *barrier.pgid.lock().expect("spawn pgid lock") = Some(tree.id().pgid);
-                barrier.spawned.notify_one();
-                barrier.release.notified().await;
-            }
-            *process = Some(tree);
-            #[cfg(test)]
-            if let Some(barrier) = &self.spawn_barrier {
-                barrier.published.notify_one();
-            }
-            (stdio, stderr_state, stderr_task)
-        };
+        let (stdio, stderr_state, stderr_task) =
+            {
+                let mut process = self.process.lock().await;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                if let Some(proof) = self.reclaim.proof()
+                    && ensure_reclaimed(&proof).is_err()
+                {
+                    self.closed.store(true, Ordering::Release);
+                    return Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                if self.cancel_requested.load(Ordering::Acquire) {
+                    return Err(
+                        Refused::from(Refusal::Cancelled).with_stage(FailureStage::PromptDispatch)
+                    );
+                }
+                self.registry
+                    .revalidate(&self.runtime)
+                    .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+                self.reclaim.reset();
+                let (spawned, stderr) =
+                    spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
+                let (tree, stdio) = spawned.into_parts();
+                let stderr_state = Arc::new(Mutex::new(StderrTail::new(MAX_STDERR_TAIL_BYTES)));
+                let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+                    stderr,
+                    Arc::clone(&stderr_state),
+                )));
+                #[cfg(test)]
+                if let Some(barrier) = &self.spawn_barrier {
+                    *barrier.pgid.lock().expect("spawn pgid lock") = Some(tree.id().pgid);
+                    barrier.spawned.notify_one();
+                    barrier.release.notified().await;
+                }
+                *process = Some(tree);
+                #[cfg(test)]
+                if let Some(barrier) = &self.spawn_barrier {
+                    barrier.published.notify_one();
+                }
+                (stdio, stderr_state, stderr_task)
+            };
         let result = self.execute(stdio, &task.prompt).await;
         #[cfg(test)]
         if let Some(barrier) = &self.execute_barrier {
@@ -1221,6 +1354,9 @@ impl OmpStructuredShotSession {
             append_stderr_diagnostic(error, &tail).with_default_stage(FailureStage::Stream)
         });
         let result = with_reclaim_verdict(result, &proof);
+        if ensure_reclaimed(&proof).is_err() {
+            self.closed.store(true, Ordering::Release);
+        }
         let cancelled = self.cancel_requested.load(Ordering::Acquire);
         let delta = match result {
             Ok(delta) if !cancelled => delta,
@@ -1238,8 +1374,12 @@ impl OmpStructuredShotSession {
             }
             Err(error) => return Err(error),
         };
-        sink.push(TurnFrame::Text { delta })
-            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+        let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
+        sink.push(TurnFrame::Text { delta }).map_err(|error| {
+            error
+                .with_default_stage(FailureStage::Stream)
+                .with_prompt_dispatched(dispatched)
+        })?;
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
             usage: None,
@@ -1292,13 +1432,13 @@ impl Session for OmpStructuredShotSession {
         };
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
+        *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let mut drop_guard = TurnDropGuard {
             session: self,
             armed: true,
         };
         let result = self.run_turn(task, sink).await;
-        self.active.store(false, Ordering::Release);
         let outcome = if self.cancel_requested.load(Ordering::Acquire) {
             match result {
                 Err(error) if error.code == Refusal::Cancelled => Ok(TurnOutcome {
@@ -1310,6 +1450,19 @@ impl Session for OmpStructuredShotSession {
         } else {
             result
         };
+        let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
+        let cancel_result = match &outcome {
+            Ok(turn_outcome) if turn_outcome.stop == StopReason::Cancelled => Ok(()),
+            Ok(_) => Err(Refused::from(Refusal::InvalidInput)
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(dispatched)),
+            Err(error) => Err(Refused::new(error.code, error.message.clone())
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(error)
+                .with_stage(FailureStage::Cancel)),
+        };
+        *self.cancel_complete.lock().await = Some(cancel_result);
+        self.active.store(false, Ordering::Release);
         drop_guard.armed = false;
         outcome
     }
@@ -1332,7 +1485,7 @@ impl Session for OmpStructuredShotSession {
         if let Some(barrier) = &self.execute_barrier {
             barrier.cancel_started.notify_one();
         }
-        self.cancel_notify.notify_one();
+        self.cancel_notify.notify_waiters();
         let proof = self
             .reclaim(ReclaimReason::Cancelled, AbortObservation::Requested)
             .await;
@@ -1340,7 +1493,10 @@ impl Session for OmpStructuredShotSession {
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Cancel))?;
-        Ok(())
+        match self.cancel_complete.lock().await.take() {
+            Some(result) => result,
+            None => Ok(()),
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -1355,7 +1511,7 @@ impl Session for OmpStructuredShotSession {
                 self.cancel_requested.store(true, Ordering::Release);
             }
         }
-        self.cancel_notify.notify_one();
+        self.cancel_notify.notify_waiters();
         let active =
             self.active.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire);
         let abort = if active {
@@ -1658,6 +1814,7 @@ exec sleep 60
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Notify::new(),
+            cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             reclaim: ReclaimCoordinator::new(),
@@ -3117,5 +3274,139 @@ exec sleep 60
         assert_eq!(auth.code, Refusal::HostAuthUnavailable);
         assert_eq!(auth.protocol_code(), Some(-32092));
         assert_eq!(auth.exit_code(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn failed_reclaim_closes_session_and_retains_proof_across_turns() {
+        let dir = TempDir::new().expect("temp dir");
+        let spawn_count = dir.path().join("spawns");
+        let script = format!(
+            "#!/bin/sh\necho x >> '{}'\ncat >/dev/null\nprintf '%s\\n' '{{\"type\":\"tool_execution_end\",\"toolName\":\"yield\",\"isError\":false,\"result\":{{\"details\":{{\"status\":\"success\",\"data\":{{\"ok\":true}}}}}}}}' '{{\"type\":\"agent_end\"}}'\n",
+            spawn_count.display()
+        );
+        let program = dir.path().join("omp");
+        std::fs::write(&program, script).expect("write script");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let mut session = test_session(dir.path(), None);
+        session.reclaim_proof_override = Some(ReclaimProof {
+            pgid: Some(999_999),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Alive {
+                survivors: vec![crate::supervise::Survivor {
+                    pid: 999_999,
+                    ppid: 1,
+                    comm: "synthetic".to_owned(),
+                }],
+            },
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "synthetic survivor".to_owned(),
+            },
+        });
+        let mut frames = Vec::new();
+        let task =
+            crate::StructuredShotTask::new("hi".to_owned(), serde_json::json!({"type": "object"}));
+        let first = session
+            .turn(TurnRequest::StructuredShot(task.clone()), &mut frames)
+            .await
+            .expect_err("failed reclaim must refuse turn 1");
+        assert_eq!(first.code, Refusal::DescendantsAlive);
+        assert!(session.closed.load(Ordering::Acquire));
+
+        let second = session
+            .turn(TurnRequest::StructuredShot(task), &mut frames)
+            .await
+            .expect_err("turn 2 must refuse with HandleClosed after failed reclaim");
+        assert_eq!(second.code, Refusal::HandleClosed);
+        let spawns = std::fs::read_to_string(&spawn_count).unwrap_or_default();
+        assert_eq!(spawns.lines().count(), 1, "turn 2 must not respawn");
+    }
+
+    #[test]
+    fn stderr_bare_quota_is_not_reclassified_as_rate_limited() {
+        let mut tail = StderrTail::default();
+        tail.push(b"disk quota exceeded on temporary volume");
+        let error = append_stderr_diagnostic(
+            refused(
+                Refusal::ProtocolError,
+                "omp headless request failed (exit 1)",
+            ),
+            &tail,
+        );
+        assert_ne!(error.code, Refusal::RateLimited);
+    }
+
+    #[tokio::test]
+    async fn line_tag_accepts_escaped_type_strings() {
+        let borrowed: LineTag<'_> =
+            serde_json::from_str(r#"{"type":"message_update"}"#).expect("unescaped type");
+        assert!(matches!(
+            borrowed.kind,
+            Some(Cow::Borrowed("message_update"))
+        ));
+
+        let owned: LineTag<'_> =
+            serde_json::from_str(r#"{"type":"agent_\u0065nd"}"#).expect("escaped type");
+        assert!(matches!(owned.kind, Some(Cow::Owned(ref s)) if s == "agent_end"));
+
+        for non_object in ["[]", r#"["agent_end"]"#, "123", r#""agent_end""#, "null"] {
+            assert!(
+                serde_json::from_str::<LineTag<'_>>(non_object).is_err(),
+                "non-object NDJSON record must be rejected: {non_object}"
+            );
+        }
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '{"type":"tool_execution_\u0065nd","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}' '{"type":"agent_\u0065nd"}'"#,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn escaped ndjson emitter");
+        let stdout = child.stdout.take().expect("stdout");
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let leader_exited_at = Mutex::new(None);
+        let leader_notify = Notify::new();
+        let (yielded, agent_end) = read_transcript(
+            stdout,
+            &cancel_requested,
+            &cancel_notify,
+            &leader_exited_at,
+            &leader_notify,
+        )
+        .await
+        .expect("read transcript with escaped type fields");
+        assert_eq!(yielded, Some(serde_json::json!({"ok": true})));
+        assert!(agent_end);
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn empty_prompt_marks_prompt_dispatched() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
+        write_prompt(
+            &mut stdin,
+            "",
+            &cancel_requested,
+            &cancel_notify,
+            &dispatched,
+        )
+        .await
+        .expect("empty prompt write succeeds");
+        drop(stdin);
+        assert!(dispatched.load(Ordering::Acquire));
+        let _ = child.wait().await;
     }
 }

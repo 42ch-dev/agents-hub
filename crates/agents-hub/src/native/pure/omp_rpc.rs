@@ -123,21 +123,19 @@ fn parse_session(state: &Value) -> Option<SessionSeal> {
     })
 }
 
-fn parse_model_list(
-    available_models: &Value,
-) -> (Option<Vec<Destination>>, Option<Vec<Value>>, bool) {
+fn parse_model_list(available_models: &Value) -> (Option<Vec<Destination>>, usize, bool) {
     let Some(list) = object(available_models)
         .and_then(|response| response.get("models"))
         .and_then(Value::as_array)
     else {
-        return (None, None, false);
+        return (None, 0, false);
     };
     if list.len() != 1 {
-        return (Some(Vec::new()), Some(list.clone()), false);
+        return (Some(Vec::new()), list.len(), false);
     }
     let parsed = readable_destination(&list[0]).map(|model| vec![model]);
     let unreadable = parsed.is_none();
-    (parsed, Some(list.clone()), unreadable)
+    (parsed, 1, unreadable)
 }
 
 /// Maps one `get_state` snapshot and one `get_available_models` response to
@@ -157,9 +155,9 @@ pub(crate) fn check_prelude(
     consent: &Destination,
 ) -> Result<Attestation, Refused> {
     let session = parse_session(state);
-    let (models, raw_list, unreadable) = parse_model_list(available_models);
+    let (models, list_len, unreadable) = parse_model_list(available_models);
     let attestation = Attestation { session, models };
-    let sole_differs_or_unreadable = raw_list.as_ref().is_some_and(|list| list.len() == 1);
+    let sole_differs_or_unreadable = list_len == 1;
     match attestation.check_prelude(consent) {
         Ok(()) => Ok(attestation),
         Err(error)
@@ -231,6 +229,9 @@ pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
     let raw = serde_json::to_string(&frame).map_err(|_| Refusal::InvalidInput)?;
     if !raw.starts_with('{') {
         return Err(Refusal::InvalidInput.into());
+    }
+    if !raw.as_bytes().contains(&b'@') {
+        return Ok(raw);
     }
     let message = escape_at(&raw);
     if message.contains('@') {

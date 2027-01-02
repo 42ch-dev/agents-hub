@@ -269,3 +269,38 @@ async fn direct_sessions_reject_zero_session_timeout_before_spawn() {
     assert_eq!(error.code, Refusal::InvalidInput);
     assert!(!fixture.caller.join("spawned").exists());
 }
+
+#[tokio::test]
+async fn large_prompt_and_stdout_do_not_deadlock() {
+    // Emit >128 KiB of NDJSON noise before reading stdin; sequential write-then-read
+    // deadlocks once both OS pipe buffers fill.
+    let noise_script = r#"#!/bin/sh
+pad=$(printf '%0*d' 2048 0)
+i=0
+while [ "$i" -lt 80 ]; do
+  printf '{"type":"message_update","pad":"%s"}\n' "$pad"
+  i=$((i + 1))
+done
+cat >/dev/null
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}' '{"type":"agent_end"}'
+"#;
+    let fixture = Fixture::new(noise_script);
+    let session = fixture.open().await;
+    let mut recorder = Recorder::default();
+    let large_prompt = "x".repeat(160 * 1024);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                large_prompt,
+                json!({"type": "object"}),
+            )),
+            &mut recorder,
+        ),
+    )
+    .await
+    .expect("large bidirectional prompt/stdout must not deadlock")
+    .expect("turn outcome");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close");
+}

@@ -225,18 +225,17 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
             source: None,
             prompt_dispatched: false,
         },
-        _ if stage == "thread/resume" => Refused {
-            code: Refusal::CapabilityUnproven,
-            message: format!("Codex {stage} failed"),
-            source: None,
-            prompt_dispatched: false,
-        },
         _ => {
             let structured =
                 codex_error_info_from_error(&error).and_then(|info| codex_error_code(&info));
+            let default_code = if stage == "thread/resume" {
+                Refusal::CapabilityUnproven
+            } else {
+                Refusal::ProtocolError
+            };
             upstream_refusal_for(
-                structured.unwrap_or(Refusal::ProtocolError),
-                Refusal::ProtocolError,
+                structured.unwrap_or(default_code),
+                default_code,
                 &format!("Codex {stage} failed"),
                 &codex_error_message(&error),
             )
@@ -498,15 +497,24 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let mcp_config = codex_mcp_config(&options.mcp_servers, &options.env)?;
-        let thread_config = mcp_config.clone();
         let observed = Capabilities {
             streaming: true,
             cancel: true,
             permission_policy: true,
-            mcp_injection: thread_config.is_some(),
+            mcp_injection: mcp_config.is_some(),
             resume: options.resume.is_some(),
         };
         let capabilities = support_levels().narrowed(&observed).to_capabilities();
+        let (spawn_mcp_config, session_mcp_config) =
+            if options.profile == SessionProfile::StructuredShot {
+                if options.resume.is_none() {
+                    (None, mcp_config)
+                } else {
+                    (mcp_config.clone(), mcp_config)
+                }
+            } else {
+                (mcp_config, None)
+            };
         let connected = spawn_connected(
             runtime,
             registry,
@@ -514,7 +522,7 @@ impl Driver for CodexDriver {
             options.permission_mode,
             options.model.as_ref(),
             options.resume.as_deref(),
-            mcp_config,
+            spawn_mcp_config,
             options.profile,
             options.binding.as_deref(),
             options.sandbox_policy,
@@ -535,7 +543,7 @@ impl Driver for CodexDriver {
             cwd: options.cwd.clone(),
             model: AsyncMutex::new(options.model.clone()),
             reasoning_effort: options.reasoning_effort.clone(),
-            mcp_config: thread_config,
+            mcp_config: session_mcp_config,
             handle: SessionHandle::mint(),
             capabilities,
             closed: AtomicBool::new(false),
@@ -552,6 +560,8 @@ impl Driver for CodexDriver {
             reclaim: ReclaimCoordinator::new(),
             pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
+            steer_in_flight: AtomicBool::new(false),
+            steer_poisoned: AtomicBool::new(false),
         }) as Box<dyn Session>)
     }
 }
@@ -737,71 +747,75 @@ pub(crate) async fn spawn_connected(
         let effective_model = model;
 
         // A timed-out start or resume may already have created/loaded a thread, so
-        // never retry either call.
-        let (thread_id, thread_provider) = if let Some(token) = resume {
-            let resumed = tokio::time::timeout(
-                HANDSHAKE_REQUEST_BUDGET,
-                client.thread_resume(&ThreadResumeParams {
-                    thread_id: token.to_owned(),
-                    cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(approval_policy(mode)),
-                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
-                    model: effective_model.map(|selection| selection.model_id.clone()),
-                    model_provider: effective_model
-                        .and_then(|selection| selection.provider.clone()),
-                    service_tier: effective_model
-                        .and_then(|selection| selection.service_tier.clone()),
-                    sandbox: thread_sandbox(mode, sandbox_policy),
-                    developer_instructions: instructions.map(str::to_owned),
-                    config: mcp_config,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
-            .map_err(|error| thread_error("thread/resume", error))?;
-            let thread_provider = resumed.model_provider.clone();
-            let thread_id = checked_thread(
-                "thread/resume",
-                resumed.thread.id,
-                &resumed.model,
-                &resumed.model_provider,
-                effective_model,
-                Some(token),
-            )?;
-            (thread_id, thread_provider)
-        } else {
-            let started = tokio::time::timeout(
-                HANDSHAKE_REQUEST_BUDGET,
-                client.thread_start(&ThreadStartParams {
-                    cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(approval_policy(mode)),
-                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
-                    model: effective_model.map(|selection| selection.model_id.clone()),
-                    model_provider: effective_model
-                        .and_then(|selection| selection.provider.clone()),
-                    service_tier: effective_model
-                        .and_then(|selection| selection.service_tier.clone()),
-                    sandbox: thread_sandbox(mode, sandbox_policy),
-                    developer_instructions: instructions.map(str::to_owned),
-                    config: mcp_config,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
-            .map_err(|error| thread_error("thread/start", error))?;
-            let thread_provider = started.model_provider.clone();
-            let thread_id = checked_thread(
-                "thread/start",
-                started.thread.id,
-                &started.model,
-                &started.model_provider,
-                effective_model,
-                None,
-            )?;
-            (thread_id, thread_provider)
-        };
+        // never retry either call. StructuredShot creates an ephemeral thread per
+        // turn, so skip creating an unused persistent thread during open().
+        let (thread_id, thread_provider) =
+            if profile == SessionProfile::StructuredShot && resume.is_none() {
+                (String::new(), String::new())
+            } else if let Some(token) = resume {
+                let resumed = tokio::time::timeout(
+                    HANDSHAKE_REQUEST_BUDGET,
+                    client.thread_resume(&ThreadResumeParams {
+                        thread_id: token.to_owned(),
+                        cwd: Some(cwd.to_string_lossy().into_owned()),
+                        approval_policy: Some(approval_policy(mode)),
+                        approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                        model: effective_model.map(|selection| selection.model_id.clone()),
+                        model_provider: effective_model
+                            .and_then(|selection| selection.provider.clone()),
+                        service_tier: effective_model
+                            .and_then(|selection| selection.service_tier.clone()),
+                        sandbox: thread_sandbox(mode, sandbox_policy),
+                        developer_instructions: instructions.map(str::to_owned),
+                        config: mcp_config,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
+                .map_err(|error| thread_error("thread/resume", error))?;
+                let thread_provider = resumed.model_provider.clone();
+                let thread_id = checked_thread(
+                    "thread/resume",
+                    resumed.thread.id,
+                    &resumed.model,
+                    &resumed.model_provider,
+                    effective_model,
+                    Some(token),
+                )?;
+                (thread_id, thread_provider)
+            } else {
+                let started = tokio::time::timeout(
+                    HANDSHAKE_REQUEST_BUDGET,
+                    client.thread_start(&ThreadStartParams {
+                        cwd: Some(cwd.to_string_lossy().into_owned()),
+                        approval_policy: Some(approval_policy(mode)),
+                        approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                        model: effective_model.map(|selection| selection.model_id.clone()),
+                        model_provider: effective_model
+                            .and_then(|selection| selection.provider.clone()),
+                        service_tier: effective_model
+                            .and_then(|selection| selection.service_tier.clone()),
+                        sandbox: thread_sandbox(mode, sandbox_policy),
+                        developer_instructions: instructions.map(str::to_owned),
+                        config: mcp_config,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
+                .map_err(|error| thread_error("thread/start", error))?;
+                let thread_provider = started.model_provider.clone();
+                let thread_id = checked_thread(
+                    "thread/start",
+                    started.thread.id,
+                    &started.model,
+                    &started.model_provider,
+                    effective_model,
+                    None,
+                )?;
+                (thread_id, thread_provider)
+            };
 
         Ok::<_, Refused>((thread_id, thread_provider))
     })
@@ -1147,6 +1161,8 @@ pub struct CodexSession {
     reclaim: Arc<ReclaimCoordinator>,
     pending_steer: StdMutex<Vec<SteerRequest>>,
     steer_notify: Arc<Notify>,
+    steer_in_flight: AtomicBool,
+    steer_poisoned: AtomicBool,
 }
 
 struct SteerRequest {
@@ -1160,6 +1176,39 @@ struct SteerContext<'a> {
     turn_id: &'a str,
     pending: &'a StdMutex<Vec<SteerRequest>>,
     notify: &'a Notify,
+    in_flight: &'a AtomicBool,
+    poisoned: &'a AtomicBool,
+}
+
+struct SteerWriteGuard<'a> {
+    in_flight: &'a AtomicBool,
+    poisoned: &'a AtomicBool,
+    completed: bool,
+}
+
+impl<'a> SteerWriteGuard<'a> {
+    fn new(in_flight: &'a AtomicBool, poisoned: &'a AtomicBool) -> Self {
+        in_flight.store(true, Ordering::Release);
+        Self {
+            in_flight,
+            poisoned,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for SteerWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.poisoned.store(true, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
 }
 
 fn lock_std<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1241,14 +1290,17 @@ fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
         .collect()
 }
 
-async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
+async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) -> Result<(), Refused> {
     let pending: Vec<SteerRequest> = lock_std(steer.pending).drain(..).collect();
-    for request in pending {
+    let mut iter = pending.into_iter();
+    while let Some(request) = iter.next() {
         if request.reply.is_closed() {
             continue;
         }
-        let result = client
-            .turn_steer(&TurnSteerParams {
+        let guard = SteerWriteGuard::new(steer.in_flight, steer.poisoned);
+        let outcome = tokio::time::timeout(
+            STEER_WAIT_BUDGET,
+            client.turn_steer(&TurnSteerParams {
                 client_user_message_id: None,
                 expected_turn_id: steer.turn_id.to_owned(),
                 input: vec![UserInput::Text {
@@ -1256,16 +1308,44 @@ async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
                     text_elements: None,
                 }],
                 thread_id: steer.thread_id.to_owned(),
-            })
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                sdk_error(error)
-                    .with_default_stage(FailureStage::PromptDispatch)
-                    .with_prompt_dispatched(true)
-            });
-        let _ = request.reply.send(result);
+            }),
+        )
+        .await;
+        match outcome {
+            Ok(res) => {
+                guard.complete();
+                let result = res.map(|_| ()).map_err(|error| {
+                    sdk_error(error)
+                        .with_default_stage(FailureStage::PromptDispatch)
+                        .with_prompt_dispatched(true)
+                });
+                let _ = request.reply.send(result);
+            }
+            Err(_) => {
+                // Dropping `guard` marks `steer.poisoned` so cancel/close will
+                // reclaim the tree instead of writing onto a possibly truncated frame.
+                drop(guard);
+                let timeout = Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::PromptDispatch)
+                    .with_prompt_dispatched(true);
+                let _ =
+                    request
+                        .reply
+                        .send(Err(Refused::new(timeout.code, timeout.message.clone())
+                            .with_stage(FailureStage::PromptDispatch)
+                            .with_prompt_dispatched(true)));
+                for remaining in iter {
+                    let _ = remaining.reply.send(Err(Refused::new(
+                        Refusal::Timeout,
+                        "codex steer timed out before delivery",
+                    )
+                    .with_stage(FailureStage::PromptDispatch)));
+                }
+                return Err(timeout);
+            }
+        }
     }
+    Ok(())
 }
 
 impl CodexSession {
@@ -1352,7 +1432,11 @@ impl Session for CodexSession {
     }
 
     fn resume_token(&self) -> Option<String> {
-        Some(self.thread_id.clone())
+        if self.profile == SessionProfile::StructuredShot {
+            None
+        } else {
+            Some(self.thread_id.clone())
+        }
     }
 
     fn prompt_dispatched(&self) -> bool {
@@ -1414,6 +1498,7 @@ impl Session for CodexSession {
                 Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
             );
         }
+        self.prompt_dispatched.store(false, Ordering::Release);
         let (input, schema, instructions) = match (self.profile, request) {
             (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (
                 vec![UserInput::Text {
@@ -1535,6 +1620,10 @@ impl Session for CodexSession {
                     sandbox_policy: turn_sandbox(self.mode, self.sandbox_policy),
                     ..Default::default()
                 };
+                serde_json::to_vec(&params).map_err(|error| {
+                    sdk_error(codex_codes::Error::Json(error))
+                        .with_default_stage(FailureStage::PromptDispatch)
+                })?;
                 self.prompt_dispatched.store(true, Ordering::Release);
                 let turn_id = client
                     .turn_start(&params)
@@ -1621,9 +1710,10 @@ impl Session for CodexSession {
                 return Ok(cancelled_outcome());
             }
         };
+        let mut must_reclaim: Option<(ReclaimReason, AbortObservation)> = None;
         let result = {
             enum Phase {
-                Done(Result<TurnOutcome, Refused>),
+                Done(Result<TurnOutcome, StreamError>),
                 Cancel,
                 Close,
             }
@@ -1638,6 +1728,8 @@ impl Session for CodexSession {
                         turn_id: &turn_id,
                         pending: &self.pending_steer,
                         notify: &self.steer_notify,
+                        in_flight: &self.steer_in_flight,
+                        poisoned: &self.steer_poisoned,
                     }),
                 ) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
@@ -1651,11 +1743,42 @@ impl Session for CodexSession {
                 } => Phase::Cancel,
             };
             match phase {
-                Phase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
+                Phase::Done(Ok(outcome)) => Ok(outcome),
+                Phase::Done(Err(StreamError::CleanRefusal(error))) => {
+                    Err(error.with_prompt_dispatched(true))
+                }
+                Phase::Done(Err(StreamError::Fatal(error))) => {
+                    let error = error.with_prompt_dispatched(true);
+                    let reason = if error.code == Refusal::Timeout {
+                        ReclaimReason::Timeout
+                    } else if error.code == Refusal::Cancelled {
+                        ReclaimReason::Cancelled
+                    } else {
+                        ReclaimReason::Shutdown
+                    };
+                    let abort =
+                        if matches!(reason, ReclaimReason::Timeout | ReclaimReason::Cancelled) {
+                            AbortObservation::Requested
+                        } else {
+                            AbortObservation::NotRequested
+                        };
+                    self.closed.store(true, Ordering::Release);
+                    must_reclaim = Some((reason, abort));
+                    Err(error)
+                }
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
                     *lock_std(&self.active_turn) = None;
                     if self.closed.load(Ordering::Acquire) {
+                        Ok(cancelled_outcome())
+                    } else if self.steer_poisoned.load(Ordering::Acquire)
+                        || self.steer_in_flight.load(Ordering::Acquire)
+                    {
+                        // A steer write was interrupted mid-flight; do not send turn/interrupt
+                        // onto a potentially truncated stdio frame.
+                        self.closed.store(true, Ordering::Release);
+                        must_reclaim =
+                            Some((ReclaimReason::Cancelled, AbortObservation::Requested));
                         Ok(cancelled_outcome())
                     } else {
                         let interrupt = async {
@@ -1670,26 +1793,34 @@ impl Session for CodexSession {
                                         .with_default_stage(FailureStage::Cancel)
                                         .with_prompt_dispatched(true)
                                 })?;
-                            stream_turn(
-                                client,
-                                self.mode,
-                                sink,
-                                self.approval_handler.as_ref(),
-                                None,
-                            )
-                            .await
-                            .map_err(|error| {
-                                error
-                                    .with_default_stage(FailureStage::Stream)
-                                    .with_prompt_dispatched(true)
-                            })
+                            stream_turn(client, self.mode, sink, None, None)
+                                .await
+                                .map_err(|error| {
+                                    error
+                                        .into_refused()
+                                        .with_default_stage(FailureStage::Stream)
+                                        .with_prompt_dispatched(true)
+                                })
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
                                 match result {
-                                    Ok(result) => result,
+                                    Ok(Ok(outcome)) => Ok(outcome),
+                                    Ok(Err(error)) => {
+                                        self.closed.store(true, Ordering::Release);
+                                        must_reclaim = Some((
+                                            ReclaimReason::Cancelled,
+                                            AbortObservation::Requested,
+                                        ));
+                                        Err(error)
+                                    }
                                     Err(_) => {
                                         self.interrupt_expired.store(true, Ordering::Release);
+                                        self.closed.store(true, Ordering::Release);
+                                        must_reclaim = Some((
+                                            ReclaimReason::Timeout,
+                                            AbortObservation::Requested,
+                                        ));
                                         Ok(cancelled_outcome())
                                     }
                                 }
@@ -1702,11 +1833,34 @@ impl Session for CodexSession {
         };
         *lock_std(&self.active_turn) = None;
         self.fail_pending_steers().await;
+        drop(client_guard);
+        let result = if let Some((reason, abort)) = must_reclaim {
+            match self.reclaim_tree(reason, abort).await {
+                Ok(_) => result,
+                Err(reclaim_error) => Err(reclaim_error
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
+            }
+        } else {
+            self.release_client_if_requested();
+            result
+        };
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
-                Err(Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::Cancel)
-                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
+                if let Err(error) = &result
+                    && matches!(
+                        error.code,
+                        Refusal::DescendantsAlive | Refusal::ReclaimUnverified
+                    )
+                {
+                    Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Reclaim))
+                } else {
+                    Err(Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
+                }
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| {
                     Refused::new(error.code, error.message.clone())
@@ -1718,8 +1872,6 @@ impl Session for CodexSession {
             *lock_std(&self.cancel_outcome) = Some(cancel_result);
             self.cancel_done.notify_one();
         }
-        drop(client_guard);
-        self.release_client_if_requested();
         drop_guard.disarm();
         result
     }
@@ -1813,14 +1965,21 @@ impl Session for CodexSession {
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
         *lock_std(&self.active_turn) = None;
-        *lock_std(&self.cancel_outcome) = Some(Ok(()));
-        self.cancel_done.notify_one();
         let (reason, abort) = if active {
             (ReclaimReason::Cancelled, AbortObservation::Requested)
         } else {
             (ReclaimReason::Shutdown, AbortObservation::NotRequested)
         };
-        let proof = self.reclaim_tree(reason, abort).await?;
+        let reclaimed = self.reclaim_tree(reason, abort).await;
+        let cancel_result = reclaimed.as_ref().map(|_| ()).map_err(|error| {
+            Refused::new(error.code, error.message.clone())
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
+                .with_observed_codes(error)
+                .with_stage(FailureStage::Reclaim)
+        });
+        *lock_std(&self.cancel_outcome) = Some(cancel_result);
+        self.cancel_done.notify_one();
+        let proof = reclaimed?;
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
@@ -1833,17 +1992,40 @@ fn cancelled_outcome() -> TurnOutcome {
     }
 }
 
+enum StreamError {
+    CleanRefusal(Refused),
+    Fatal(Refused),
+}
+
+impl StreamError {
+    fn into_refused(self) -> Refused {
+        match self {
+            Self::CleanRefusal(error) | Self::Fatal(error) => error,
+        }
+    }
+}
+
 async fn stream_turn(
     client: &mut AsyncClient,
     mode: PermissionMode,
     sink: &mut dyn FrameSink,
     approval_handler: Option<&Arc<dyn ApprovalHandler>>,
     steer: Option<SteerContext<'_>>,
-) -> Result<TurnOutcome, Refused> {
+) -> Result<TurnOutcome, StreamError> {
     let mut usage = None;
     let mut streamed_command_items = HashSet::new();
     let mut pending_refusal: Option<Refused> = None;
+    let mut pending_refusal_deadline: Option<Instant> = None;
     loop {
+        let remaining_refusal_budget = pending_refusal_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if remaining_refusal_budget.is_some_and(|remaining| remaining.is_zero())
+            && let Some(refusal) = pending_refusal.take()
+        {
+            return Err(StreamError::Fatal(
+                refusal.with_default_stage(FailureStage::Stream),
+            ));
+        }
         let message = match steer {
             Some(steer) => {
                 let mut steered = false;
@@ -1853,20 +2035,55 @@ async fn stream_turn(
                         steered = true;
                         None
                     }
-                    message = client.next_message() => Some(message),
+                    message = async {
+                        match remaining_refusal_budget {
+                            Some(budget) => tokio::time::timeout(budget, client.next_message())
+                                .await
+                                .map_err(|_| ()),
+                            None => Ok(client.next_message().await),
+                        }
+                    } => Some(message),
                 };
                 if steered {
-                    deliver_steers(client, steer).await;
+                    deliver_steers(client, steer)
+                        .await
+                        .map_err(StreamError::Fatal)?;
                     continue;
                 }
-                result.expect("message branch yields a result")
+                match result.expect("message branch yields a result") {
+                    Ok(message) => message,
+                    Err(()) => {
+                        let refusal = pending_refusal.take().unwrap_or_else(|| {
+                            Refused::from(Refusal::Timeout).with_stage(FailureStage::Stream)
+                        });
+                        return Err(StreamError::Fatal(
+                            refusal.with_default_stage(FailureStage::Stream),
+                        ));
+                    }
+                }
             }
-            None => client.next_message().await,
+            None => match remaining_refusal_budget {
+                Some(budget) => match tokio::time::timeout(budget, client.next_message()).await {
+                    Ok(message) => message,
+                    Err(_) => {
+                        let refusal = pending_refusal.take().unwrap_or_else(|| {
+                            Refused::from(Refusal::Timeout).with_stage(FailureStage::Stream)
+                        });
+                        return Err(StreamError::Fatal(
+                            refusal.with_default_stage(FailureStage::Stream),
+                        ));
+                    }
+                },
+                None => client.next_message().await,
+            },
         };
-        let Some(message) =
-            message.map_err(|error| sdk_error(error).with_default_stage(FailureStage::Stream))?
+        let Some(message) = message.map_err(|error| {
+            StreamError::Fatal(sdk_error(error).with_default_stage(FailureStage::Stream))
+        })?
         else {
-            return Err(Refused::from(Refusal::ProtocolError).with_stage(FailureStage::Stream));
+            return Err(StreamError::Fatal(
+                Refused::from(Refusal::ProtocolError).with_stage(FailureStage::Stream),
+            ));
         };
         match message {
             ServerMessage::Request { id, request } => {
@@ -1874,14 +2091,20 @@ async fn stream_turn(
                     if let Some(refusal) =
                         respond_interactive_request(client, id, request, approval_handler)
                             .await
-                            .map_err(|error| error.with_default_stage(FailureStage::Approval))?
+                            .map_err(|error| {
+                                StreamError::Fatal(error.with_default_stage(FailureStage::Approval))
+                            })?
+                        && pending_refusal.is_none()
                     {
-                        pending_refusal.get_or_insert(refusal);
+                        pending_refusal_deadline = Some(Instant::now() + CANCEL_DRAIN_BUDGET);
+                        pending_refusal = Some(refusal);
                     }
                 } else {
                     respond_request(client, id, request, mode)
                         .await
-                        .map_err(|error| error.with_default_stage(FailureStage::Approval))?;
+                        .map_err(|error| {
+                            StreamError::Fatal(error.with_default_stage(FailureStage::Approval))
+                        })?;
                 }
             }
             ServerMessage::Notification(notification) => {
@@ -1890,44 +2113,53 @@ async fn stream_turn(
                     sink.push(TurnFrame::Usage {
                         usage: UsageFrame::from(reported),
                     })
-                    .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+                    .map_err(|error| {
+                        StreamError::Fatal(error.with_default_stage(FailureStage::Stream))
+                    })?;
                     usage = Some(reported);
                 }
                 if let Notification::Error(error) = &notification
                     && let Some(refusal) = error_notification_refusal(error)
                 {
-                    return Err(refusal);
+                    return Err(StreamError::Fatal(refusal));
                 }
                 if let Some(frame) = notification_frame(&notification, &mut streamed_command_items)
                 {
-                    sink.push(frame)
-                        .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+                    sink.push(frame).map_err(|error| {
+                        StreamError::Fatal(error.with_default_stage(FailureStage::Stream))
+                    })?;
                 }
                 if let Notification::TurnCompleted(completed) = notification {
                     if let Some(refusal) = pending_refusal.take() {
-                        return Err(refusal.with_default_stage(FailureStage::Stream));
+                        return Err(StreamError::CleanRefusal(
+                            refusal.with_default_stage(FailureStage::Stream),
+                        ));
                     }
                     return Ok(TurnOutcome {
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
                             TurnStatus::Interrupted => StopReason::Cancelled,
                             TurnStatus::Failed => {
-                                return Err(completed
-                                    .turn
-                                    .error
-                                    .as_ref()
-                                    .map_or_else(
-                                        || {
-                                            Refused::from(Refusal::ProtocolError)
-                                                .with_stage(FailureStage::Stream)
-                                        },
-                                        turn_error,
-                                    )
-                                    .with_default_stage(FailureStage::Stream));
+                                return Err(StreamError::Fatal(
+                                    completed
+                                        .turn
+                                        .error
+                                        .as_ref()
+                                        .map_or_else(
+                                            || {
+                                                Refused::from(Refusal::ProtocolError)
+                                                    .with_stage(FailureStage::Stream)
+                                            },
+                                            turn_error,
+                                        )
+                                        .with_default_stage(FailureStage::Stream),
+                                ));
                             }
                             TurnStatus::InProgress => {
-                                return Err(Refused::from(Refusal::ProtocolError)
-                                    .with_stage(FailureStage::Stream));
+                                return Err(StreamError::Fatal(
+                                    Refused::from(Refusal::ProtocolError)
+                                        .with_stage(FailureStage::Stream),
+                                ));
                             }
                         },
                         usage,
@@ -2244,6 +2476,15 @@ async fn respond_interactive_request(
                         }
                     }
                 }
+                ApprovalDecision::Cancel => {
+                    client
+                        .respond_error(id, -32000, "user input cancelled")
+                        .await
+                        .map_err(sdk_error)?;
+                    return Ok(Some(
+                        Refused::from(Refusal::Cancelled).with_stage(FailureStage::Approval),
+                    ));
+                }
                 _ => std::collections::BTreeMap::new(),
             };
             client
@@ -2342,7 +2583,7 @@ fn notification_frame(
             let suppress = matches!(
                 &item.item.payload,
                 codex_codes::ThreadItemPayload::CommandExecution { id, .. }
-                    if streamed_command_items.contains(id)
+                    if streamed_command_items.remove(id)
             );
             item_frame_with(&item.item, false, suppress)
         }
@@ -3681,6 +3922,8 @@ mod tests {
             client_release_requested: AtomicBool::new(false),
             pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
+            steer_in_flight: AtomicBool::new(false),
+            steer_poisoned: AtomicBool::new(false),
         }
     }
 
@@ -4044,5 +4287,34 @@ mod tests {
         );
         assert_eq!(thread_auth.code, Refusal::HostAuthUnavailable);
         assert_eq!(thread_auth.protocol_code(), Some(-32091));
+    }
+
+    #[test]
+    fn thread_error_preserves_structured_codes_on_thread_resume() {
+        for (info, expected) in [
+            ("contextWindowExceeded", Refusal::ContextOverflow),
+            ("rateLimitExceeded", Refusal::RateLimited),
+            ("usageLimitExceeded", Refusal::QuotaExceeded),
+            ("modelNotFound", Refusal::ModelNotFound),
+        ] {
+            let refusal = super::thread_error(
+                "thread/resume",
+                codex_codes::Error::JsonRpc {
+                    code: -32603,
+                    message: format!("upstream {info}"),
+                    data: Some(serde_json::json!({ "codexErrorInfo": info })),
+                },
+            );
+            assert_eq!(refusal.code, expected, "{info}");
+        }
+        let unstructured = super::thread_error(
+            "thread/resume",
+            codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: "unknown resume error".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(unstructured.code, Refusal::CapabilityUnproven);
     }
 }

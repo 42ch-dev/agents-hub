@@ -509,7 +509,13 @@ async fn run() {
             }
             methods::THREAD_START => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
-                if plan == "withhold-ephemeral-thread-start" && !thread_id.is_empty() {
+                let is_ephemeral = request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("ephemeral"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if plan == "withhold-ephemeral-thread-start" && is_ephemeral {
                     if let Some(path) = &plan_file {
                         std::fs::write(path, "withheld").expect("write turn readiness");
                     }
@@ -760,6 +766,9 @@ async fn run() {
                 let params: TurnSteerParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/steer params");
+                if plan == "hang-steer" {
+                    continue;
+                }
                 respond(
                     &writer,
                     &request.id,
@@ -885,7 +894,7 @@ async fn run_plan(
     let mut parts = plan.split_whitespace();
     let name = parts.next().unwrap_or("echo");
     match name {
-        "steer" => {
+        "steer" | "hang-steer" => {
             notify(
                 writer,
                 methods::AGENT_MESSAGE_DELTA,
@@ -910,6 +919,21 @@ async fn run_plan(
             )
             .await;
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "malformed-mid-turn" => {
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "before-corrupt".to_owned(),
+                    item_id: "item-before".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            let _ = writer.lock().await.send(b"{not-valid-json\n".to_vec());
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
         "cancel-then-echo" => {
             if turn_index == 0 {

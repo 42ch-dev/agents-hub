@@ -2598,27 +2598,47 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
             .cancel()
             .await
             .expect_err("second cancel during drain");
-        assert_eq!(second.code, Refusal::InvalidInput, "plan {plan}");
+        let expected_second = if plan == "cancel-drain-timeout" {
+            Refusal::HandleClosed
+        } else {
+            Refusal::InvalidInput
+        };
+        assert_eq!(second.code, expected_second, "plan {plan}");
         let first_outcome = turn.await.expect("join").expect("first turn");
         assert_eq!(first_outcome.stop, StopReason::Cancelled, "plan {plan}");
         let mut recorder = Recorder::default();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            session.turn(
-                TurnRequest::Agentic {
-                    prompt: "second".to_owned(),
-                },
-                &mut recorder,
-            ),
-        )
-        .await
-        .expect("second turn timeout")
-        .expect("second turn");
-        assert_eq!(outcome.stop, StopReason::EndTurn, "plan {plan}");
-        let frames = recorder.frames();
-        assert_eq!(frames.len(), 1, "plan {plan} frames: {frames:?}");
-        assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
-        session.close().await.expect("close");
+        if plan == "cancel-drain-timeout" {
+            assert_no_group_members(fixture_pid(&fixture)).await;
+            let reopened = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "second".to_owned(),
+                    },
+                    &mut recorder,
+                )
+                .await
+                .expect_err("timed-out interrupt must close session");
+            assert_eq!(reopened.code, Refusal::HandleClosed, "plan {plan}");
+            session.close().await.expect("idempotent close");
+        } else {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                session.turn(
+                    TurnRequest::Agentic {
+                        prompt: "second".to_owned(),
+                    },
+                    &mut recorder,
+                ),
+            )
+            .await
+            .expect("second turn timeout")
+            .expect("second turn");
+            assert_eq!(outcome.stop, StopReason::EndTurn, "plan {plan}");
+            let frames = recorder.frames();
+            assert_eq!(frames.len(), 1, "plan {plan} frames: {frames:?}");
+            assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
+            session.close().await.expect("close");
+        }
     }
 }
 
@@ -2940,8 +2960,8 @@ async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_inv
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(
         requests.matches("thread/start").count(),
-        2,
-        "initial thread plus one ephemeral turn thread"
+        1,
+        "one ephemeral turn thread without an unused open thread"
     );
     assert_eq!(requests.matches("turn/start").count(), 1);
 
@@ -2962,7 +2982,7 @@ async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_inv
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(
         requests.matches("thread/start").count(),
-        3,
+        2,
         "structured shot turns always start an ephemeral thread"
     );
     assert_eq!(requests.matches("turn/start").count(), 2);
@@ -3171,7 +3191,7 @@ async fn timeout_before_prompt_dispatch_reports_not_dispatched() {
         "prompt was never written before the hub deadline"
     );
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-    assert_eq!(requests.matches("thread/start").count(), 2);
+    assert_eq!(requests.matches("thread/start").count(), 1);
     assert_eq!(requests.matches("turn/start").count(), 0);
     assert_no_group_members(fixture_pid(&fixture)).await;
 }
@@ -4891,4 +4911,123 @@ async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
     assert_eq!(error.code, Refusal::HandleClosed);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
+}
+
+#[tokio::test]
+async fn codex_structured_shot_open_skips_thread_start_and_has_no_resume_token() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured shot session");
+    assert!(session.resume_token().is_none());
+    let requests = fs::read_to_string(fixture.home.join("requests")).unwrap_or_default();
+    assert_eq!(requests.matches("thread/start").count(), 0);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_cancel_mid_steer_closes_and_reclaims_without_interrupt() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang-steer");
+    let _env = FixtureEnv::set(&fixture, "hang-steer");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+    let mut recorder = Recorder::default();
+    let observed = recorder.clone();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    wait_for_text(&observed, "ready").await;
+    let steer_session = Arc::clone(&session);
+    let steer = tokio::spawn(async move { steer_session.steer("stuck".to_owned()).await });
+    // Wait until turn/steer is recorded on the wire before cancelling mid-flight.
+    let steer_witness = fixture.home.join("requests.turn-steer");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !steer_witness.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("turn/steer witness");
+    session.cancel().await.expect("cancel mid-steer reclaims");
+    let turn_outcome = turn.await.expect("join turn").expect("cancelled turn");
+    assert_eq!(turn_outcome.stop, StopReason::Cancelled);
+    let steer_err = steer
+        .await
+        .expect("join steer")
+        .expect_err("mid-flight steer must fail");
+    assert!(matches!(
+        steer_err.code,
+        Refusal::InvalidInput | Refusal::Timeout | Refusal::HandleClosed
+    ));
+    let requests = fs::read_to_string(fixture.home.join("requests")).unwrap_or_default();
+    assert_eq!(
+        requests.matches("turn/interrupt").count(),
+        0,
+        "must not send turn/interrupt onto a possibly truncated steer frame"
+    );
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    let reopened = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "after".to_owned(),
+            },
+            &mut Recorder::default(),
+        )
+        .await
+        .expect_err("poisoned session must be closed");
+    assert_eq!(reopened.code, Refusal::HandleClosed);
+    session.close().await.expect("idempotent close");
+}
+
+#[tokio::test]
+async fn codex_stream_protocol_error_closes_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("malformed-mid-turn");
+    let _env = FixtureEnv::set(&fixture, "malformed-mid-turn");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "corrupt".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("malformed mid-turn frame must fail");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    let second = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "after".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("broken client session must be closed");
+    assert_eq!(second.code, Refusal::HandleClosed);
+    session.close().await.expect("idempotent close");
 }

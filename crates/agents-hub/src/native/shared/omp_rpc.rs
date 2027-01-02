@@ -250,7 +250,7 @@ impl From<OmpRpcTimeouts> for Timeouts {
         Self {
             command: timeouts.command,
             ready: timeouts.ready,
-            catalog: DEFAULT_CATALOG_BUDGET,
+            catalog: DEFAULT_CATALOG_BUDGET.max(timeouts.ready),
         }
     }
 }
@@ -885,8 +885,9 @@ impl FrameAssembler {
         }
         let value: Value = serde_json::from_str(line)
             .map_err(|_| protocol_error("omp RPC line is not valid JSON"))?;
-        let Some(frame) = value.as_object().cloned() else {
-            return Err(protocol_error("omp RPC line is not a JSON object"));
+        let frame = match value {
+            Value::Object(map) => map,
+            _ => return Err(protocol_error("omp RPC line is not a JSON object")),
         };
         if frame.get("type").and_then(Value::as_str) != Some("rpc_chunk") {
             return Ok(vec![frame]);
@@ -1019,15 +1020,19 @@ fn finalize_frame(bytes: Vec<u8>) -> Result<Map<String, Value>, Refused> {
         .map_err(|_| protocol_error("omp RPC reassembled frame is not UTF-8"))?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| protocol_error("omp RPC reassembled frame is not valid JSON"))?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| protocol_error("omp RPC reassembled frame is not a JSON object"))
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(protocol_error(
+            "omp RPC reassembled frame is not a JSON object",
+        )),
+    }
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
-    let mut values = Vec::with_capacity(input.len());
-    let mut padding = 0usize;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut chunk = [0_u8; 4];
+    let mut chunk_len = 0_usize;
+    let mut padding = 0_usize;
     let mut seen_padding = false;
     for byte in input.bytes() {
         if byte.is_ascii_whitespace() {
@@ -1052,31 +1057,29 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
         if seen_padding {
             return Err(());
         }
-        values.push(value);
-    }
-    if values.len() % 4 == 1 {
-        return Err(());
-    }
-    if padding > 0
-        && (!(values.len() + padding).is_multiple_of(4) || padding != (4 - values.len() % 4) % 4)
-    {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity(values.len() * 3 / 4);
-    let (chunks, remainder) = values.as_chunks::<4>();
-    for chunk in chunks {
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        out.push((chunk[2] << 6) | chunk[3]);
-    }
-    match remainder {
-        [] => {}
-        [first, second] => {
-            out.push((first << 2) | (second >> 4));
+        chunk[chunk_len] = value;
+        chunk_len += 1;
+        if chunk_len == 4 {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            out.push((chunk[2] << 6) | chunk[3]);
+            chunk_len = 0;
         }
-        [first, second, third] => {
-            out.push((first << 2) | (second >> 4));
-            out.push((second << 4) | (third >> 2));
+    }
+    if chunk_len == 1 {
+        return Err(());
+    }
+    if padding > 0 && (!(chunk_len + padding).is_multiple_of(4) || padding != (4 - chunk_len) % 4) {
+        return Err(());
+    }
+    match chunk_len {
+        0 => {}
+        2 => {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        }
+        3 => {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
         }
         _ => return Err(()),
     }
@@ -1122,13 +1125,23 @@ async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
     }
 }
 
+struct RunDir(PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Process {
-    run_dir: Option<PathBuf>,
+    // Field declaration order is drop order: tree and stdio must drop before
+    // `run_dir` is removed.
     stdin: Option<ChildStdin>,
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
     reader: AbortOnDrop,
     stderr_task: Option<AbortOnDrop>,
+    run_dir: Option<RunDir>,
     stderr: Arc<Mutex<StderrTail>>,
     next_id: u64,
     ready: bool,
@@ -1136,14 +1149,6 @@ struct Process {
     matched_assistant: bool,
     turn_usage: Option<Usage>,
     consent: Destination,
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Some(run_dir) = self.run_dir.take() {
-            let _ = fs::remove_dir_all(run_dir);
-        }
-    }
 }
 
 impl Process {
@@ -1229,6 +1234,15 @@ impl Process {
         mut sink: Option<&mut dyn FrameSink>,
     ) -> Result<(Map<String, Value>, bool), Refused> {
         let mut streamed_text = false;
+        let sleep = async {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(sleep);
         loop {
             if let Some(code) = self.inbox_failure {
                 return Err(Refused::from(code));
@@ -1236,15 +1250,6 @@ impl Process {
             if cancel_requested.load(Ordering::Acquire) {
                 return Err(Refused::from(Refusal::Cancelled));
             }
-            let sleep = async {
-                match deadline {
-                    Some(deadline) => {
-                        tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::pin!(sleep);
             let event = tokio::select! {
                 biased;
                 _ = cancel_notify.notified() => {
@@ -1770,9 +1775,7 @@ async fn reclaim_process(
     {
         stderr_task.abort();
     }
-    if let Some(run_dir) = process.run_dir.take() {
-        let _ = fs::remove_dir_all(run_dir);
-    }
+    drop(process.run_dir.take());
     proof
 }
 
@@ -1934,15 +1937,29 @@ impl OmpRpcSession {
     }
 
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Spawn));
+        }
+        if self.cancel_requested.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::Cancelled).with_stage(FailureStage::Spawn));
+        }
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
+        if self.closed.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&run_dir);
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Spawn));
+        }
+        if self.cancel_requested.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&run_dir);
+            return Err(Refused::from(Refusal::Cancelled).with_stage(FailureStage::Spawn));
+        }
         let result =
             Self::create_process_in(&verified, &run_dir, consent, &self.extra_args, &self.env)
                 .await;
         match result {
             Ok(mut process) => {
-                process.run_dir = Some(run_dir);
+                process.run_dir = Some(RunDir(run_dir));
                 Ok(process)
             }
             Err(error) => {
@@ -2194,7 +2211,16 @@ impl Session for OmpRpcSession {
             .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch));
         let error = match result {
             Ok(outcome) => {
-                *self.cancel_complete.lock().await = Some(Ok(()));
+                let cancel_result = if self.cancel_requested.load(Ordering::Acquire)
+                    && outcome.stop != StopReason::Cancelled
+                {
+                    Err(Refused::from(Refusal::InvalidInput)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
+                } else {
+                    Ok(())
+                };
+                *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
                 self.cancel_done.notify_waiters();
@@ -3133,7 +3159,7 @@ mod tests {
         let reader =
             super::AbortOnDrop::new(tokio::spawn(super::read_frames(stdio.stdout, sender)));
         let process = super::Process {
-            run_dir: Some(run_dir),
+            run_dir: Some(super::RunDir(run_dir)),
             stdin: Some(stdio.stdin),
             tree: Some(tree),
             frames,
