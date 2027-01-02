@@ -1329,7 +1329,7 @@ mod tests {
         let program = dir.path().join("eof-ignoring-shell.sh");
         fs::write(
             &program,
-            "#!/bin/sh\necho $$ > leader.pid\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nexec 1>/dev/null\n/bin/sleep 30\n",
+            "#!/bin/sh\necho $$ > leader.pid.tmp && mv leader.pid.tmp leader.pid\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nexec 1>/dev/null\n/bin/sleep 30\n",
         )
         .expect("write probe shell");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
@@ -1340,14 +1340,18 @@ mod tests {
         let started = Instant::now();
         let batch = run_batch(ProbeShell::Sh, true, &program, &commands, &env, &supervisor);
         tokio::pin!(batch);
+        let read_leader = |path: &Path| {
+            fs::read_to_string(path.join("leader.pid"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+        };
         let mut leader = None;
         let answer = loop {
             tokio::select! {
                 answer = &mut batch => break answer,
                 () = tokio::time::sleep(Duration::from_millis(2)) => {
                     if leader.is_none()
-                        && let Ok(text) = fs::read_to_string(dir.path().join("leader.pid"))
-                        && let Ok(pid) = text.trim().parse::<u32>()
+                        && let Some(pid) = read_leader(dir.path())
                     {
                         leader = Some(pid);
                         fs::write(dir.path().join("release"), b"1")
@@ -1356,6 +1360,12 @@ mod tests {
                 }
             }
         };
+        if leader.is_none() {
+            leader = read_leader(dir.path());
+            if leader.is_some() {
+                let _ = fs::write(dir.path().join("release"), b"1");
+            }
+        }
         let leader = leader.expect("leader pid recorded before the deadline");
         assert!(started.elapsed() < Duration::from_secs(8));
         match answer {

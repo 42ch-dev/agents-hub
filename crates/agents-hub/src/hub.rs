@@ -355,20 +355,22 @@ impl AgentsHub {
         spec: AcpAgentSpec,
         env: &ProbeEnv,
     ) -> Result<RuntimeHandle, Refused> {
-        let mut registered = self.registered_acp_agents.lock().await;
-        if let Some((existing, handle)) = registered.get(&spec.id).cloned() {
-            if existing != spec {
-                return Err(refusal(
-                    Refusal::InvalidInput,
-                    &spec.id,
-                    "id is already registered with a different specification",
-                )
-                .with_stage(FailureStage::Discovery));
+        {
+            let mut registered = self.registered_acp_agents.lock().await;
+            if let Some((existing, handle)) = registered.get(&spec.id).cloned() {
+                if existing != spec {
+                    return Err(refusal(
+                        Refusal::InvalidInput,
+                        &spec.id,
+                        "id is already registered with a different specification",
+                    )
+                    .with_stage(FailureStage::Discovery));
+                }
+                if self.registry.resolve(&handle).is_ok() {
+                    return Ok(handle);
+                }
+                registered.remove(&spec.id);
             }
-            if self.registry.resolve(&handle).is_ok() {
-                return Ok(handle);
-            }
-            registered.remove(&spec.id);
         }
         let builtin = self.manifest()?;
         validate_acp_agent_spec(&spec, &builtin)
@@ -381,20 +383,18 @@ impl AgentsHub {
             },
         }];
         let verified = if std::path::Path::new(&spec.program).is_absolute() {
-            VerifiedRuntime::verify(
-                spec.id.clone(),
-                bindings,
-                None,
-                std::path::Path::new(&spec.program),
-            )
-            .map_err(|_| {
-                refusal(
-                    Refusal::UntrustedFile,
-                    &spec.id,
-                    "program or shebang interpreter is not a trusted file",
-                )
-                .with_stage(FailureStage::Trust)
+            let entry_id = spec.id.clone();
+            let program = PathBuf::from(&spec.program);
+            let verify_bindings = bindings.clone();
+            tokio::task::spawn_blocking(move || {
+                VerifiedRuntime::verify(entry_id, verify_bindings, None, &program)
+            })
+            .await
+            .map_err(|error| {
+                Refused::new(Refusal::Internal, format!("verify task failed: {error}"))
+                    .with_stage(FailureStage::Trust)
             })?
+            .map_err(|error| preserve_trust_error(&spec.id, error))?
         } else {
             let manifest = Manifest {
                 version: 2,
@@ -431,16 +431,16 @@ impl AgentsHub {
                         })?
                         .canonical
                         .clone();
-                    VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program).map_err(
-                        |_| {
-                            refusal(
-                                Refusal::UntrustedFile,
-                                &spec.id,
-                                "program or shebang interpreter is not a trusted file",
-                            )
+                    let entry_id = spec.id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        VerifiedRuntime::verify(entry_id, bindings, None, &program)
+                    })
+                    .await
+                    .map_err(|error| {
+                        Refused::new(Refusal::Internal, format!("verify task failed: {error}"))
                             .with_stage(FailureStage::Trust)
-                        },
-                    )?
+                    })?
+                    .map_err(|error| preserve_trust_error(&spec.id, error))?
                 }
                 Some(Discovered::NotInstalled) => {
                     return Err(refusal(
@@ -458,13 +458,8 @@ impl AgentsHub {
                     )
                     .with_stage(FailureStage::Discovery));
                 }
-                Some(Discovered::UntrustedFile(_)) => {
-                    return Err(refusal(
-                        Refusal::UntrustedFile,
-                        &spec.id,
-                        "program or shebang interpreter is not a trusted file",
-                    )
-                    .with_stage(FailureStage::Trust));
+                Some(Discovered::UntrustedFile(detail)) => {
+                    return Err(preserve_untrusted_detail(&spec.id, &detail));
                 }
                 None => {
                     return Err(refusal(
@@ -476,6 +471,21 @@ impl AgentsHub {
                 }
             }
         };
+        let mut registered = self.registered_acp_agents.lock().await;
+        if let Some((existing, handle)) = registered.get(&spec.id).cloned() {
+            if existing != spec {
+                return Err(refusal(
+                    Refusal::InvalidInput,
+                    &spec.id,
+                    "id is already registered with a different specification",
+                )
+                .with_stage(FailureStage::Discovery));
+            }
+            if self.registry.resolve(&handle).is_ok() {
+                return Ok(handle);
+            }
+            registered.remove(&spec.id);
+        }
         let handle = self
             .registry
             .issue(verified.with_launch(spec.client_info.clone()));
@@ -765,8 +775,17 @@ impl AgentsHub {
     /// a tier/reason-only message when no readable catalog exists, or the
     /// driver's deterministic catalog refusal.
     pub async fn list_models(&self, runtime: &RuntimeHandle) -> Result<ModelCatalog, Refused> {
-        self.registry
-            .revalidate(runtime)
+        let registry = self.registry.clone();
+        let runtime_to_check = runtime.clone();
+        tokio::task::spawn_blocking(move || registry.revalidate(&runtime_to_check))
+            .await
+            .map_err(|error| {
+                Refused::new(
+                    Refusal::Internal,
+                    format!("revalidation task failed: {error}"),
+                )
+                .with_stage(FailureStage::Catalog)
+            })?
             .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let verified = self
             .registry
@@ -1000,10 +1019,30 @@ impl AgentsHub {
         let trace_binding = requested_binding
             .as_deref()
             .and_then(|binding| self.canonical_binding_for(runtime, binding));
-        let cwd = match canonical_cwd(&options.cwd) {
-            Ok(cwd) => cwd,
-            Err(error) => {
+        let raw_cwd = options.cwd.clone();
+        let cwd = match tokio::task::spawn_blocking(move || canonical_cwd(&raw_cwd)).await {
+            Ok(Ok(cwd)) => cwd,
+            Ok(Err(error)) => {
                 let error = error.with_default_stage(FailureStage::SessionNew);
+                #[cfg(feature = "tracing")]
+                crate::trace_events::emit(
+                    "open",
+                    entry_id.as_deref(),
+                    trace_binding.as_deref(),
+                    Some(profile),
+                    error.stage(),
+                    started.elapsed(),
+                    Some(&error.code),
+                    None,
+                );
+                return Err(error);
+            }
+            Err(error) => {
+                let error = Refused::new(
+                    Refusal::Internal,
+                    format!("cwd canonicalization task failed: {error}"),
+                )
+                .with_stage(FailureStage::SessionNew);
                 #[cfg(feature = "tracing")]
                 crate::trace_events::emit(
                     "open",
@@ -1110,10 +1149,10 @@ impl AgentsHub {
         });
         #[cfg(not(feature = "tracing"))]
         let _ = &binding_id;
-        self.sessions
-            .lock()
-            .expect("session tracker poisoned")
-            .insert(session_id, weak);
+        let mut sessions = self.sessions.lock().expect("session tracker poisoned");
+        sessions.retain(|_, weak| weak.strong_count() > 0);
+        sessions.insert(session_id, weak);
+        drop(sessions);
         Ok(Box::new(bounded))
     }
 
@@ -1365,7 +1404,7 @@ impl BoundedSession {
 
     fn record_auth_outcome(&self, result: &Result<TurnOutcome, Refused>) {
         match result {
-            Ok(outcome) if matches!(outcome.stop, StopReason::EndTurn) => {
+            Ok(outcome) if matches!(outcome.stop, StopReason::EndTurn | StopReason::MaxTurns) => {
                 self.record_auth_success();
             }
             Ok(_) => {}
@@ -1532,9 +1571,19 @@ impl BoundedSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         crate::contracts::validate_turn_request(&request)?;
-        let deadline = self
-            .timeout
-            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+        let deadline = match self.timeout {
+            Some(timeout) => {
+                let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+                    return Err(Refused::new(
+                        Refusal::InvalidInput,
+                        "turn timeout overflows monotonic clock",
+                    )
+                    .with_stage(FailureStage::PromptDispatch));
+                };
+                Some(deadline)
+            }
+            None => None,
+        };
         let _admission = match deadline {
             Some(deadline) => {
                 tokio::select! {
@@ -1630,6 +1679,31 @@ impl BoundedSession {
                 }
             }
         }
+    }
+}
+
+fn preserve_trust_error(spec_id: &str, error: Refused) -> Refused {
+    let mut wrapped = refusal(error.code, spec_id, &error.message);
+    wrapped.source = error.source;
+    wrapped.with_default_stage(FailureStage::Trust)
+}
+
+fn preserve_untrusted_detail(spec_id: &str, detail: &str) -> Refused {
+    if let Some(reason) = crate::handles::TrustFailureReason::from_literal(detail) {
+        let mut error = refusal(
+            Refusal::UntrustedFile,
+            spec_id,
+            &format!("file is not trusted: {reason}"),
+        );
+        error.source = Some(Box::new(reason));
+        error.with_stage(FailureStage::Trust)
+    } else {
+        refusal(
+            Refusal::UntrustedFile,
+            spec_id,
+            "program or shebang interpreter is not a trusted file",
+        )
+        .with_stage(FailureStage::Trust)
     }
 }
 
@@ -3594,5 +3668,158 @@ mod tests {
         assert_eq!(proof.tree_exit, crate::supervise::TreeExit::Gone);
         assert_eq!(proof.cleanup, crate::supervise::Cleanup::NotNeeded);
         assert_eq!(proof.class(), crate::supervise::ReclaimClass::Reclaimed);
+    }
+
+    #[test]
+    fn bounded_session_max_turns_marks_host_auth_ready() {
+        let host_auth: HostAuthStates = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = RuntimeHandle::mint();
+        let binding = "agentic".to_owned();
+        let session = BoundedSession::new(Box::new(PlainCancelFailureSession), None).with_auth(
+            Arc::clone(&host_auth),
+            runtime.clone(),
+            binding.clone(),
+        );
+        session.record_auth_outcome(&Ok(TurnOutcome {
+            stop: StopReason::MaxTurns,
+            usage: None,
+        }));
+        assert_eq!(
+            host_auth
+                .lock()
+                .expect("host auth lock")
+                .get(&(runtime, binding))
+                .copied(),
+            Some(HostAuthStatus::Ready)
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_session_overflowing_timeout_fails_closed() {
+        let session = BoundedSession::new(Box::new(PlainCancelFailureSession), Some(Duration::MAX));
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "overflow".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("overflowing timeout must fail closed");
+        assert_eq!(error.code, Refusal::InvalidInput, "{error}");
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch), "{error}");
+    }
+
+    #[tokio::test]
+    async fn open_session_prunes_dead_weak_session_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(PlainTurnFailureDriver {
+                prompt_dispatched: false,
+            })],
+            dir.path(),
+        );
+        let dead_weak = {
+            let session: Arc<dyn Session> = Arc::new(PlainCancelFailureSession);
+            let id = session.id().as_str().to_owned();
+            let weak = Arc::downgrade(&session);
+            hub.sessions
+                .lock()
+                .expect("session tracker poisoned")
+                .insert(id.clone(), weak.clone());
+            (id, weak)
+        };
+        assert_eq!(dead_weak.1.strong_count(), 0);
+        let handle = hub.registry().issue(
+            VerifiedRuntime::verify(
+                "prune-fixture".to_owned(),
+                bindings(),
+                None,
+                Path::new("/bin/sh"),
+            )
+            .expect("verify /bin/sh"),
+        );
+        let live = hub
+            .open_session(&handle, SessionOptions::new(dir.path()))
+            .await
+            .expect("open session");
+        let sessions = hub.sessions.lock().expect("session tracker poisoned");
+        assert!(
+            !sessions.contains_key(&dead_weak.0),
+            "dead weak session must be pruned on insert"
+        );
+        assert_eq!(sessions.len(), 1);
+        drop(sessions);
+        drop(live);
+    }
+
+    #[tokio::test]
+    async fn register_acp_agent_preserves_concrete_trust_failure_reason() {
+        use std::error::Error as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let world_writable = bin.join("untrusted-acp");
+        std::fs::write(&world_writable, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 777");
+
+        let hub = AgentsHub::with_drivers(Vec::new(), dir.path());
+        let env = ProbeEnv::new(
+            "/bin/sh",
+            &home,
+            ProbeEnv::current().uid,
+            Duration::from_secs(5),
+            HashMap::from([("PATH".to_owned(), bin.to_string_lossy().into_owned())]),
+        );
+
+        // `preserve_trust_error` retains both FailureStage::Trust and TrustFailureReason.
+        let verify_err =
+            VerifiedRuntime::verify("custom-abs".to_owned(), bindings(), None, &world_writable)
+                .expect_err("world-writable file must fail verify");
+        let preserved = preserve_trust_error("custom-abs", verify_err);
+        assert_eq!(preserved.code, Refusal::UntrustedFile);
+        assert_eq!(preserved.stage(), Some(FailureStage::Trust));
+        assert_eq!(
+            preserved
+                .source()
+                .and_then(|s| s.source())
+                .and_then(|s| s.downcast_ref::<crate::TrustFailureReason>())
+                .copied(),
+            Some(crate::TrustFailureReason::WorldWritable),
+            "{preserved:?}"
+        );
+        assert!(
+            preserved.message.contains("world writable"),
+            "expected concrete reason: {}",
+            preserved.message
+        );
+
+        // PATH discovery failure preserves FailureStage::Trust and TrustFailureReason::WorldWritable.
+        let path_spec = AcpAgentSpec::new("custom-path", "untrusted-acp");
+        let path_err = hub
+            .register_acp_agent(path_spec, &env)
+            .await
+            .expect_err("world-writable PATH entry must fail");
+        assert_eq!(path_err.code, Refusal::UntrustedFile);
+        assert_eq!(path_err.stage(), Some(FailureStage::Trust));
+        assert_eq!(
+            path_err
+                .source()
+                .and_then(|s| s.source())
+                .and_then(|s| s.downcast_ref::<crate::TrustFailureReason>())
+                .copied(),
+            Some(crate::TrustFailureReason::WorldWritable),
+            "{path_err:?}"
+        );
+        assert!(
+            path_err.message.contains("world writable"),
+            "expected concrete reason: {}",
+            path_err.message
+        );
     }
 }

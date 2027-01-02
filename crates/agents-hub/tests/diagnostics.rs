@@ -276,4 +276,18 @@ fn exported_sanitizer_redacts_compact_json_quoted_basic_and_bidi() {
     assert!(!bidi.contains('\u{2066}'));
     assert!(!bidi.contains('\u{2069}'));
     assert!(!bidi.contains('\u{061C}'));
+
+    let curly_double = agents_hub::sanitize_untrusted_detail(
+        "Authorization:\u{201c}Basic secret-token\u{201d} retryable",
+    )
+    .expect("trailing text after closing curly double quote must remain");
+    assert!(!curly_double.contains("secret-token"), "{curly_double:?}");
+    assert!(curly_double.contains("retryable"), "{curly_double:?}");
+
+    let curly_single = agents_hub::sanitize_untrusted_detail(
+        "Authorization:\u{2018}Bearer secret-token\u{2019} retryable",
+    )
+    .expect("trailing text after closing curly single quote must remain");
+    assert!(!curly_single.contains("secret-token"), "{curly_single:?}");
+    assert!(curly_single.contains("retryable"), "{curly_single:?}");
 }

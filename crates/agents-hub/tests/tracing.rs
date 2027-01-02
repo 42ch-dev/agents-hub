@@ -367,6 +367,7 @@ async fn caller_supplied_entry_and_binding_queries_are_never_logged() {
 
     let captured = subscriber.metadata.lock().expect("capture lock");
     let mut discover_events = 0;
+    let mut doctor_events = 0;
     let mut open_events = 0;
     for line in captured.iter() {
         assert!(!line.contains(PATH_SENTINEL), "tracing leaked path: {line}");
@@ -389,14 +390,16 @@ async fn caller_supplied_entry_and_binding_queries_are_never_logged() {
         if let Some(operation) = line.strip_prefix("operation=") {
             match operation {
                 "discover" => discover_events += 1,
+                "doctor" => doctor_events += 1,
                 "open" => open_events += 1,
                 _ => {}
             }
         }
     }
     assert!(
-        discover_events >= 3,
-        "find_runtime/discover_summary/doctor must emit discover events"
+        discover_events >= 2,
+        "find_runtime/discover_summary must emit discover events"
     );
+    assert!(doctor_events >= 1, "doctor must emit a doctor event");
     assert!(open_events >= 1, "open_session must emit an open event");
 }

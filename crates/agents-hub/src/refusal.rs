@@ -1039,6 +1039,14 @@ fn token_ends_with_auth_scheme(token: &str) -> bool {
         .any(|suffix| trimmed.ends_with(*suffix))
 }
 
+fn closing_quote(quote: char) -> char {
+    match quote {
+        '\u{201c}' => '\u{201d}',
+        '\u{2018}' => '\u{2019}',
+        other => other,
+    }
+}
+
 fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
     if let Some(quote) = opens_unclosed_quote(token) {
         return Some(quote);
@@ -1056,17 +1064,19 @@ fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
         return None;
     };
     let quote = trimmed[..trimmed.len() - scheme_len].chars().next_back()?;
-    matches!(quote, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}').then_some(quote)
+    matches!(quote, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}').then(|| closing_quote(quote))
 }
 
 fn opens_unclosed_quote(token: &str) -> Option<char> {
     let mut chars = token.chars();
     let first = chars.next()?;
-    if matches!(first, '"' | '\'' | '`') && !chars.as_str().contains(first) {
-        Some(first)
-    } else {
-        None
+    if matches!(first, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}') {
+        let close = closing_quote(first);
+        if !chars.as_str().contains(close) {
+            return Some(close);
+        }
     }
+    None
 }
 
 fn is_windows_drive_path(token: &str) -> bool {
@@ -1742,6 +1752,37 @@ mod tests {
                 "quoted Basic secret leaked for {raw}: {sanitized:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_untrusted_detail_closes_curly_quotes_and_preserves_trailing_text() {
+        let double = sanitize_untrusted_detail(
+            "Authorization:\u{201c}Basic secret-token\u{201d} status 401",
+        )
+        .expect("trailing status must remain");
+        assert!(!double.contains("secret-token"), "{double:?}");
+        assert!(double.contains("status 401"), "{double:?}");
+
+        let single = sanitize_untrusted_detail(
+            "Authorization:\u{2018}Bearer secret-token\u{2019} status 403",
+        )
+        .expect("trailing status must remain");
+        assert!(!single.contains("secret-token"), "{single:?}");
+        assert!(single.contains("status 403"), "{single:?}");
+
+        let open_double =
+            sanitize_untrusted_detail("token \u{201c}secret value\u{201d} retry later")
+                .expect("trailing text must remain");
+        assert!(!open_double.contains("secret"), "{open_double:?}");
+        assert!(!open_double.contains("value"), "{open_double:?}");
+        assert!(open_double.contains("retry later"), "{open_double:?}");
+
+        let open_single =
+            sanitize_untrusted_detail("token \u{2018}secret value\u{2019} retry soon")
+                .expect("trailing text must remain");
+        assert!(!open_single.contains("secret"), "{open_single:?}");
+        assert!(!open_single.contains("value"), "{open_single:?}");
+        assert!(open_single.contains("retry soon"), "{open_single:?}");
     }
 
     #[test]

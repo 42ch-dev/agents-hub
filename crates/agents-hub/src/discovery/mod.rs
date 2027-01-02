@@ -113,8 +113,37 @@ impl DiscoveryReport {
             .iter()
             .find(|entry| entry.id.trim().to_lowercase() == wanted)
             .or_else(|| manifest.normalize(entry_id))?;
-        self.classify(manifest).verified_runtime(&entry.id).cloned()
+        self.candidates.iter().find_map(|(command, discovered)| {
+            let Discovered::Verified(handle) = discovered else {
+                return None;
+            };
+            entry_owns_spelling(manifest, &entry.id, command).then(|| handle.clone())
+        })
     }
+}
+
+/// Returns whether `collapse_verdicts` assigns `spelling` to `entry_id`.
+fn entry_owns_spelling(manifest: &Manifest, entry_id: &str, spelling: &str) -> bool {
+    let wanted = spelling.trim().to_lowercase();
+    for entry in &manifest.entries {
+        if entry
+            .command
+            .as_deref()
+            .is_some_and(|command| command.trim().to_lowercase() == wanted)
+        {
+            return entry.id == entry_id;
+        }
+    }
+    for entry in &manifest.entries {
+        if entry
+            .aliases
+            .iter()
+            .any(|alias| alias.trim().to_lowercase() == wanted)
+        {
+            return entry.id == entry_id;
+        }
+    }
+    false
 }
 
 /// Merged, deduplicated discovery verdicts in manifest entry order.
@@ -391,11 +420,15 @@ impl Discovery {
             Err(failure) => return failed_report(manifest, failure),
         };
         let mut probe_env = env.clone();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut shell_path = path.to_string_lossy().into_owned();
-        if !shell_path.is_empty() {
-            shell_path.push(':');
+        #[cfg(unix)]
+        {
+            if !shell_path.is_empty() {
+                shell_path.push(':');
+            }
+            shell_path.push_str("/usr/bin:/bin");
         }
-        shell_path.push_str("/usr/bin:/bin");
         probe_env.env.insert("PATH".to_owned(), shell_path);
         let answers = probe::probe(&commands, &probe_env, &Supervisor::new()).await;
         report_from_answers(manifest, env, registry, answers).await
@@ -483,6 +516,37 @@ fn has_allowed_extension(path: &Path, extensions: &[String]) -> bool {
         })
 }
 
+fn ordered_scan_dirs(env: &ProbeEnv, extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let caller = env
+        .env
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let existing: Vec<PathBuf> = std::env::split_paths(&caller)
+        .filter(|entry| entry.as_os_str() != OsStr::new(""))
+        .collect();
+    let existing_set: BTreeSet<&PathBuf> = existing.iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut dirs = Vec::new();
+    for dir in extra_dirs {
+        if dir.is_absolute() && !existing_set.contains(dir) && seen.insert(dir.clone()) {
+            dirs.push(dir.clone());
+        }
+    }
+    for dir in &existing {
+        if dir.is_absolute() && seen.insert(dir.clone()) {
+            dirs.push(dir.clone());
+        }
+    }
+    for dir in path_enrichment::candidate_dirs(&env.home, &env.env) {
+        if dir.is_absolute() && seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 fn scan_path(
     commands: &[String],
     env: &ProbeEnv,
@@ -494,43 +558,119 @@ fn scan_path(
             detail: format!("invalid manifest command {command:?}"),
         });
     }
-    let merged = merged_path(env, extra_dirs)?;
-    let dirs = scan_dirs(&merged);
+    let dirs = ordered_scan_dirs(env, extra_dirs);
     #[cfg(windows)]
     let extensions = parse_pathext(&env.env);
     #[cfg(not(windows))]
     let extensions: Vec<String> = Vec::new();
-    let mut found = Vec::new();
-    for command in commands {
-        #[cfg(windows)]
-        let names = command_candidates(command, &extensions);
-        #[cfg(not(windows))]
-        let names = vec![PathBuf::from(command.as_str())];
-        let candidate = if Path::new(command).is_absolute() {
-            names
-                .into_iter()
-                .find(|path| executable_candidate(path, &extensions))
-        } else {
-            dirs.iter()
-                .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-                .find(|candidate| executable_candidate(candidate, &extensions))
-        };
-        if let Some(candidate) = candidate {
-            found.push((command.clone(), candidate));
+    let mut resolved: Vec<Option<PathBuf>> = vec![None; commands.len()];
+
+    #[cfg(not(windows))]
+    {
+        use std::collections::HashMap;
+        let mut pending: HashMap<&OsStr, Vec<usize>> = HashMap::new();
+        for (index, command) in commands.iter().enumerate() {
+            if Path::new(command).is_absolute() {
+                let candidate = PathBuf::from(command.as_str());
+                if executable_candidate(&candidate, &extensions) {
+                    resolved[index] = Some(candidate);
+                }
+            } else {
+                pending.entry(OsStr::new(command)).or_default().push(index);
+            }
+        }
+        for dir in dirs {
+            if pending.is_empty() {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !pending.contains_key(name.as_os_str()) {
+                    continue;
+                }
+                let candidate = entry.path();
+                if !executable_candidate(&candidate, &extensions) {
+                    continue;
+                }
+                if let Some(indices) = pending.remove(name.as_os_str()) {
+                    for index in indices {
+                        resolved[index] = Some(candidate.clone());
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
         }
     }
-    Ok(found)
-}
 
-/// Splits a merged `PATH`, keeping only existing absolute directories once in
-/// first-seen order.
-fn scan_dirs(merged: &OsStr) -> Vec<PathBuf> {
-    let mut seen = BTreeSet::new();
-    std::env::split_paths(merged)
-        .filter(|dir| dir.is_absolute())
-        .filter(|dir| seen.insert(dir.clone()))
-        .filter(|dir| dir.is_dir())
-        .collect()
+    #[cfg(windows)]
+    {
+        use std::collections::HashMap;
+        let mut pending: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut unresolved = 0usize;
+        for (index, command) in commands.iter().enumerate() {
+            let names = command_candidates(command, &extensions);
+            if Path::new(command).is_absolute() {
+                resolved[index] = names
+                    .into_iter()
+                    .find(|path| executable_candidate(path, &extensions));
+            } else {
+                unresolved += 1;
+                for (rank, name) in names.into_iter().enumerate() {
+                    let key = name.to_string_lossy().to_ascii_lowercase();
+                    pending.entry(key).or_default().push((index, rank));
+                }
+            }
+        }
+        for dir in dirs {
+            if unresolved == 0 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_best: HashMap<usize, (usize, PathBuf)> = HashMap::new();
+            for entry in entries.flatten() {
+                let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let Some(matches) = pending.get(&key) else {
+                    continue;
+                };
+                let candidate = entry.path();
+                if !executable_candidate(&candidate, &extensions) {
+                    continue;
+                }
+                for &(index, rank) in matches {
+                    if resolved[index].is_some() {
+                        continue;
+                    }
+                    match dir_best.get_mut(&index) {
+                        Some((best_rank, best_path)) if rank < *best_rank => {
+                            *best_rank = rank;
+                            *best_path = candidate.clone();
+                        }
+                        None => {
+                            dir_best.insert(index, (rank, candidate.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (index, (_, path)) in dir_best {
+                resolved[index] = Some(path);
+                unresolved -= 1;
+            }
+        }
+    }
+
+    Ok(commands
+        .iter()
+        .zip(resolved)
+        .filter_map(|(command, path)| path.map(|path| (command.clone(), path)))
+        .collect())
 }
 
 fn valid_command(command: &str) -> bool {
@@ -748,22 +888,51 @@ mod tests {
     }
 
     #[test]
-    fn scan_dirs_dedups_in_order_and_skips_missing_or_relative_entries() {
+    fn ordered_scan_dirs_dedups_in_order_and_skips_relative_entries() {
         let root = tempfile::tempdir().expect("temporary directory");
+        let home = root.path().join("home");
         let first = root.path().join("first");
         let second = root.path().join("second");
+        std::fs::create_dir_all(&home).expect("home dir");
         std::fs::create_dir_all(&first).expect("first dir");
         std::fs::create_dir_all(&second).expect("second dir");
         let missing = root.path().join("missing");
-        let merged = std::env::join_paths([
+        let path_val = std::env::join_paths([
             missing.as_os_str(),
             first.as_os_str(),
             first.as_os_str(),
             OsStr::new("relative/dir"),
             second.as_os_str(),
         ])
-        .expect("joined PATH");
-        assert_eq!(scan_dirs(&merged), vec![first, second]);
+        .expect("joined PATH")
+        .to_string_lossy()
+        .into_owned();
+        let env = ProbeEnv::new(
+            "/bin/sh",
+            &home,
+            ProbeEnv::current().uid,
+            Duration::from_secs(5),
+            std::collections::HashMap::from([("PATH".to_owned(), path_val)]),
+        );
+        let dirs = ordered_scan_dirs(&env, &[]);
+        let missing_pos = dirs
+            .iter()
+            .position(|d| d == &missing)
+            .expect("missing kept before read_dir");
+        let first_pos = dirs
+            .iter()
+            .position(|d| d == &first)
+            .expect("first present");
+        let second_pos = dirs
+            .iter()
+            .position(|d| d == &second)
+            .expect("second present");
+        assert!(
+            missing_pos < first_pos && first_pos < second_pos,
+            "{dirs:?}"
+        );
+        assert_eq!(dirs.iter().filter(|d| *d == &first).count(), 1);
+        assert!(!dirs.iter().any(|d| !d.is_absolute()));
     }
 
     #[test]
@@ -887,5 +1056,135 @@ mod tests {
             matches!(report.candidates[0].1, Discovered::Verified(_)),
             "{report:#?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_preserves_order_symlinks_non_exec_and_absolute_commands() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let real_bin = temp.path().join("real-bin");
+        for dir in [&home, &first, &second, &real_bin] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        // Non-executable in first dir must be skipped in favor of executable in second.
+        let non_exec = first.join("tool");
+        std::fs::write(&non_exec, b"").expect("non-exec");
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let exec_second = second.join("tool");
+        std::fs::write(&exec_second, b"").expect("exec second");
+        std::fs::set_permissions(&exec_second, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // Symlink to executable in first dir must resolve cleanly.
+        let target = real_bin.join("link-target");
+        std::fs::write(&target, b"").expect("target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod target");
+        let link = first.join("linked");
+        symlink(&target, &link).expect("symlink");
+
+        // Broken symlink in first dir must be skipped in favor of second dir.
+        let broken = first.join("broken");
+        symlink(temp.path().join("does-not-exist"), &broken).expect("broken symlink");
+        let broken_fallback = second.join("broken");
+        std::fs::write(&broken_fallback, b"").expect("fallback");
+        std::fs::set_permissions(&broken_fallback, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fallback");
+
+        // Executable in both dirs keeps first-seen PATH order.
+        let dup_first = first.join("dup");
+        let dup_second = second.join("dup");
+        for path in [&dup_first, &dup_second] {
+            std::fs::write(path, b"").expect("dup");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod dup");
+        }
+
+        let path_val = std::env::join_paths([&first, &second])
+            .expect("join")
+            .to_string_lossy()
+            .into_owned();
+        let env = ProbeEnv::new(
+            "/bin/sh",
+            &home,
+            ProbeEnv::current().uid,
+            Duration::from_secs(5),
+            std::collections::HashMap::from([("PATH".to_owned(), path_val)]),
+        );
+        let commands = vec![
+            "tool".to_owned(),
+            "linked".to_owned(),
+            "broken".to_owned(),
+            "dup".to_owned(),
+            target.to_string_lossy().into_owned(),
+            "missing".to_owned(),
+        ];
+        let found = scan_path(&commands, &env, &[]).expect("scan_path");
+        assert_eq!(
+            found,
+            vec![
+                ("tool".to_owned(), exec_second),
+                ("linked".to_owned(), link),
+                ("broken".to_owned(), broken_fallback),
+                ("dup".to_owned(), dup_first),
+                (target.to_string_lossy().into_owned(), target),
+            ]
+        );
+    }
+
+    #[test]
+    fn discovery_report_verified_respects_command_over_alias_ownership() {
+        let binding = crate::manifest::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![crate::SessionProfile::Agentic],
+            crate::Transport::Acp { args: Vec::new() },
+        );
+        let manifest = Manifest::new(
+            2,
+            vec![
+                Entry {
+                    id: "alpha".to_owned(),
+                    display_name: None,
+                    homepage: None,
+                    login_hint: None,
+                    install_hint: None,
+                    command: Some("shared".to_owned()),
+                    aliases: vec!["only-alpha".to_owned()],
+                    bindings: vec![binding.clone()],
+                    catalog: None,
+                },
+                Entry {
+                    id: "beta".to_owned(),
+                    display_name: None,
+                    homepage: None,
+                    login_hint: None,
+                    install_hint: None,
+                    command: Some("beta-cmd".to_owned()),
+                    aliases: vec!["shared".to_owned()],
+                    bindings: vec![binding],
+                    catalog: None,
+                },
+            ],
+        );
+        let alpha_handle = RuntimeHandle::mint();
+        let report = DiscoveryReport::new(
+            Vec::new(),
+            vec![
+                (
+                    "shared".to_owned(),
+                    Discovered::Verified(alpha_handle.clone()),
+                ),
+                ("only-alpha".to_owned(), Discovered::NotInstalled),
+                ("beta-cmd".to_owned(), Discovered::NotInstalled),
+            ],
+        );
+        assert_eq!(report.verified(&manifest, "alpha"), Some(alpha_handle));
+        assert_eq!(report.verified(&manifest, "beta"), None);
     }
 }

@@ -11,6 +11,10 @@ use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 pub(crate) const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// Marks a command to start suspended so the child joins the Job Object before it runs.
+///
+/// `std::os::windows::process::CommandExt` only exposes a setter for `creation_flags`,
+/// not a getter, so any unknown flags previously set on `command` cannot be preserved.
+/// `super::spawn::apply_detached_hygiene` only sets `CREATE_NO_WINDOW`, which is included here.
 pub(crate) fn prepare_suspended(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
 

@@ -1151,15 +1151,8 @@ mod unix {
             for dir_entry in proc_dir {
                 let dir_entry =
                     dir_entry.map_err(|error| format!("cannot read /proc entry: {error}"))?;
-                let Some(name) = dir_entry
-                    .file_name()
-                    .as_os_str()
-                    .to_str()
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let Ok(pid) = name.parse::<u32>() else {
+                let file_name = dir_entry.file_name();
+                let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
                     continue;
                 };
                 let stat_path = dir_entry.path().join("stat");
@@ -1647,9 +1640,11 @@ pub(crate) async fn run(
     request: ReclaimRequest,
     job: &mut TreeJob,
 ) -> ReclaimProof {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
+    // Win32 Job Objects have no graceful TERM signal equivalent; TerminateJobObject
+    // terminates the tree immediately without sleeping `request.budget.term_grace`.
     let observation = job
         .terminate_and_observe(id, request.budget.kill_grace, poll)
         .await;
@@ -1657,25 +1652,13 @@ pub(crate) async fn run(
     let leader_exit = if *leader_reaped {
         LeaderExit::Gone
     } else if let Some(child) = leader {
-        let start = Instant::now();
-        let mut observed = LeaderExit::NotObserved;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    *leader_reaped = true;
-                    observed = LeaderExit::Exited;
-                    break;
-                }
-                Ok(None) => {
-                    if start.elapsed() >= request.budget.kill_grace {
-                        break;
-                    }
-                    tokio::time::sleep(poll).await;
-                }
-                Err(_) => break,
+        match tokio::time::timeout(request.budget.kill_grace, child.wait()).await {
+            Ok(Ok(_)) => {
+                *leader_reaped = true;
+                LeaderExit::Exited
             }
+            Ok(Err(_)) | Err(_) => LeaderExit::NotObserved,
         }
-        observed
     } else {
         LeaderExit::NotObserved
     };

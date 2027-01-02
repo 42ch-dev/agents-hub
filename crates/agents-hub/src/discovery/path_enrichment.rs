@@ -42,78 +42,8 @@ impl PathEnrichment {
     /// Detects existing login-equivalent directories without executing a shell.
     #[must_use]
     pub fn detect(home: &Path, env: &HashMap<String, String>) -> Self {
-        // `.local/bin` also hosts uv and pipx shims.
-        let mut candidates: Vec<PathBuf> = [
-            ".local/bin",
-            "bin",
-            ".cargo/bin",
-            ".npm-global/bin",
-            ".bun/bin",
-            ".kimi-code/bin",
-            ".asdf/shims",
-            ".local/share/mise/shims",
-            ".pyenv/bin",
-            ".pyenv/shims",
-            "go/bin",
-        ]
-        .into_iter()
-        .map(|relative| home.join(relative))
-        .collect();
-
-        if let Some(dir) = env_dir(env, "CARGO_HOME") {
-            candidates.push(dir.join("bin"));
-        }
-        if let Some(dir) = env_dir(env, "PNPM_HOME") {
-            candidates.push(dir);
-        }
-        if let Some(dir) = env_dir(env, "BUN_INSTALL") {
-            candidates.push(dir.join("bin"));
-        }
-        if let Some(dir) = env_dir(env, "FNM_DIR") {
-            candidates.push(dir.join("aliases/default/bin"));
-        }
-        if let Some(dir) = env_dir(env, "MISE_DATA_DIR") {
-            candidates.push(dir.join("shims"));
-        }
-        if let Some(dir) = env_dir(env, "ASDF_DATA_DIR") {
-            candidates.push(dir.join("shims"));
-        }
-
-        let volta = env_dir(env, "VOLTA_HOME").unwrap_or_else(|| home.join(".volta"));
-        candidates.push(volta.join("bin"));
-
-        candidates.extend([
-            home.join("Library/Application Support/fnm/aliases/default/bin"),
-            home.join(".local/share/fnm/aliases/default/bin"),
-            home.join(".fnm/current/bin"),
-        ]);
-
-        let nvm = env_dir(env, "NVM_DIR").unwrap_or_else(|| home.join(".nvm"));
-        candidates.push(nvm_node_bin(&nvm));
-
-        candidates.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
-        candidates.push(home.join(".yarn/bin"));
-        candidates.extend(nix_profile_dirs(home, env));
-        candidates.extend(linuxbrew_dirs(home));
-
-        #[cfg(target_os = "macos")]
-        candidates.extend(macos_system_paths());
-        #[cfg(target_os = "macos")]
-        candidates.extend([
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/opt/homebrew/sbin"),
-        ]);
-        #[cfg(unix)]
-        candidates.extend([
-            PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/usr/local/sbin"),
-            PathBuf::from("/usr/local/go/bin"),
-        ]);
-        #[cfg(windows)]
-        candidates.extend(windows_dirs(home, env));
-
         Self {
-            dirs: existing_absolute_dirs(candidates),
+            dirs: existing_absolute_dirs(candidate_dirs(home, env)),
             extra_dirs: Vec::new(),
         }
     }
@@ -141,6 +71,81 @@ impl PathEnrichment {
         }
         std::env::join_paths(entries)
     }
+}
+
+/// Returns heuristic login-equivalent directories without checking `is_dir()`.
+pub(crate) fn candidate_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    // `.local/bin` also hosts uv and pipx shims.
+    let mut candidates: Vec<PathBuf> = [
+        ".local/bin",
+        "bin",
+        ".cargo/bin",
+        ".npm-global/bin",
+        ".bun/bin",
+        ".kimi-code/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".pyenv/bin",
+        ".pyenv/shims",
+        "go/bin",
+    ]
+    .into_iter()
+    .map(|relative| home.join(relative))
+    .collect();
+
+    if let Some(dir) = env_dir(env, "CARGO_HOME") {
+        candidates.push(dir.join("bin"));
+    }
+    if let Some(dir) = env_dir(env, "PNPM_HOME") {
+        candidates.push(dir);
+    }
+    if let Some(dir) = env_dir(env, "BUN_INSTALL") {
+        candidates.push(dir.join("bin"));
+    }
+    if let Some(dir) = env_dir(env, "FNM_DIR") {
+        candidates.push(dir.join("aliases/default/bin"));
+    }
+    if let Some(dir) = env_dir(env, "MISE_DATA_DIR") {
+        candidates.push(dir.join("shims"));
+    }
+    if let Some(dir) = env_dir(env, "ASDF_DATA_DIR") {
+        candidates.push(dir.join("shims"));
+    }
+
+    let volta = env_dir(env, "VOLTA_HOME").unwrap_or_else(|| home.join(".volta"));
+    candidates.push(volta.join("bin"));
+
+    candidates.extend([
+        home.join("Library/Application Support/fnm/aliases/default/bin"),
+        home.join(".local/share/fnm/aliases/default/bin"),
+        home.join(".fnm/current/bin"),
+    ]);
+
+    let nvm = env_dir(env, "NVM_DIR").unwrap_or_else(|| home.join(".nvm"));
+    candidates.push(nvm_node_bin(&nvm));
+
+    candidates.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
+    candidates.push(home.join(".yarn/bin"));
+    candidates.extend(nix_profile_dirs(home, env));
+    candidates.extend(linuxbrew_dirs(home));
+
+    #[cfg(target_os = "macos")]
+    candidates.extend(macos_system_paths());
+    #[cfg(target_os = "macos")]
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+    ]);
+    #[cfg(unix)]
+    candidates.extend([
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/local/sbin"),
+        PathBuf::from("/usr/local/go/bin"),
+    ]);
+    #[cfg(windows)]
+    candidates.extend(windows_dirs(home, env));
+
+    candidates
 }
 
 fn env_dir(env: &HashMap<String, String>, key: &str) -> Option<PathBuf> {
@@ -215,12 +220,15 @@ fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> 
 }
 
 fn linuxbrew_dirs(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".linuxbrew/bin"),
-        home.join(".linuxbrew/sbin"),
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut dirs = vec![home.join(".linuxbrew/bin"), home.join(".linuxbrew/sbin")];
+    // `/home` is an autofs mount on macOS, so probing `/home/linuxbrew` stalls on automountd.
+    #[cfg(target_os = "linux")]
+    dirs.extend([
         PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
         PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"),
-    ]
+    ]);
+    dirs
 }
 
 #[cfg(target_os = "macos")]
@@ -260,10 +268,66 @@ fn read_path_list(file: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+const MAX_NVM_ALIAS_HOPS: usize = 8;
+
+/// Lexically resolves `target` relative to `base` while keeping the result inside `root`.
+fn resolve_within_nvm(root: &Path, base: &Path, target: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if target.is_empty() || target.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(target);
+    if rel.is_absolute() {
+        return None;
+    }
+    let base_rel = base.strip_prefix(root).ok()?;
+    let mut normalized = PathBuf::new();
+    let mut depth: usize = 0;
+    for component in base_rel.components().chain(rel.components()) {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                normalized.push(part);
+                depth += 1;
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                normalized.pop();
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(root.join(normalized))
+}
+
+fn nvm_version_bin(versions: &Path, target: &str) -> Option<PathBuf> {
+    let direct = resolve_within_nvm(versions, versions, target)?.join("bin");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    if !target.starts_with('v') {
+        let prefixed = format!("v{target}");
+        let candidate = resolve_within_nvm(versions, versions, &prefixed)?.join("bin");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn nvm_node_bin(nvm: &Path) -> PathBuf {
-    let alias = nvm.join("alias/default");
-    let mut current = alias.clone();
-    for _ in 0..2 {
+    let alias_root = nvm.join("alias");
+    let versions = nvm.join("versions/node");
+    let mut current = alias_root.join("default");
+    let mut visited = std::collections::BTreeSet::new();
+    for _ in 0..MAX_NVM_ALIAS_HOPS {
+        if !visited.insert(current.clone()) {
+            break;
+        }
         let Ok(target) = fs::read_to_string(&current) else {
             break;
         };
@@ -271,25 +335,38 @@ fn nvm_node_bin(nvm: &Path) -> PathBuf {
         if target.is_empty() {
             break;
         }
-        let next = nvm.join(target);
-        let resolved = if next.is_dir() {
-            next.join("bin")
-        } else {
-            nvm.join("versions/node").join(target).join("bin")
-        };
-        if resolved.is_dir() {
-            return resolved;
+        if let Some(bin) = nvm_version_bin(&versions, target) {
+            return bin;
         }
-        if fs::symlink_metadata(&next).is_ok() {
-            current = next;
-        } else {
-            break;
+        let alias_candidate = resolve_within_nvm(nvm, &alias_root, target);
+        if let Some(next) = &alias_candidate {
+            let bin = next.join("bin");
+            if bin.is_dir() {
+                return bin;
+            }
+            if next.is_file() {
+                current = next.clone();
+                continue;
+            }
         }
+        if let Some(parent) = current.parent()
+            && parent != alias_root
+            && let Some(next) = resolve_within_nvm(nvm, parent, target)
+        {
+            let bin = next.join("bin");
+            if bin.is_dir() {
+                return bin;
+            }
+            if next.is_file() {
+                current = next;
+                continue;
+            }
+        }
+        break;
     }
 
-    let versions = nvm.join("versions/node");
     let mut highest: Option<(String, PathBuf)> = None;
-    if let Ok(entries) = fs::read_dir(versions) {
+    if let Ok(entries) = fs::read_dir(&versions) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let candidate = entry.path().join("bin");
@@ -325,21 +402,42 @@ mod tests {
     fn nvm_compares_numeric_versions_and_resolves_alias_hops() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let nvm = temp.path().join("nvm");
-        for version in ["v1009.0.0", "v10010.0.0"] {
+        for version in ["v1008.0.0", "v1009.0.0", "v10010.0.0"] {
             fs::create_dir_all(nvm.join("versions/node").join(version).join("bin"))
                 .expect("node bin directory");
         }
         assert_eq!(nvm_node_bin(&nvm), nvm.join("versions/node/v10010.0.0/bin"));
 
-        let target = nvm.join("versions/node/v10010.0.0");
+        // Alias chain resolves to a lower version so fallback cannot mask broken hops.
+        let lower = nvm.join("versions/node/v1009.0.0");
         fs::create_dir_all(nvm.join("alias")).expect("alias directory");
         fs::write(nvm.join("alias/default"), "default-hop\n").expect("first alias");
         fs::write(
             nvm.join("alias/default-hop"),
-            "../versions/node/v10010.0.0\n",
+            "../versions/node/v1009.0.0\n",
         )
         .expect("second alias");
-        assert_eq!(nvm_node_bin(&nvm), target.join("bin"));
+        assert_eq!(nvm_node_bin(&nvm), lower.join("bin"));
+
+        // Nested aliases such as `lts/*` -> `lts/iron` -> version.
+        let nested = nvm.join("versions/node/v1008.0.0");
+        fs::create_dir_all(nvm.join("alias/lts")).expect("lts alias directory");
+        fs::write(nvm.join("alias/default"), "lts/*\n").expect("default lts alias");
+        fs::write(nvm.join("alias/lts/*"), "lts/iron\n").expect("lts wildcard alias");
+        fs::write(nvm.join("alias/lts/iron"), "1008.0.0\n").expect("lts iron alias");
+        assert_eq!(nvm_node_bin(&nvm), nested.join("bin"));
+
+        // Escaping `$NVM_DIR` falls back to the highest installed version.
+        let outside = temp.path().join("outside/bin");
+        fs::create_dir_all(&outside).expect("outside bin");
+        fs::write(nvm.join("alias/default"), "../../outside\n").expect("escape alias");
+        assert_eq!(nvm_node_bin(&nvm), nvm.join("versions/node/v10010.0.0/bin"));
+
+        // Alias cycles terminate and fall back cleanly.
+        fs::write(nvm.join("alias/default"), "cycle-a\n").expect("cycle default");
+        fs::write(nvm.join("alias/cycle-a"), "cycle-b\n").expect("cycle a");
+        fs::write(nvm.join("alias/cycle-b"), "cycle-a\n").expect("cycle b");
+        assert_eq!(nvm_node_bin(&nvm), nvm.join("versions/node/v10010.0.0/bin"));
     }
 
     #[test]
@@ -409,8 +507,16 @@ mod tests {
         }
         let brew = linuxbrew_dirs(&home);
         assert!(brew.contains(&home.join(".linuxbrew/bin")));
-        assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/bin")));
-        assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/sbin")));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/bin")));
+            assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/sbin")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/bin")));
+            assert!(!brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/sbin")));
+        }
     }
 
     #[test]
