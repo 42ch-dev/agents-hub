@@ -1091,7 +1091,9 @@ struct SessionShared {
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
     closed_watch: watch::Sender<bool>,
-    cancel_watch: watch::Sender<bool>,
+    /// Monotonic counter bumped on every cancel or dropped turn so synchronous
+    /// `TurnGuard::drop` cannot drop a wakeup with a `true -> false` pulse.
+    cancel_epoch: watch::Sender<u64>,
     cancel_requested: AtomicBool,
     models: Mutex<ModelSnapshot>,
     /// Set while `session/load` is in flight so replayed history is retained.
@@ -1220,7 +1222,6 @@ async fn finish_turn(
             *slot = None;
             shared.active.send_replace(false);
             shared.cancel_requested.store(false, Ordering::Release);
-            shared.cancel_watch.send_replace(false);
         }
     }
     let _ = tx.send(TurnEvent::Done(result)).await;
@@ -1374,8 +1375,9 @@ async fn interactive_permission_response(
     if *closed.borrow() {
         return Ok(acp_cancelled());
     }
-    let mut cancelled = shared.cancel_watch.subscribe();
-    if *cancelled.borrow() {
+    let mut cancelled = shared.cancel_epoch.subscribe();
+    let start_epoch = *cancelled.borrow_and_update();
+    if shared.cancel_requested.load(Ordering::Acquire) {
         return Ok(acp_cancelled());
     }
     tokio::select! {
@@ -1384,7 +1386,7 @@ async fn interactive_permission_response(
             let _ = result;
             Ok(acp_cancelled())
         }
-        result = cancelled.wait_for(|is_cancelled| *is_cancelled) => {
+        result = cancelled.wait_for(|epoch| *epoch != start_epoch) => {
             let _ = result;
             Ok(acp_cancelled())
         }
@@ -1461,7 +1463,7 @@ impl AcpDriver {
 
         let active = watch::channel(false).0;
         let closed_watch = watch::channel(false).0;
-        let cancel_watch = watch::channel(false).0;
+        let cancel_epoch = watch::channel(0_u64).0;
         let shared = Arc::new(SessionShared {
             session: Mutex::new(None),
             turn: Mutex::new(None),
@@ -1470,7 +1472,7 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
             closed_watch,
-            cancel_watch,
+            cancel_epoch,
             cancel_requested: AtomicBool::new(false),
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
@@ -2280,7 +2282,6 @@ impl AcpSession {
             *slot = None;
             self.shared.active.send_replace(false);
             self.shared.cancel_requested.store(false, Ordering::Release);
-            self.shared.cancel_watch.send_replace(false);
         }
         if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(&proof)?;
@@ -2356,14 +2357,15 @@ impl Drop for TurnGuard {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if slot.as_ref().is_some_and(|(id, _)| *id == self.turn_id) {
-            self.shared.cancel_watch.send_replace(true);
+            self.shared
+                .cancel_epoch
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             let _ = self
                 .connection
                 .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()));
             *slot = None;
             self.shared.active.send_replace(false);
             self.shared.cancel_requested.store(false, Ordering::Release);
-            self.shared.cancel_watch.send_replace(false);
         }
     }
 }
@@ -2452,7 +2454,6 @@ impl Session for AcpSession {
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
             self.shared.cancel_requested.store(false, Ordering::Release);
-            self.shared.cancel_watch.send_replace(false);
             self.prompt_dispatched.store(false, Ordering::Release);
             *self
                 .shared
@@ -2559,7 +2560,9 @@ impl Session for AcpSession {
                 .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(*active.borrow()));
         }
-        self.shared.cancel_watch.send_replace(true);
+        self.shared
+            .cancel_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         if tokio::time::timeout(
             self.timeouts.cancel_wait,
             active.wait_for(|active| !*active),
@@ -2616,7 +2619,7 @@ mod tests {
             next_turn: AtomicU64::new(0),
             active: watch::channel(active).0,
             closed_watch: watch::channel(false).0,
-            cancel_watch: watch::channel(false).0,
+            cancel_epoch: watch::channel(0_u64).0,
             cancel_requested: AtomicBool::new(false),
             models: Mutex::new(models),
             replaying: AtomicBool::new(replaying),
@@ -3930,7 +3933,7 @@ mod tests {
                 .is_none()
         );
         assert!(!*session.shared.active.borrow());
-        assert!(!*session.shared.cancel_watch.borrow());
+        assert_eq!(*session.shared.cancel_epoch.borrow(), 1);
     }
 
     #[tokio::test]
@@ -4106,7 +4109,41 @@ mod tests {
         .expect("cancelled response");
         assert_eq!(closed.outcome, RequestPermissionOutcome::Cancelled);
 
-        // Cancel cancels promptly.
+        // Cancel cancels promptly even if the waiter is polled only after
+        // TurnGuard::drop completes synchronously.
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        let (tx, _rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        *session.shared.turn.lock().expect("turn slot lock") = Some((1, tx));
+        session.shared.active.send_replace(true);
+        let response_fut = interactive_permission_response(
+            &request,
+            Some(&handler),
+            &session.shared,
+            Duration::from_secs(30),
+        );
+        tokio::pin!(response_fut);
+        // Poll once so the waiter subscribes to cancel_epoch.
+        std::future::poll_fn(|cx| {
+            assert!(response_fut.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Synchronous TurnGuard::drop bumps cancel_epoch without pulsing back.
+        drop(TurnGuard {
+            shared: session.shared.clone(),
+            connection: session.connection.clone(),
+            session_id: session.session_id.clone(),
+            turn_id: 1,
+            task: None,
+            armed: true,
+        });
+        let cancelled = tokio::time::timeout(Duration::from_millis(200), &mut response_fut)
+            .await
+            .expect("cancel epoch must wake waiter promptly after TurnGuard::drop")
+            .expect("cancelled response");
+        assert_eq!(cancelled.outcome, RequestPermissionOutcome::Cancelled);
+
+        // Pre-existing cancel_requested also returns Cancelled immediately.
         let shared = shared_fixture(
             SessionId::new("sess_1"),
             None,
@@ -4114,7 +4151,7 @@ mod tests {
             false,
             ModelSnapshot::default(),
         );
-        shared.cancel_watch.send_replace(true);
+        shared.cancel_requested.store(true, Ordering::Release);
         let cancelled = tokio::time::timeout(
             Duration::from_millis(200),
             interactive_permission_response(
@@ -4125,7 +4162,7 @@ mod tests {
             ),
         )
         .await
-        .expect("cancel watch must resolve promptly")
+        .expect("pre-set cancel_requested must resolve promptly")
         .expect("cancelled response");
         assert_eq!(cancelled.outcome, RequestPermissionOutcome::Cancelled);
     }
