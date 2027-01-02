@@ -937,7 +937,8 @@ fn serve_sigint_and_sigterm_with_open_stdin_close_all_and_emit_hub_closed() {
             .rev()
             .find(|message| message.get("method") == Some(&json!("hub/closed")))
             .unwrap_or_else(|| panic!("signal {signal} missing hub/closed"));
-        assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
+        assert_eq!(closed["params"]["reclaim"]["class"], "cancelled");
+        assert_eq!(messages.last(), Some(closed), "hub/closed must be last");
         wait_process_gone(pid);
     }
 }

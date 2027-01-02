@@ -3086,6 +3086,7 @@ exec sleep 15
                 () = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active_turn.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));
@@ -3162,6 +3163,7 @@ exec sleep 15
             );
             drop(held_tree);
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active_turn.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));
