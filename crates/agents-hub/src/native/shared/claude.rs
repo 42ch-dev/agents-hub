@@ -414,9 +414,36 @@ struct LaunchConfig<'a> {
     enable_partial_messages: bool,
 }
 
+/// Stashes an in-flight client into the session while a handshake is awaited so
+/// dropping the future does not drop the client before tree reclaim.
+struct StashedClient<'a> {
+    client: Option<AsyncClient>,
+    slot: Option<&'a StdMutex<Option<AsyncClient>>>,
+}
+
+impl StashedClient<'_> {
+    fn client_mut(&mut self) -> &mut AsyncClient {
+        self.client.as_mut().expect("client is stashed")
+    }
+
+    fn disarm(mut self) -> AsyncClient {
+        self.slot = None;
+        self.client.take().expect("client is stashed")
+    }
+}
+
+impl Drop for StashedClient<'_> {
+    fn drop(&mut self) {
+        if let (Some(client), Some(slot)) = (self.client.take(), self.slot) {
+            *lock_pending(slot) = Some(client);
+        }
+    }
+}
+
 async fn spawn_connected(
     config: LaunchConfig<'_>,
     pending_tree: Option<&StdMutex<Option<TreeGuard>>>,
+    pending_client: Option<&StdMutex<Option<AsyncClient>>>,
 ) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(config.executable.to_path_buf())
@@ -494,7 +521,7 @@ async fn spawn_connected(
         Some(slot) => lock_pending(slot).take(),
         None => local_tree.take(),
     };
-    let mut client = match AsyncClient::new(child) {
+    let client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
             let tree = take_tree().expect("spawned tree is tracked");
@@ -516,9 +543,14 @@ async fn spawn_connected(
             });
         }
     };
+    let mut client = StashedClient {
+        client: Some(client),
+        slot: pending_client,
+    };
     if config.enable_permission_routing {
         let initialized =
-            tokio::time::timeout(HANDSHAKE_BUDGET, client.enable_tool_approval()).await;
+            tokio::time::timeout(HANDSHAKE_BUDGET, client.client_mut().enable_tool_approval())
+                .await;
         let init_error = match initialized {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(sdk_error(error).with_default_stage(FailureStage::Initialize)),
@@ -541,6 +573,8 @@ async fn spawn_connected(
                 ReclaimCoordinator::default_budget(),
             )
             .await;
+            // The client drops only after the tree reclaim has completed.
+            let client = client.disarm();
             drop(client);
             return Err(match ensure_reclaimed(proof) {
                 Ok(()) => primary,
@@ -553,7 +587,7 @@ async fn spawn_connected(
         }
     }
     Ok(Connected {
-        client,
+        client: client.disarm(),
         tree: take_tree().expect("spawned tree is tracked"),
         mcp_config_guard: config.mcp_config_guard,
     })
@@ -687,6 +721,7 @@ impl Driver for ClaudeDriver {
                 enable_permission_routing: false,
                 enable_partial_messages: false,
             },
+            None,
             None,
         )
         .await?;
@@ -828,6 +863,7 @@ impl Driver for ClaudeDriver {
                         enable_partial_messages: true,
                     },
                     None,
+                    None,
                 )
                 .await?;
                 (
@@ -845,6 +881,7 @@ impl Driver for ClaudeDriver {
         };
         Ok(Box::new(ClaudeSession {
             client: AsyncMutex::new(client),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(tree),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
@@ -1460,9 +1497,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
     }
 }
 
-fn lock_pending(
-    slot: &StdMutex<Option<TreeGuard>>,
-) -> std::sync::MutexGuard<'_, Option<TreeGuard>> {
+fn lock_pending<T>(slot: &StdMutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1470,10 +1505,12 @@ fn lock_pending(
 /// A resident supervised Claude CLI session.
 #[non_exhaustive]
 pub struct ClaudeSession {
-    // Declaration order is drop order: tree must drop before client.
+    // Declaration order is drop order: tree/pending_tree must drop before
+    // client/pending_client.
     tree: AsyncMutex<Option<TreeGuard>>,
     pending_tree: StdMutex<Option<TreeGuard>>,
     client: AsyncMutex<Option<AsyncClient>>,
+    pending_client: StdMutex<Option<AsyncClient>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
     runtime: RuntimeHandle,
@@ -1508,7 +1545,13 @@ impl ClaudeSession {
         self.reclaim.proof()
     }
 
-    fn start_tree_reclaim(&self, tree: TreeGuard, reason: ReclaimReason, abort: AbortObservation) {
+    fn start_tree_reclaim(
+        &self,
+        tree: TreeGuard,
+        client: Option<AsyncClient>,
+        reason: ReclaimReason,
+        abort: AbortObservation,
+    ) {
         #[cfg(all(test, unix))]
         let barrier = self.reclaim_barrier();
         let budget = self.reclaim.budget();
@@ -1517,7 +1560,10 @@ impl ClaudeSession {
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }
-            reclaim_tree(tree, reason, abort, budget).await
+            let proof = reclaim_tree(tree, reason, abort, budget).await;
+            // The client must outlive its tree reclaim.
+            drop(client);
+            proof
         });
     }
 
@@ -1682,7 +1728,11 @@ impl ClaudeSession {
             if self.reclaim.claimed() || self.reclaim.proof().is_some() {
                 true
             } else if let Some(tree) = tree_guard.take() {
-                self.start_tree_reclaim(tree, reason, abort);
+                let client = match self.client.lock().await.take() {
+                    Some(client) => Some(client),
+                    None => lock_pending(&self.pending_client).take(),
+                };
+                self.start_tree_reclaim(tree, client, reason, abort);
                 true
             } else {
                 false
@@ -1693,6 +1743,7 @@ impl ClaudeSession {
         }
         let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
+        let _ = lock_pending(&self.pending_client).take();
         Some(proof)
     }
 }
@@ -1903,6 +1954,7 @@ impl Session for ClaudeSession {
                     enable_partial_messages: true,
                 },
                 Some(&self.pending_tree),
+                Some(&self.pending_client),
             )
             .await
             {
@@ -1914,16 +1966,23 @@ impl Session for ClaudeSession {
             };
             let Connected { client, tree, .. } = connected;
             *lock_pending(&self.pending_tree) = Some(tree);
+            *lock_pending(&self.pending_client) = Some(client);
             // close() may have run while spawn_connected was in flight; do not
             // publish a live tree/client after it, and reclaim the new tree
             // while holding the tree lock so close cannot return ahead of us.
             let mut tree_guard = self.tree.lock().await;
             if self.closed.load(Ordering::Acquire) {
+                let pending_tree = lock_pending(&self.pending_tree).take();
                 let started = if self.reclaim.claimed() || self.reclaim.proof().is_some() {
                     true
-                } else if let Some(tree) = lock_pending(&self.pending_tree).take() {
+                } else if let Some(tree) = pending_tree {
+                    let client = match self.client.lock().await.take() {
+                        Some(client) => Some(client),
+                        None => lock_pending(&self.pending_client).take(),
+                    };
                     self.start_tree_reclaim(
                         tree,
+                        client,
                         ReclaimReason::Cancelled,
                         AbortObservation::Requested,
                     );
@@ -1931,18 +1990,20 @@ impl Session for ClaudeSession {
                 } else {
                     false
                 };
-                drop(client);
                 drop(tree_guard);
                 drop_guard.armed = false;
                 if started {
                     let proof = self.reclaim.wait().await;
+                    let _ = self.client.lock().await.take();
+                    let _ = lock_pending(&self.pending_client).take();
                     ensure_reclaimed(proof)?;
                 }
                 return Err(
                     Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
                 );
             }
-            *self.client.lock().await = Some(client);
+            let pending_client = lock_pending(&self.pending_client).take();
+            *self.client.lock().await = pending_client;
             *tree_guard = lock_pending(&self.pending_tree).take();
         }
         self.cancel_requested.store(false, Ordering::Release);
@@ -2102,7 +2163,11 @@ impl Session for ClaudeSession {
                     ReclaimReason::Shutdown
                 };
                 if let Some(tree) = tree {
-                    self.start_tree_reclaim(tree, reason, abort);
+                    let client = match self.client.lock().await.take() {
+                        Some(client) => Some(client),
+                        None => lock_pending(&self.pending_client).take(),
+                    };
+                    self.start_tree_reclaim(tree, client, reason, abort);
                 } else if turning.is_some() {
                     // The turning lock was acquired, so no tree was ever spawned
                     // and no turn is in flight: synthesize the never-spawned proof once.
@@ -2128,6 +2193,7 @@ impl Session for ClaudeSession {
         }
         let proof = self.reclaim.wait().await;
         let _ = self.client.lock().await.take();
+        let _ = lock_pending(&self.pending_client).take();
         let _ = self.mcp_config_guard.lock().await.take();
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
@@ -2188,6 +2254,7 @@ mod tests {
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             },
+            None,
             None,
         )
         .await
@@ -2349,6 +2416,7 @@ mod tests {
     async fn close_leaves_client_drop_to_in_flight_turn_when_tree_is_owned() {
         let session = ClaudeSession {
             client: AsyncMutex::new(Some(fixture_client())),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2463,11 +2531,13 @@ exec sleep 15
                 enable_partial_messages: true,
             },
             None,
+            None,
         )
         .await
         .expect("connected fixture");
         let session = ClaudeSession {
             client: AsyncMutex::new(Some(connected.client)),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(Some(connected.tree)),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
@@ -2528,6 +2598,7 @@ exec sleep 15
         let runtime = registry.issue(verified);
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2574,6 +2645,7 @@ exec sleep 15
         };
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2705,6 +2777,7 @@ exec sleep 15
         let runtime = registry.issue(verified);
         let session = Arc::new(ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2773,6 +2846,7 @@ exec sleep 15
     async fn structured_shot_idle_close_is_reclaimed_not_needed() {
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2817,6 +2891,7 @@ exec sleep 15
     async fn structured_shot_close_refuses_cached_proof_while_round_in_flight() {
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
@@ -2918,6 +2993,7 @@ exec sleep 15
     async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
+            pending_client: StdMutex::new(None),
             tree: AsyncMutex::new(None),
             pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
